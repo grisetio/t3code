@@ -1,5 +1,4 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   ProviderDriverKind,
@@ -106,7 +105,6 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
         HttpClient.make(() => Effect.die("Unexpected network request")),
       ),
       NodeCrypto.layer,
-      NodeServices.layer,
     ]),
   ),
 );
@@ -183,7 +181,6 @@ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
       }),
       Layer.succeed(HttpClient.HttpClient, client),
       NodeCrypto.layer,
-      NodeServices.layer,
     ]),
   );
 });
@@ -250,7 +247,6 @@ it.effect("reads a management key from its secret provider", () => {
         ),
       ),
       NodeCrypto.layer,
-      NodeServices.layer,
     ]),
   );
 });
@@ -352,7 +348,6 @@ it.effect("keeps an account's last good reading when the hub's next read of it i
         ),
       ),
       NodeCrypto.layer,
-      NodeServices.layer,
     ]),
   );
 });

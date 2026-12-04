@@ -4,7 +4,6 @@ import vectorsJson from "../../contracts/test-vectors/elevation-commands.json" w
 import {
   elevationAgentCommand,
   elevationCommandDisplay,
-  elevationCommandOneLine,
   elevationSudoCalls,
 } from "./elevationCommand.ts";
 
@@ -34,7 +33,6 @@ describe("elevationCommandDisplay", () => {
       programs: ["killall"],
       short: "killall coreaudiod",
     });
-    expect(elevationCommandOneLine(display)).toBe("killall coreaudiod");
   });
 
   it("shows the signed command string and the programs of its sudos", () => {
@@ -50,9 +48,6 @@ describe("elevationCommandDisplay", () => {
       "  && system_profiler SPAudioDataType",
     ]);
     expect(display.short).toBe("darwin-rebuild, launchctl");
-    expect(elevationCommandOneLine(display)).toBe(
-      "sudo darwin-rebuild switch --flake .#mbp && sudo launchctl kickstart -k system/x && system_profiler SPAudioDataType",
-    );
   });
 
   // Review H2: the card's agent line could misstate what the signed sudo runs.

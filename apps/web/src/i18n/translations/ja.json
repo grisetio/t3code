@@ -11487,8 +11487,6 @@
     },
     " に切り替え"
   ],
-  "f413f8f16cb0d163": "Codex account usage",
-  "af451802286aa600": "Show your Codex plan limits without adding Codex as a provider. Uses the signed-in Codex CLI on this server.",
   "39f64d971ba424b5": "使用量ソースが設定されていません。",
   "dbd877abdc2c7c81": "HTTP クォータソース",
   "4cf6a373a7535324": "{name} · 無効",

@@ -509,11 +509,3 @@ export function elevationCommandDisplay(
     programs: programs.map(escapeElevationDisplayText),
   };
 }
-
-/** The whole command on one line, continuations dropped, for a row that shows one line. */
-export function elevationCommandOneLine(display: Pick<ElevationCommandDisplay, "lines">): string {
-  return display.lines
-    .map((line) => line.replace(/\\$/, "").trim())
-    .filter((line) => line !== "")
-    .join(" ");
-}

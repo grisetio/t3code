@@ -10,22 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as ProcessRunner from "../processRunner.ts";
-import { parseNumstat, uncommittedChanges } from "./changes.ts";
-
-describe("parseNumstat", () => {
-  it("sums text files and counts binary files without lines", () => {
-    expect(parseNumstat("3\t1\tsrc/a.ts\0" + "0\t7\told name.md\0" + "-\t-\tlogo.png\0")).toEqual({
-      files: 3,
-      additions: 3,
-      deletions: 8,
-    });
-    expect(parseNumstat("")).toEqual({ files: 0, additions: 0, deletions: 0 });
-  });
-
-  it("keeps paths with tabs and newlines in one record", () => {
-    expect(parseNumstat("2\t0\ta\tb\nc\0")).toEqual({ files: 1, additions: 2, deletions: 0 });
-  });
-});
+import { uncommittedChanges } from "./changes.ts";
 
 describe("uncommittedChanges", () => {
   const read = (cwd: string, roots: ReadonlyArray<string>) =>

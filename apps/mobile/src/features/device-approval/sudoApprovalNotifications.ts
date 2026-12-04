@@ -17,10 +17,6 @@ const native =
     ? requireOptionalNativeModule<NativeSudoApprovalChannel>("T3SudoApprovalChannel")
     : null;
 
-export function supportsSudoApprovalNotifications(): boolean {
-  return native !== null;
-}
-
 function readOn(): boolean | null {
   if (native === null) return null;
   const state = native.state();

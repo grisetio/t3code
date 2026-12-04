@@ -11537,8 +11537,6 @@
       "v": "v"
     }
   ],
-  "f413f8f16cb0d163": "Codex account usage",
-  "af451802286aa600": "Show your Codex plan limits without adding Codex as a provider. Uses the signed-in Codex CLI on this server.",
   "39f64d971ba424b5": "Aucune source de suivi de l’utilisation configurée.",
   "dbd877abdc2c7c81": "Source de quotas HTTP",
   "4cf6a373a7535324": "{name} · Désactivé",

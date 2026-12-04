@@ -14,7 +14,6 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
-import { Switch } from "../ui/switch";
 import { AddUsageLimitSourceDialog } from "./AddUsageLimitSourceDialog";
 import { useSearchableSetting } from "./settingsSearch";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
@@ -25,13 +24,11 @@ export function UsageProviderSettings({
   environmentId,
   environmentLabel,
   sources,
-  codexAccountUsageEnabled,
   readOnly,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly sources: UnifiedSettings["usageLimitSources"];
-  readonly codexAccountUsageEnabled: boolean;
   readonly readOnly: boolean;
 }) {
   const gt = useGT();
@@ -59,21 +56,6 @@ export function UsageProviderSettings({
           ) : null
         }
       >
-        <SettingsRow
-          id="codex-account-usage"
-          title={gt("Codex account usage")}
-          description={gt(
-            "Show your Codex plan limits without adding Codex as a provider. Uses the signed-in Codex CLI on this server.",
-          )}
-          control={
-            <Switch
-              aria-label={gt("Codex account usage")}
-              checked={codexAccountUsageEnabled}
-              disabled={readOnly}
-              onCheckedChange={(enabled) => updateSettings({ codexAccountUsageEnabled: enabled })}
-            />
-          }
-        />
         {entries.length === 0 ? (
           <SettingsRow title={gt("No usage sources configured.")} />
         ) : (

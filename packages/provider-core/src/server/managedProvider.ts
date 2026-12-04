@@ -4,7 +4,6 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -24,8 +23,6 @@ import {
   resolveUsageLimitsAfterProbe,
 } from "./usageLimits.ts";
 import type { ManagedServerProvider } from "./snapshot.ts";
-
-const EXPLICIT_USAGE_REFRESH_FLOOR = Duration.minutes(1);
 
 interface ProviderSnapshotState {
   readonly snapshot: ServerProvider;
@@ -302,22 +299,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
 
   const refreshSnapshot = Effect.fn("refreshSnapshot")(function* () {
     const nextSettings = yield* input.getSettings;
-    return yield* refreshSemaphore.withPermits(1)(
-      Effect.gen(function* () {
-        // Interval checks reuse cached usage. An explicit refresh re-reads it, but usage
-        // endpoints rate-limit per account, so a reading within the floor is kept.
-        const { snapshot } = yield* Ref.get(snapshotStateRef);
-        const checkedAt = Date.parse(snapshot.usageLimits?.checkedAt ?? "");
-        if (
-          !Number.isFinite(checkedAt) ||
-          (yield* Clock.currentTimeMillis) - checkedAt >=
-            Duration.toMillis(EXPLICIT_USAGE_REFRESH_FLOOR)
-        ) {
-          yield* input.invalidateUsageCache ?? Effect.void;
-        }
-        return yield* applySnapshotBase(nextSettings, { forceRefresh: true });
-      }),
-    );
+    return yield* applySnapshot(nextSettings, { forceRefresh: true });
   });
 
   const refreshUsage = Effect.fn("ManagedServerProvider.refreshUsage")(function* () {

@@ -3635,15 +3635,6 @@ describe("ClaudeAdapterV2 native session identity", () => {
       assert.equal(openedQueries[0]?.options.sessionId, undefined);
     }),
   );
-
-  it.effect("resumes an imported native session on its first T3 turn", () =>
-    Effect.gen(function* () {
-      const openedQueries = yield* openTurnWithOrdinal(1, false, "imported-native-session");
-      assert.equal(openedQueries.length, 1);
-      assert.equal(openedQueries[0]?.options.resume, "imported-native-session");
-      assert.equal(openedQueries[0]?.options.sessionId, undefined);
-    }),
-  );
 });
 
 const encodeJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));

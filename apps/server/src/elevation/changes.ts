@@ -46,15 +46,6 @@ function numstatRecords(stdout: string): ReadonlyArray<NumstatRecord> {
   });
 }
 
-export function parseNumstat(stdout: string): OrchestrationV2ElevationChanges {
-  const records = numstatRecords(stdout);
-  return {
-    files: records.length,
-    additions: records.reduce((sum, record) => sum + record.additions, 0),
-    deletions: records.reduce((sum, record) => sum + record.deletions, 0),
-  };
-}
-
 const nulSeparated = (stdout: string) => stdout.split("\0").filter((path) => path.length > 0);
 
 /** Whether `child` is `parent` or below it; both already resolved. */

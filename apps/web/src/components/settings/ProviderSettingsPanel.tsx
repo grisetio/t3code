@@ -1150,7 +1150,6 @@ export function EnvironmentProviderSettings({
         environmentId={environmentId}
         environmentLabel={environmentLabel}
         sources={settings.usageLimitSources}
-        codexAccountUsageEnabled={settings.codexAccountUsageEnabled}
         readOnly={readOnly}
       />
 
