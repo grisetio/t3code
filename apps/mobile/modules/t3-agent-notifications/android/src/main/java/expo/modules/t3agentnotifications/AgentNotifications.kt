@@ -199,7 +199,7 @@ object AgentNotifications {
       // entry. Our relay marks sudo pushes; upstream relays strip the marker, so an unmarked alert
       // for a thread JS reports as waiting on a request is that request's push.
       if (SudoApprovals.isSudoApproval(data)) {
-        SudoApprovals.post(context, data, alertId, silent = resumed)
+        if (current) SudoApprovals.post(context, data, alertId, silent = resumed)
       } else if (!onScreen && current && !(resumed && path in sudoPendingThreads)) {
         postAlert(context, scheme, data, alertId)
       }

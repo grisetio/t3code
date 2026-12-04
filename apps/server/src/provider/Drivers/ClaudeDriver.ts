@@ -361,9 +361,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             ),
           ),
           Effect.tap((provider) =>
-            provider.auth.status === "unauthenticated"
-              ? Cache.invalidateAll(capabilitiesProbeCache)
-              : Effect.void,
+            provider.auth.status === "unauthenticated" ? invalidateUsageCaches : Effect.void,
           ),
           Effect.map(stampIdentity),
         ),
