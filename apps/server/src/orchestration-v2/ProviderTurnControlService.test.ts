@@ -159,6 +159,7 @@ function layerProjectionStore(
       getThreadProjection: () => Effect.die("control effects must not load transcript"),
       getTurnStartContext: () => Effect.die("unused"),
       getTurnStartHistory: () => Effect.die("unused"),
+      getPostCompactionSkillSources: () => Effect.die("unused getPostCompactionSkillSources"),
       getRuntimeRecoveryProjection: () => Effect.die("unused getRuntimeRecoveryProjection"),
       getPlan: () => Effect.die("unused"),
       hasUnpairedRunInterruptRequest: () => Effect.die("unused interrupt read"),

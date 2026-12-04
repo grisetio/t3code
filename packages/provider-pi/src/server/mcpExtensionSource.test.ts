@@ -7,7 +7,11 @@ import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
-import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_T3_MCP_EXTENSION_SOURCE,
+  PI_T3_POST_COMPACTION_SKILLS_COMMAND,
+  PI_T3_SERVICE_TIER_COMMAND,
+} from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
 type RequestHook = (
@@ -32,7 +36,9 @@ async function loadHooks(
   commands: ReadonlyArray<SkillCommand> = [],
   argv: ReadonlyArray<string> = [],
 ) {
-  const handlers = new Map<string, unknown>();
+  type Handler = (event: unknown, ctx: unknown) => unknown;
+  const handlers = new Map<string, Handler>();
+  const registeredCommands = new Map<string, CommandHandler>();
   const source = NodeModule.stripTypeScriptTypes(
     PI_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
       "export default async function",
@@ -46,12 +52,25 @@ async function loadHooks(
     NodePath,
     stripFrontmatter: (content: string) => content,
     pi: {
-      on: (name: string, handler: unknown) => handlers.set(name, handler),
-      registerCommand: () => {},
+      // Pi runs every handler for an event and keeps the last result.
+      on: (name: string, handler: Handler) => {
+        const previous = handlers.get(name);
+        handlers.set(
+          name,
+          previous === undefined
+            ? handler
+            : async (event, ctx) => {
+                const first = await previous(event, ctx);
+                return (await handler(event, ctx)) ?? first;
+              },
+        );
+      },
+      registerCommand: (name: string, options: { handler: CommandHandler }) =>
+        registeredCommands.set(name, options.handler),
       getCommands: () => commands,
     },
   });
-  return handlers;
+  return Object.assign(handlers, { commands: registeredCommands });
 }
 
 describe("Pi orchestration prompt section", () => {
@@ -115,6 +134,75 @@ describe("Pi device approval guidance", () => {
   });
 });
 
+describe("Pi post-compaction skill reminder", () => {
+  const reminder =
+    "<t3_post_compaction_skills>\n- `/skills/r\u00e9sum\u00e9/SKILL.md`\n</t3_post_compaction_skills>";
+  const encoded = Buffer.from(reminder, "utf8").toString("base64");
+  const ctx = { cwd: "/repo", isProjectTrusted: () => true, ui: { notify: assert.fail } };
+
+  it("adds a staged reminder to the next agent start only, without T3 MCP credentials", async () => {
+    const hooks = await loadHooks();
+    const stage = hooks.commands.get(PI_T3_POST_COMPACTION_SKILLS_COMMAND)!;
+    const start = hooks.get("before_agent_start")!;
+
+    await stage(encoded);
+    const sections: Record<string, string> = {};
+    assert.isUndefined(
+      await start({ systemPrompt: "base", systemPromptOptions: { sections } }, ctx),
+    );
+    assert.equal(sections.t3_code_post_compaction_skills, reminder);
+    assert.isUndefined(await start({ systemPrompt: "base", systemPromptOptions: {} }, ctx));
+
+    await stage(encoded);
+    assert.deepEqual(await start({ systemPrompt: "base" }, ctx), {
+      systemPrompt: `base\n\n${reminder}`,
+    });
+    assert.isUndefined(await start({ systemPrompt: "base" }, ctx));
+  });
+
+  it.each(["", "  ", "not base64!", "abc"])("clears a staged reminder on %j", async (args) => {
+    const hooks = await loadHooks();
+    const stage = hooks.commands.get(PI_T3_POST_COMPACTION_SKILLS_COMMAND)!;
+    await stage(encoded);
+    await stage(args);
+    assert.isUndefined(await hooks.get("before_agent_start")!({ systemPrompt: "base" }, ctx));
+  });
+
+  it.each([
+    { name: "prompt sections", forced: false, sections: true },
+    { name: "no prompt sections", forced: false, sections: false },
+    { name: "a forced system prompt", forced: true, sections: true },
+  ])("composes with the orchestration guidance on $name", async ({ forced, sections }) => {
+    const bridge = await loadMcpBridge();
+    const start = bridge.handlers.get("before_agent_start")!;
+    await bridge.commands.get(PI_T3_POST_COMPACTION_SKILLS_COMMAND)!(encoded);
+    const promptSections: Record<string, string> = {};
+    const result = await start(
+      {
+        systemPrompt: "base",
+        ...(sections
+          ? {
+              systemPromptOptions: {
+                sections: promptSections,
+                ...(forced ? { forceSystemPrompt: "base" } : {}),
+              },
+            }
+          : {}),
+      },
+      { ui: { notify: assert.fail } },
+    );
+    if (sections && !forced) {
+      assert.isUndefined(result);
+      assert.equal(promptSections.t3_code_post_compaction_skills, reminder);
+      assert.include(promptSections.t3_code_orchestration, "orchestrator_capabilities");
+      return;
+    }
+    assert.deepEqual(promptSections, {});
+    assert.isTrue(result!.systemPrompt.startsWith(`base\n\n${reminder}\n\n`));
+    assert.include(result!.systemPrompt, "orchestrator_capabilities");
+  });
+});
+
 describe("Pi bash description", () => {
   const sessionContext = { cwd: "/work", model: { api: "anthropic" }, ui: { notify: assert.fail } };
 
@@ -175,7 +263,7 @@ describe("Pi project trust", () => {
 
 describe("Pi image media types", () => {
   it("relabels a mislabelled image already in history before each model call", async () => {
-    const handlers = (await loadHooks()) as Map<
+    const handlers = (await loadHooks()) as unknown as Map<
       string,
       (event: {
         messages: ReadonlyArray<unknown>;

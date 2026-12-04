@@ -210,6 +210,10 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import {
+  formatPostCompactionSkillReminder,
+  isSlashCommandPrompt,
+} from "@t3tools/provider-core/server/postCompactionSkills";
+import {
   claudeLocalSettingsDirectory,
   claudeSignedOutMessage,
   makeClaudeEnvironment,
@@ -3652,6 +3656,34 @@ const withClaudeAppContext = (
       ...message.message,
       content: [
         ...contextBlocks,
+        ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
+      ],
+    },
+  };
+};
+
+// The skill reminder is T3-authored, so unlike app notes it goes as a trusted text block.
+// A slash command runs only when it opens a plain-text prompt, so it skips the reminder.
+const withClaudePostCompactionReminder = (
+  message: SDKUserMessage,
+  postCompactionSkills: ProviderAdapter.ProviderAdapterV2TurnInput["postCompactionSkills"],
+  reservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>,
+): SDKUserMessage => {
+  const content = message.message.content;
+  const reminder = formatPostCompactionSkillReminder(postCompactionSkills);
+  if (reminder === undefined || (typeof content === "string" && isSlashCommandPrompt(content))) {
+    return message;
+  }
+  const block = { type: "text" as const, text: reminder };
+  const bytes = Buffer.byteLength(encodeClaudeJson([block]));
+  reservation.budget.pending.bytes += bytes;
+  reservation.bytes += bytes;
+  return {
+    ...message,
+    message: {
+      ...message.message,
+      content: [
+        block,
         ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
       ],
     },
@@ -15088,7 +15120,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                           pdfReservation,
                         );
                         appContextSent = withContext !== message;
-                        return withContext;
+                        return withClaudePostCompactionReminder(
+                          withContext,
+                          turnInput.postCompactionSkills,
+                          pdfReservation,
+                        );
                       }),
                       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
                       Effect.provideService(Path.Path, path),

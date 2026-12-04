@@ -13,6 +13,7 @@ export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 export const T3_PI_DEVICE_APPROVAL_ENV = "T3_PI_DEVICE_APPROVAL";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
+export const PI_T3_POST_COMPACTION_SKILLS_COMMAND = "t3-post-compaction-skills";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
 export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
@@ -34,6 +35,7 @@ const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRU
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const DEVICE_APPROVAL_INSTRUCTIONS = ${JSON.stringify(DEVICE_APPROVAL_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
+const POST_COMPACTION_SKILLS_COMMAND = ${JSON.stringify(PI_T3_POST_COMPACTION_SKILLS_COMMAND)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -347,6 +349,32 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       return { ...message, content: next };
     });
     if (changed) return { messages };
+  });
+
+  // T3 stages a post-compaction skill reminder (base64 UTF-8) right before a turn's prompt;
+  // the next agent start consumes it once. Registered before the MCP credential check.
+  let pendingPostCompactionSkills: string | undefined;
+  pi.registerCommand(POST_COMPACTION_SKILLS_COMMAND, {
+    description: "Stage the skill reminder T3 Code adds after context compaction",
+    handler: async (args) => {
+      const encoded = args.trim();
+      pendingPostCompactionSkills =
+        encoded.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(encoded)
+          ? Buffer.from(encoded, "base64").toString("utf8").trim() || undefined
+          : undefined;
+    },
+  });
+
+  pi.on("before_agent_start", (event) => {
+    const reminder = pendingPostCompactionSkills;
+    pendingPostCompactionSkills = undefined;
+    if (reminder === undefined) return undefined;
+    const sections = event.systemPromptOptions?.sections;
+    if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
+      sections.t3_code_post_compaction_skills = reminder;
+      return undefined;
+    }
+    return { systemPrompt: event.systemPrompt + "\\n\\n" + reminder };
   });
 
   pi.on("before_provider_request", (event, ctx) => {

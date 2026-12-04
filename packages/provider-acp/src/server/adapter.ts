@@ -91,6 +91,10 @@ import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import {
+  formatPostCompactionSkillReminder,
+  isSlashCommandPrompt,
+} from "@t3tools/provider-core/server/postCompactionSkills";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import {
@@ -452,10 +456,22 @@ interface AcpPromptOutcomeFailure {
   readonly resumeWith?: string;
 }
 
+/** A prompt can write a context checkpoint and still succeed, fail, or finish while silent. */
+type AcpPromptOutcome =
+  | (AcpPromptOutcomeFailure & {
+      readonly completed?: undefined;
+      readonly compactedCheckpointIndex?: number;
+    })
+  | {
+      readonly failure?: undefined;
+      readonly completed?: true;
+      readonly compactedCheckpointIndex?: number;
+    };
+
 type AcpPromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<AcpPromptOutcomeFailure | "completed" | undefined>;
+) => Effect.Effect<AcpPromptOutcome | undefined>;
 
 export interface AcpAdapterV2Flavor {
   readonly buildAttachmentPrompt?: (input: {
@@ -471,7 +487,8 @@ export interface AcpAdapterV2Flavor {
    * Runs before `session/prompt`; the check reports a failure hidden by a clean stop or a
    * retired (silent) prompt, or `completed` if the agent had finished. A failure restarts the
    * runtime; a `broken` thread starts a fresh session. A prompt-steer passes its turn's first
-   * check as `turnStart`, so evidence from earlier in the turn still counts.
+   * check as `turnStart`, so evidence from earlier in the turn still counts. A native context
+   * checkpoint the prompt wrote (`compactedCheckpointIndex`) is a compaction, not a failure.
    */
   readonly watchPromptOutcome?: (
     sessionId: string,
@@ -10543,6 +10560,54 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return false;
         });
 
+        /** Projects a context checkpoint that the agent wrote without a `compaction_update`. */
+        const recordPromptCheckpoint = Effect.fn("AcpAdapterV2.recordPromptCheckpoint")(function* (
+          context: ActiveAcpTurn,
+          checkpointIndex: number,
+        ) {
+          const compactionId = `checkpoint:${checkpointIndex}`;
+          if (
+            (yield* Ref.get(completedCompactionIds)).has(
+              `${context.nativeThreadId}\u0000${compactionId}`,
+            )
+          ) {
+            return;
+          }
+          yield* markSessionCompacted(context.nativeThreadId, compactionId);
+          context.contextUsage = null;
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map(current);
+            updated.delete(context.nativeThreadId);
+            return updated;
+          });
+          // The agent's own compaction_update already shows this compaction.
+          if (context.tools.keys().some((id) => id.startsWith("acp-compaction:"))) return;
+          const now = yield* DateTime.now;
+          const nativeItemId = `${context.nativeTurnId}:compaction:${checkpointIndex}`;
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              nodeId: context.input.rootNodeId,
+              providerThreadId: context.input.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+              parentItemId: null,
+              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+              type: "compaction",
+              driver,
+              status: "completed",
+              title: "Context compacted",
+              startedAt: context.startedAt,
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        });
+
         /**
          * Holds the transition permit from the deadline check through process teardown,
          * so Stop and the next turn see either a running prompt or a replaced runtime.
@@ -10591,7 +10656,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         }).pipe(Effect.as(undefined)),
                       ),
                     );
-              if (recorded === "completed") {
+              if (recorded?.compactedCheckpointIndex !== undefined) {
+                yield* recordPromptCheckpoint(context, recorded.compactedCheckpointIndex);
+              }
+              if (recorded?.completed === true) {
                 yield* finalizeTurn(context, "completed");
                 return "retired" as const;
               }
@@ -10604,7 +10672,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     class: "provider_error",
                     message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
                   }),
-                recorded === undefined
+                recorded?.failure === undefined
                   ? undefined
                   : { threadDisposition: recorded.threadDisposition },
               );
@@ -10783,6 +10851,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               sessionSetup === null ||
               flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
           });
+          const postCompactionSkillReminder = isSlashCommandPrompt(userText)
+            ? undefined
+            : formatPostCompactionSkillReminder(turnInput.postCompactionSkills);
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
             !isNativeSlashCommand &&
@@ -10805,6 +10876,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 text: formatAcpAppContextEntry(entry),
               })),
             );
+          }
+          if (postCompactionSkillReminder !== undefined) {
+            prompt.push({ type: "text", text: postCompactionSkillReminder });
           }
           if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });
@@ -10978,16 +11052,37 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   } else {
                     rollbackOfferedAppContext();
                   }
-                  if (context.finalized || followsAgentWorkState || superseded()) return;
+                  if (followsAgentWorkState) return;
                   // ACP v2 reports a failed prompt through its idle stop reason, not an RPC error.
+                  const canReportFailure =
+                    !context.finalized &&
+                    !superseded() &&
+                    !context.interrupted &&
+                    result.stopReason !== "error" &&
+                    result.stopReason !== "cancelled";
+                  // Even on finalized, superseded, interrupted, cancelled, or error settlements,
+                  // observe silent checkpoints so a compaction written before stop is recorded.
                   const outcome =
-                    settle.checkPromptOutcome === undefined ||
-                    context.interrupted ||
-                    result.stopReason === "error" ||
-                    result.stopReason === "cancelled"
+                    settle.checkPromptOutcome === undefined
                       ? undefined
-                      : yield* settle.checkPromptOutcome(result);
-                  const hiddenFailure = outcome === "completed" ? undefined : outcome;
+                      : canReportFailure
+                        ? yield* settle.checkPromptOutcome(result)
+                        : yield* settle
+                            .checkPromptOutcome(result)
+                            .pipe(
+                              Effect.catchCause((cause) =>
+                                Effect.logError(
+                                  "failed to check an ACP prompt's outcome for compaction",
+                                  { driver, cause },
+                                ).pipe(Effect.as(undefined)),
+                              ),
+                            );
+                  if (outcome?.compactedCheckpointIndex !== undefined) {
+                    yield* recordPromptCheckpoint(context, outcome.compactedCheckpointIndex);
+                  }
+                  if (context.finalized || superseded()) return;
+                  const hiddenFailure =
+                    canReportFailure && outcome?.failure !== undefined ? outcome : undefined;
                   const resumeWith = hiddenFailure?.resumeWith;
                   if (
                     hiddenFailure !== undefined &&

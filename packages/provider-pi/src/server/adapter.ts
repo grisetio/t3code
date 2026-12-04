@@ -49,6 +49,10 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import {
+  formatPostCompactionSkillReminder,
+  isSlashCommandPrompt,
+} from "@t3tools/provider-core/server/postCompactionSkills";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -82,7 +86,11 @@ import {
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_FILE_CHANGE_TOOLS,
+  PI_T3_POST_COMPACTION_SKILLS_COMMAND,
+  PI_T3_SERVICE_TIER_COMMAND,
+} from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
@@ -702,6 +710,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Pi reloads extensions (resetting the tier) on paths the adapter cannot see, so a chosen tier
       // is resent every turn; Standard sends a clear only when an earlier tier may still be set.
       let serviceTierMayBeSet = false;
+      // A reminder staged for a turn that never started an agent run would leak into the next one.
+      let postCompactionSkillsMayBeSet = false;
       let appliedSessionName: string | null = null;
       const outOfTurnExtensionErrors: Array<PiRpcRecord> = [];
       let lastKnownLeaf: string | null = null;
@@ -3556,6 +3566,30 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               !continuation && compactCommand === null
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
+            // Slash commands may not start an agent run, so they never consume a reminder.
+            const postCompactionReminder =
+              payload === null || isSlashCommandPrompt(payload.message)
+                ? undefined
+                : formatPostCompactionSkillReminder(turnInput.postCompactionSkills);
+            if (postCompactionReminder !== undefined || postCompactionSkillsMayBeSet) {
+              postCompactionSkillsMayBeSet = true;
+              const encoded =
+                postCompactionReminder === undefined
+                  ? ""
+                  : Buffer.from(postCompactionReminder, "utf8").toString("base64");
+              const result = yield* request({
+                type: "prompt",
+                message: `/${PI_T3_POST_COMPACTION_SKILLS_COMMAND} ${encoded}`.trimEnd(),
+              });
+              // Pi before 0.99 acknowledges a handled extension command without a disposition.
+              const disposition = recordString(result, "disposition");
+              if (disposition !== undefined && disposition !== "handled") {
+                return yield* protocolError(
+                  "T3 Code's Pi extension did not stage the post-compaction skill reminder",
+                );
+              }
+              postCompactionSkillsMayBeSet = postCompactionReminder !== undefined;
+            }
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {

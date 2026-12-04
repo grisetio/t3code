@@ -19,6 +19,9 @@ const ERROR_STEP_TYPE = 17;
 const PLANNER_RESPONSE_STEP_TYPE = 15;
 // CORTEX_STEP_STATUS_DONE.
 const DONE_STEP_STATUS = 3;
+// CORTEX_STEP_TYPE_CHECKPOINT in the native trajectory. Antigravity compacts silently,
+// with no ACP `compaction_update`.
+const CHECKPOINT_STEP_TYPE = 23;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
@@ -83,7 +86,26 @@ interface LastStep {
   readonly status: number | null;
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
+  readonly checkpointIndex: number | undefined;
 }
+
+interface AntigravityPromptFailure {
+  readonly failure: OrchestrationV2ProviderFailure;
+  readonly threadDisposition: "reusable" | "broken";
+  readonly resumeWith?: string;
+}
+
+/** A prompt can write a context checkpoint and still succeed, fail, or finish while silent. */
+type AntigravityPromptOutcome =
+  | (AntigravityPromptFailure & {
+      readonly completed?: undefined;
+      readonly compactedCheckpointIndex?: number;
+    })
+  | {
+      readonly failure?: undefined;
+      readonly completed?: true;
+      readonly compactedCheckpointIndex?: number;
+    };
 
 class AntigravitySessionLogError extends Schema.TaggedError<AntigravitySessionLogError>()(
   "AntigravitySessionLogError",
@@ -138,11 +160,16 @@ const lastStepAfter =
       database
         .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
         .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
+    // Only this prompt's own checkpoint, so a steered turn does not report one twice.
+    const checkpointIndex = database
+      .prepare("SELECT max(idx) AS idx FROM steps WHERE idx > ? AND step_type = ?")
+      .get(index, CHECKPOINT_STEP_TYPE)?.idx;
     return {
       type: row.type,
       status: typeof row.status === "number" ? row.status : null,
       payload: row.payload instanceof Uint8Array ? row.payload : null,
       reachedModel,
+      checkpointIndex: typeof checkpointIndex === "number" ? checkpointIndex : undefined,
     };
   };
 
@@ -212,13 +239,7 @@ function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
   step: LastStep | undefined,
   now: DateTime.Utc | undefined,
-):
-  | {
-      readonly failure: OrchestrationV2ProviderFailure;
-      readonly threadDisposition: "reusable" | "broken";
-      readonly resumeWith?: string;
-    }
-  | undefined {
+): AntigravityPromptFailure | undefined {
   const errorText =
     step?.type === ERROR_STEP_TYPE
       ? new TextDecoder().decode(step.payload ?? new Uint8Array())
@@ -293,7 +314,7 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
-) => Effect.Effect<ReturnType<typeof turnFailure> | "completed">;
+) => Effect.Effect<AntigravityPromptOutcome | undefined>;
 
 interface PromptBaseline {
   readonly root: string;
@@ -306,10 +327,10 @@ interface PromptBaseline {
 const promptBaselines = new WeakMap<PromptOutcomeCheck, PromptBaseline>();
 
 /**
- * Antigravity reports an upstream API failure as a chat message and `end_turn`. Its
- * session log ends that turn with an error step, so the check reads only steps the
- * current prompt added, read-only, from this session's own unlinked database. Without
- * that evidence a typed `refusal` still fails the turn.
+ * Antigravity reports an upstream API failure as a chat message and `end_turn`, and compacts
+ * silently. The check reads only steps the current prompt added, read-only, from this session's
+ * own unlinked database: an error step fails the turn, a checkpoint step reports a compaction.
+ * Without that evidence a typed `refusal` still fails the turn.
  */
 export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
   profileDirectory: string,
@@ -370,7 +391,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   const check: PromptOutcomeCheck = Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
     options?: { readonly retired?: boolean },
-  ) {
+  ): Effect.fn.Return<AntigravityPromptOutcome | undefined> {
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
       try: () => antigravityManagedPath(before.root, segments, "file"),
@@ -392,13 +413,17 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     const retired = options?.retired === true;
     const now = retired ? undefined : yield* DateTime.now;
     const failure = turnFailure(result.stopReason, step, now);
+    const compactedCheckpointIndex = step?.checkpointIndex;
+    const compacted = compactedCheckpointIndex === undefined ? {} : { compactedCheckpointIndex };
     // The reply finished but session/prompt never answered.
     const finished =
       retired &&
       failure === undefined &&
       step?.type === PLANNER_RESPONSE_STEP_TYPE &&
       step.status === DONE_STEP_STATUS;
-    return finished ? ("completed" as const) : failure;
+    if (finished) return { completed: true, ...compacted };
+    if (compactedCheckpointIndex === undefined) return failure;
+    return { ...failure, compactedCheckpointIndex };
   });
   promptBaselines.set(check, {
     root: before.root,

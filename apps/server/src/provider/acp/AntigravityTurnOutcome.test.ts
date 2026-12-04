@@ -14,6 +14,7 @@ const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
 const TOOL = 8;
 const ERROR_MESSAGE = 17;
+const CHECKPOINT = 23;
 
 // Error-step payloads trimmed from Antigravity 1.4.5 against a local Gemini endpoint.
 const errorPayload = (error: string) =>
@@ -122,8 +123,8 @@ const QUOTED_NOTICE = Buffer.from(
 );
 const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
-const failureOf = <A>(outcome: A | "completed") =>
-  outcome === "completed" ? assert.fail("expected no completed outcome") : outcome;
+const failureOf = <A extends { readonly completed?: true } | undefined>(outcome: A) =>
+  outcome?.completed === true ? assert.fail("expected no completed outcome") : outcome;
 
 describe("watchAntigravityPromptOutcome", () => {
   it.effect("fails only turns whose own steps end in an upstream error", () =>
@@ -212,14 +213,14 @@ describe("watchAntigravityPromptOutcome", () => {
           (yield* turn([
             [USER_INPUT, input],
             [ERROR_MESSAGE, jsonQuotaError({ quotaResetDelay: "3600s" }, compact)],
-          ]))?.failure.resetAt,
+          ]))?.failure?.resetAt,
           "1970-01-01T01:00:00.000Z",
         );
         assert.equal(
           (yield* turn([
             [USER_INPUT, input],
             [ERROR_MESSAGE, jsonQuotaError({}, compact)],
-          ]))?.failure.resetAt,
+          ]))?.failure?.resetAt,
           "1970-01-01T00:00:42.000Z",
         );
       }
@@ -281,7 +282,7 @@ describe("watchAntigravityPromptOutcome", () => {
           ],
           undefined,
           { retired: true },
-        ))?.failure.resetAt,
+        ))?.failure?.resetAt,
         undefined,
       );
       assert.equal(
@@ -292,7 +293,7 @@ describe("watchAntigravityPromptOutcome", () => {
           ],
           undefined,
           { retired: true },
-        ))?.failure.resetAt,
+        ))?.failure?.resetAt,
         "2026-11-09T01:05:00.000Z",
       );
       // A 404 after the turn already reached the model is a transient edge error, not a bad model.
@@ -320,7 +321,7 @@ describe("watchAntigravityPromptOutcome", () => {
         (yield* turn([
           [USER_INPUT, input],
           [ERROR_MESSAGE, STATUS_NOT_FOUND_ERROR],
-        ]))?.failure.retryable,
+        ]))?.failure?.retryable,
         false,
       );
       // A prompt-steer reads its own final step, but the model answering earlier in the turn counts.
@@ -367,7 +368,7 @@ describe("watchAntigravityPromptOutcome", () => {
             [USER_INPUT, input],
             [ERROR_MESSAGE, NOT_FOUND_ERROR],
           ],
-        ))?.failure.retryable,
+        ))?.failure?.retryable,
         false,
       );
       const errorBeforeSteer = [
@@ -416,8 +417,8 @@ describe("watchAntigravityPromptOutcome", () => {
           [USER_INPUT, input],
           [ERROR_MESSAGE, error],
         ]);
-        assert.equal(outcome?.failure.code, "INVALID_THINKING_SIGNATURE");
-        assert.equal(outcome?.threadDisposition, "broken");
+        assert.equal(outcome?.failure?.code, "INVALID_THINKING_SIGNATURE");
+        assert.deepInclude(outcome, { threadDisposition: "broken" });
       }
       // A completed tool keeps its usage, and the turn still fails.
       assert.equal(
@@ -432,7 +433,7 @@ describe("watchAntigravityPromptOutcome", () => {
             stopReason: "end_turn",
             usage: { inputTokens: 40, outputTokens: 5, totalTokens: 45 },
           },
-        ))?.failure.class,
+        ))?.failure?.class,
         "usage_limit",
       );
       assert.isUndefined(
@@ -487,7 +488,7 @@ describe("watchAntigravityPromptOutcome", () => {
       append(peer, ERROR_MESSAGE, QUOTA_ERROR);
       assert.isUndefined(yield* linked({ stopReason: "end_turn" }));
       assert.equal(
-        failureOf(yield* linked({ stopReason: "refusal" }))?.failure.class,
+        failureOf(yield* linked({ stopReason: "refusal" }))?.failure?.class,
         "usage_limit",
       );
 
@@ -505,6 +506,96 @@ describe("watchAntigravityPromptOutcome", () => {
           retryable: true,
         }),
       );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reports a checkpoint the turn wrote, with or without a failure", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const sessionId = "e6aba774-5472-4277-b6ee-27b2e05570a7";
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      let nextIndex = 0;
+      const appendSteps = (steps: ReadonlyArray<readonly [number, Uint8Array]>) => {
+        const database = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+        try {
+          database.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+          );
+          const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?)");
+          for (const [type, payload] of steps) insert.run(nextIndex++, type, payload);
+        } finally {
+          database.close();
+        }
+      };
+      const turn = (steps: ReadonlyArray<readonly [number, Uint8Array]>) =>
+        Effect.gen(function* () {
+          const check = yield* watchAntigravityPromptOutcome(profileDirectory, sessionId);
+          appendSteps(steps);
+          return yield* check({ stopReason: "end_turn" });
+        });
+      const input = Buffer.from("Run the fixture.");
+      const reply = Buffer.from("FIXTURE_OK");
+      const checkpoint = Buffer.from("summary");
+
+      // A clean end_turn that compacted reports the checkpoint and no failure.
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [PLANNER_RESPONSE, reply],
+          [CHECKPOINT, checkpoint],
+          [PLANNER_RESPONSE, reply],
+        ]),
+        { compactedCheckpointIndex: 2 },
+      );
+      // An earlier turn's checkpoint is not reported again.
+      assert.isUndefined(
+        yield* turn([
+          [USER_INPUT, input],
+          [PLANNER_RESPONSE, reply],
+        ]),
+      );
+      // A turn that compacted and then failed reports both.
+      assert.deepEqual(
+        yield* turn([
+          [USER_INPUT, input],
+          [CHECKPOINT, checkpoint],
+          [ERROR_MESSAGE, INVALID_ARGUMENT_ERROR],
+        ]),
+        {
+          ...reusable({
+            class: "provider_error",
+            message: "Request contains an invalid argument.",
+            code: "INVALID_ARGUMENT",
+            retryable: false,
+          }),
+          compactedCheckpointIndex: 7,
+        },
+      );
+
+      // A silent prompt whose reply finished after compacting completes and reports the checkpoint.
+      const silentSessionId = "0d6a3c1e-8f0b-4b8e-9c55-3b8f6f0a2c11";
+      const silent = yield* watchAntigravityPromptOutcome(profileDirectory, silentSessionId);
+      const database = new NodeSqlite.DatabaseSync(
+        path.join(conversations, `${silentSessionId}.db`),
+      );
+      try {
+        database.exec(
+          "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+        );
+        const insert = database.prepare("INSERT INTO steps VALUES (?, ?, ?, ?)");
+        insert.run(0, USER_INPUT, 3, input);
+        insert.run(1, CHECKPOINT, 3, checkpoint);
+        insert.run(2, PLANNER_RESPONSE, 3, reply);
+      } finally {
+        database.close();
+      }
+      assert.deepEqual(yield* silent({ stopReason: "end_turn" }, { retired: true }), {
+        completed: true,
+        compactedCheckpointIndex: 1,
+      });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -34,6 +34,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -41,6 +42,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import { resolveAgentTools } from "../mcp/resolveAgentTools.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -51,7 +53,9 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
-import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
+import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
+import { loadPostCompactionSkills } from "./PostCompactionSkills.ts";
+import { ProjectionStoreV2, type ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import {
   knownProviderFailureMessage,
   makeProviderFailure,
@@ -740,6 +744,8 @@ export const layer: Layer.Layer<
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    // Optional so layers without stored projections, such as unit tests, run without reminders.
+    const projectionStore = yield* Effect.serviceOption(ProjectionStoreV2);
 
     const writeFinalRunEvents = Effect.fn("RunExecutionService.writeFinalRunEvents")(
       function* (input: {
@@ -2302,6 +2308,40 @@ export const layer: Layer.Layer<
           mcpAppModelContext,
           input.run.threadId,
         );
+        const compact =
+          input.message.attachments.length === 0 &&
+          input.message.text.trim().toLowerCase() === "/compact";
+        // Resumed turns, continuations, provider wakes, and slash commands carry no reminder,
+        // so it stays pending for the next prompt. The store applies the same rule for delivery.
+        const postCompactionSkills =
+          input.resume === true ||
+          input.run.restartContinuationOfRunId !== undefined ||
+          (input.message.createdBy === "agent" && input.message.creationSource === "provider") ||
+          compact ||
+          isSlashCommandMessage({ role: "user", text: input.message.text }) ||
+          Option.isNone(projectionStore)
+            ? undefined
+            : yield* serverSettings.getSettings.pipe(
+                Effect.flatMap((settings) =>
+                  loadPostCompactionSkills(projectionStore.value, {
+                    threadId: input.run.threadId,
+                    providerThreadId: input.providerThread.id,
+                    currentRunId: input.run.id,
+                    // The skills this thread's sessions hide, so the reminder never names one.
+                    disabledSkills: resolveAgentTools(
+                      settings,
+                      input.appThread.projectId,
+                      input.appThread.toolOverrides,
+                    ).disabledSkills,
+                  }),
+                ),
+                Effect.catch((error) =>
+                  Effect.logWarning("orchestration V2 failed to read post-compaction skills", {
+                    runId: input.run.id,
+                    cause: error,
+                  }).pipe(Effect.as(undefined)),
+                ),
+              );
         const turnInput = {
           appThread: input.appThread,
           threadId: input.run.threadId,
@@ -2323,6 +2363,7 @@ export const layer: Layer.Layer<
           modelSelection: input.modelSelection,
           runtimePolicy: input.runtimePolicy,
           ...(appContext.length === 0 ? {} : { appContext }),
+          ...(postCompactionSkills === undefined ? {} : { postCompactionSkills }),
         };
         // Check after the context read: ingestion can settle the run while
         // it awaits. A failed ownership read fails the start below.
@@ -2335,9 +2376,6 @@ export const layer: Layer.Layer<
           return;
         }
 
-        const compact =
-          input.message.attachments.length === 0 &&
-          input.message.text.trim().toLowerCase() === "/compact";
         const { message: _message, ...resumeInput } = turnInput;
         const startTurn =
           input.resume === true

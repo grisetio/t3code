@@ -423,6 +423,268 @@ describe("AntigravityAdapterV2 profile MCP wait", () => {
   );
 });
 
+/** agy 1.5.14 compacts with no compaction_update; its session log gains a checkpoint step. */
+const openCheckpointSession = Effect.fn("openCheckpointSession")(function* (options: {
+  readonly agentVersion?: string;
+  readonly onPrompt: (
+    index: number,
+    appendSteps: (types: ReadonlyArray<number>) => void,
+  ) => Effect.Effect<void>;
+}) {
+  const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const crypto = yield* SecureRandom.SecureRandom;
+  const mockAgentPath = yield* path.fromFileUrl(
+    new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+  );
+  const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+    prefix: "t3-agy-checkpoint-",
+  });
+  const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+  yield* fileSystem.makeDirectory(conversations, { recursive: true });
+  const appendSteps = (types: ReadonlyArray<number>) => {
+    const database = new NodeSqlite.DatabaseSync(path.join(conversations, "mock-session-1.db"));
+    try {
+      database.exec(
+        "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+      );
+      const insert = database.prepare("INSERT INTO steps (step_type, step_payload) VALUES (?, ?)");
+      for (const type of types) insert.run(type, Buffer.from("step"));
+    } finally {
+      database.close();
+    }
+  };
+  type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+  let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+  let runtimes = 0;
+  const prompts: Array<string> = [];
+  const instanceId = ProviderInstanceId.make("antigravity-checkpoint-test");
+  const adapter = yield* makeAntigravityAdapterV2({
+    instanceId,
+    selfInvocation: yield* resolveSelfInvocation(),
+    profileDirectory,
+    makeRuntime: (input) => {
+      runtimes += 1;
+      return makeAntigravityAcpRuntime({
+        ...input,
+        childProcessSpawner,
+        spawn: {
+          command: process.execPath,
+          args: [mockAgentPath],
+          cwd: input.cwd,
+          env: {
+            T3_ACP_ANTIGRAVITY: "1",
+            ...(options.agentVersion === undefined
+              ? {}
+              : { T3_ACP_AGENT_VERSION: options.agentVersion }),
+          },
+        },
+      }).pipe(
+        Effect.provideService(SecureRandom.SecureRandom, crypto),
+        Effect.map((runtime): RuntimeService => ({
+          ...runtime,
+          handleSessionUpdate: (handler) =>
+            Effect.sync(() => {
+              sessionUpdate = handler;
+            }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+          prompt: (payload, promptOptions) =>
+            Effect.gen(function* () {
+              const index = prompts.length;
+              prompts.push(
+                payload.prompt.map((block) => (block.type === "text" ? block.text : "")).join("\n"),
+              );
+              if (promptOptions?.dispatched !== undefined) {
+                yield* Deferred.succeed(promptOptions.dispatched, undefined);
+              }
+              if (sessionUpdate === undefined) {
+                return yield* Effect.die("the adapter must handle session updates");
+              }
+              yield* sessionUpdate(
+                normalizeAntigravitySessionUpdate({
+                  sessionId: "mock-session-1",
+                  update: { sessionUpdate: "usage_update", used: 900_000, size: 1_048_576 },
+                }),
+              );
+              yield* options.onPrompt(index, appendSteps);
+              return { stopReason: "end_turn" as const };
+            }),
+        })),
+      );
+    },
+    withProcess: (_stop, task) => task,
+    defaultModel: Effect.undefined,
+  });
+  const threadId = ThreadId.make("thread-antigravity-checkpoint");
+  const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    cwd: process.cwd(),
+  });
+  const session = yield* adapter.openSession({
+    threadId,
+    providerSessionId: ProviderSessionId.make("provider-session-antigravity-checkpoint"),
+    modelSelection,
+    runtimePolicy,
+  });
+  const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+  yield* session.events.pipe(
+    Stream.runForEach((event) => Queue.offer(events, event)),
+    Effect.forkScoped,
+  );
+  const providerThread = yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+  const until = (done: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+    Effect.gen(function* () {
+      const seen: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        seen.push(event);
+        if (done(event)) return seen;
+      }
+    });
+  const startTurn = (
+    ordinal: number,
+    messageText: string,
+    extra?: Partial<ProviderAdapter.ProviderAdapterV2TurnInput>,
+  ) =>
+    Effect.gen(function* () {
+      const turnInput = makeTurnInput({
+        threadId,
+        providerThread,
+        instanceId,
+        modelSelection,
+        runtimePolicy,
+        now: yield* DateTime.now,
+        ordinal,
+        messageText,
+      });
+      yield* session.startTurn({ ...turnInput, ...extra });
+      return turnInput;
+    });
+  return {
+    session,
+    providerThread,
+    prompts,
+    runtimes: () => runtimes,
+    startTurn,
+    until,
+    throughTerminal: until((event) => event.type === "turn.terminal"),
+  };
+});
+
+const compactionItems = (events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>) =>
+  events.flatMap((event) =>
+    event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+      ? [event.turnItem]
+      : [],
+  );
+
+// CORTEX_STEP_TYPE_USER_INPUT, _PLANNER_RESPONSE, and _CHECKPOINT.
+const [USER_INPUT_STEP, PLANNER_STEP, CHECKPOINT_STEP] = [14, 15, 23];
+
+describe("AntigravityAdapterV2 silent compaction", () => {
+  it.effect("projects a session log checkpoint as a compaction and resends T3 notes", () =>
+    Effect.gen(function* () {
+      const promptSteps = [
+        [USER_INPUT_STEP, PLANNER_STEP],
+        [USER_INPUT_STEP, PLANNER_STEP, CHECKPOINT_STEP, PLANNER_STEP],
+        [USER_INPUT_STEP, PLANNER_STEP],
+        [USER_INPUT_STEP, PLANNER_STEP],
+      ];
+      const opened = yield* openCheckpointSession({
+        onPrompt: (index, appendSteps) => Effect.sync(() => appendSteps(promptSteps[index] ?? [])),
+      });
+      const { prompts, startTurn } = opened;
+      const postCompactionSkills = {
+        skills: [{ path: "/skills/release/SKILL.md" }],
+      };
+
+      yield* startTurn(1, "first");
+      yield* opened.throughTerminal;
+      yield* startTurn(2, "second");
+      const compacted = yield* opened.throughTerminal;
+      const terminal = compacted.at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+      assert.equal(terminal?.type === "turn.terminal" && terminal.failure, null);
+      assert.lengthOf(compactionItems(compacted), 1);
+      assert.deepInclude(compactionItems(compacted)[0], {
+        status: "completed",
+        title: "Context compacted",
+      });
+      // The item lands before the turn's final update, so the projection persists it.
+      const compactionAt = compacted.findIndex(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+      );
+      const turnUpdatedAt = compacted.findLastIndex(
+        (event) => event.type === "provider_turn.updated",
+      );
+      assert.isBelow(compactionAt, turnUpdatedAt);
+      const thread = compacted.findLast((event) => event.type === "provider_thread.updated");
+      assert.equal(
+        thread?.type === "provider_thread.updated" && thread.providerThread.contextUsage,
+        null,
+      );
+
+      yield* startTurn(3, "third", { postCompactionSkills });
+      assert.lengthOf(compactionItems(yield* opened.throughTerminal), 0);
+      yield* startTurn(4, "/plan", { postCompactionSkills });
+      yield* opened.throughTerminal;
+      assert.equal(opened.runtimes(), 1, "a compaction does not restart the agent");
+      assert.include(prompts[0], "<t3_code_instructions>");
+      assert.notInclude(prompts[1], "<t3_code_instructions>");
+      assert.include(prompts[2], "<t3_code_instructions>");
+      assert.include(prompts[2], "<t3_post_compaction_skills>");
+      assert.include(prompts[2], "/skills/release/SKILL.md");
+      assert.notInclude(prompts[3], "<t3_post_compaction_skills>");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  // agy 1.5.11 answers a steered prompt once the next one arrives.
+  it.effect("keeps a checkpoint written before a steer", () =>
+    Effect.gen(function* () {
+      const checkpointed = yield* Deferred.make<void>();
+      const steered = yield* Deferred.make<void>();
+      const opened = yield* openCheckpointSession({
+        agentVersion: "1.5.11",
+        onPrompt: (index, appendSteps) =>
+          index === 0
+            ? Effect.sync(() => appendSteps([USER_INPUT_STEP, PLANNER_STEP, CHECKPOINT_STEP])).pipe(
+                Effect.andThen(Deferred.succeed(checkpointed, undefined)),
+                Effect.andThen(Deferred.await(steered)),
+              )
+            : Deferred.succeed(steered, undefined).pipe(
+                Effect.andThen(Effect.sync(() => appendSteps([USER_INPUT_STEP, PLANNER_STEP]))),
+              ),
+      });
+      const turnInput = yield* opened.startTurn(1, "first");
+      const started = yield* opened.until((event) => event.type === "provider_turn.updated");
+      const providerTurnId = started.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+      )[0]!;
+      yield* Deferred.await(checkpointed);
+      yield* opened.session.steerTurn({
+        threadId: turnInput.threadId,
+        runId: turnInput.runId,
+        providerThread: opened.providerThread,
+        providerTurnId,
+        message: {
+          messageId: MessageId.make("message-antigravity-checkpoint-steer"),
+          text: "keep going",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      const run = [...started, ...(yield* opened.throughTerminal)];
+      assert.lengthOf(opened.prompts, 2);
+      const terminal = run.at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+      assert.lengthOf(compactionItems(run), 1);
+    }).pipe(Effect.provide(layerSession)),
+  );
+});
+
 describe("AntigravityAdapterV2 session open", () => {
   it.effect.each([
     {

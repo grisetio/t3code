@@ -1,4 +1,5 @@
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import { formatPostCompactionSkillReminder } from "@t3tools/provider-core/server/postCompactionSkills";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   makeProviderTextDeltaCoalescer,
@@ -5586,6 +5587,209 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         "injected T3 context that Codex kept in its compacted history",
       );
     }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("injects the post-compaction skill reminder once, outside restored context", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "skills-thread";
+      const nativeTurnId = "skills-turn";
+      const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId,
+        codexInput: [{ type: "text", text: "work" }],
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        hasT3Mcp: true,
+      });
+      const postCompactionSkills = {
+        skills: [{ path: "/skills/review/SKILL.md" }],
+      };
+      const reminder = formatPostCompactionSkillReminder(postCompactionSkills)!;
+      const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" });
+      const transcript = makeCodexReplayTranscript({
+        scenario: "post-compaction-skills",
+        entries: [
+          ...entries.slice(0, 5),
+          {
+            type: "expect_outbound",
+            label: "name thread",
+            frame: {
+              id: 3,
+              method: "thread/name/set",
+              params: { threadId: nativeThreadId, name: CODEX_TEST_THREAD_TITLE },
+            },
+          },
+          { type: "emit_inbound", label: "named", frame: { id: 3, result: {} } },
+          {
+            type: "expect_outbound",
+            label: "skill reminder",
+            frame: {
+              id: 4,
+              method: "thread/inject_items",
+              params: {
+                threadId: nativeThreadId,
+                items: [
+                  {
+                    type: "message",
+                    role: "developer",
+                    content: [{ type: "input_text", text: reminder }],
+                  },
+                ],
+              },
+            },
+          },
+          { type: "emit_inbound", label: "reminded", frame: { id: 4, result: {} } },
+          {
+            type: "expect_outbound",
+            label: "turn/start",
+            frame: { id: 5, method: "turn/start", params },
+          },
+          {
+            type: "emit_inbound",
+            label: "turn/start",
+            frame: {
+              id: 5,
+              result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+            },
+          },
+          ...entries.slice(7),
+          {
+            type: "emit_inbound",
+            label: "compacted",
+            frame: {
+              method: "item/completed",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nativeTurnId,
+                item: { type: "contextCompaction", id: "compact-again" },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: "done",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+              },
+            },
+          },
+          {
+            type: "expect_outbound",
+            label: "restore context without the reminder",
+            frame: {
+              id: 6,
+              method: "thread/inject_items",
+              params: {
+                threadId: nativeThreadId,
+                items: Object.entries(params.additionalContext ?? {}).map(([key, entry]) => ({
+                  type: "message",
+                  role: "developer",
+                  content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
+                })),
+              },
+            },
+          },
+          { type: "emit_inbound", label: "restored", frame: { id: 6, result: {} } },
+        ],
+      });
+      const requests: Array<{ readonly method: string; readonly params: unknown }> = [];
+      const restoreRequested = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(transcript, undefined, (method, params) =>
+        Effect.suspend(() => {
+          requests.push({ method, params });
+          return method === "thread/inject_items" &&
+            requests.filter((request) => request.method === method).length === 2
+            ? Deferred.succeed(restoreRequested, undefined)
+            : Effect.void;
+        }),
+      );
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("test"),
+        threadId: harness.threadId,
+        providerSessionId: "skills-session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+      });
+      yield* harness.runtime.startTurn({
+        ...makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("skills-attempt"),
+          text: "work",
+        }),
+        postCompactionSkills,
+      });
+      yield* harness.firstTerminal;
+      yield* Deferred.await(restoreRequested);
+      assert.equal(harness.terminalEvents()[0]?.status, "completed");
+      const methods = requests.map((request) => request.method);
+      assert.isBelow(methods.indexOf("thread/inject_items"), methods.indexOf("turn/start"));
+      const turnStart = requests.find((request) => request.method === "turn/start")?.params;
+      assert.notInclude(JSON.stringify(turnStart), "t3_post_compaction_skills");
+      const restore = requests.filter((request) => request.method === "thread/inject_items")[1];
+      assert.notInclude(JSON.stringify(restore?.params), "t3_post_compaction_skills");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { case: "no remembered skills", text: "work", skills: false },
+    { case: "a slash command", text: "/review the diff", skills: true },
+  ] as const)("does not inject a skill reminder for $case", ({ text, skills }) =>
+    Effect.gen(function* () {
+      const nativeThreadId = `skills-skip-${skills}`;
+      const transcript = makeCodexReplayTranscript({
+        scenario: `post-compaction-skills-skip-${skills}`,
+        entries: codexReplayPreamble({ nativeThreadId, nativeTurnId: "skip-turn", prompt: text }),
+      });
+      const methods: Array<string> = [];
+      const harness = yield* makeCodexReplayHarness(transcript, undefined, (method) =>
+        Effect.sync(() => {
+          methods.push(method);
+        }),
+      );
+      yield* harness.runtime.startTurn({
+        ...makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`skills-skip-${skills}`),
+          text,
+        }),
+        ...(skills
+          ? {
+              postCompactionSkills: {
+                skills: [{ path: "/skills/review/SKILL.md" }],
+              },
+            }
+          : {}),
+      });
+      assert.include(methods, "turn/start");
+      assert.notInclude(methods, "thread/inject_items");
+    }).pipe(
+      Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,

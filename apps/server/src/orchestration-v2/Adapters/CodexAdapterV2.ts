@@ -131,6 +131,10 @@ import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
+  formatPostCompactionSkillReminder,
+  isSlashCommandPrompt,
+} from "@t3tools/provider-core/server/postCompactionSkills";
+import {
   DEVICE_APPROVAL_INSTRUCTIONS,
   DeviceApprovalInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -8428,6 +8432,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (!appThreadByNativeThread.has(threadId)) {
               appThreadByNativeThread.set(threadId, turnInput.threadId);
               yield* reportStartupPhase();
+            }
+            // One-shot, not additionalContext: Codex caps entries at 4 KB, skips unchanged values,
+            // and restoreAdditionalContext would replay a stale list after a later compaction.
+            // Retries and continuations pass no input; their first attempt already injected it.
+            const postCompactionReminder = formatPostCompactionSkillReminder(
+              turnInput.postCompactionSkills,
+            );
+            if (
+              postCompactionReminder !== undefined &&
+              codexInput.length > 0 &&
+              !isSlashCommandPrompt(turnInput.message.text)
+            ) {
+              yield* client
+                .request("thread/inject_items", {
+                  threadId,
+                  items: [
+                    {
+                      type: "message",
+                      role: "developer",
+                      content: [{ type: "input_text", text: postCompactionReminder }],
+                    },
+                  ],
+                })
+                .pipe(
+                  Effect.timeout("10 seconds"),
+                  Effect.catch((cause) =>
+                    Effect.logWarning("Failed to inject Codex post-compaction skill reminder.", {
+                      cause,
+                    }),
+                  ),
+                );
             }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
