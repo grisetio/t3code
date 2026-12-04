@@ -230,8 +230,10 @@ const makeFixture = Effect.fn("test.makeFixture")(function* (options?: {
   /** Holds the store's live-run read until this completes, as a busy database would. */
   readonly liveRunsRead?: Deferred.Deferred<void>;
 }) {
+  // `/tmp`, not `os.tmpdir()`: a long TMPDIR pushes the socket past the
+  // service's Unix socket path limit, and it then reports itself unsupported.
   const dir = yield* Effect.acquireRelease(
-    Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-elev-"))),
+    Effect.promise(() => NodeFSP.mkdtemp("/tmp/t3-elev-")),
     (directory) => Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
   );
   const socketPath = NodePath.join(dir, "elevation.sock");

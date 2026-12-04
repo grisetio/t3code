@@ -423,7 +423,9 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       step.status === DONE_STEP_STATUS;
     if (finished) return { completed: true, ...compacted };
     if (compactedCheckpointIndex === undefined) return failure;
-    return { ...failure, compactedCheckpointIndex };
+    return failure === undefined
+      ? { compactedCheckpointIndex }
+      : { ...failure, compactedCheckpointIndex };
   });
   promptBaselines.set(check, {
     root: before.root,

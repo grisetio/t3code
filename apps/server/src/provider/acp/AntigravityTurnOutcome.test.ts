@@ -123,7 +123,7 @@ const QUOTED_NOTICE = Buffer.from(
 );
 const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
-const failureOf = <A extends { readonly completed?: true } | undefined>(outcome: A) =>
+const failureOf = <A extends { readonly completed?: true | undefined } | undefined>(outcome: A) =>
   outcome?.completed === true ? assert.fail("expected no completed outcome") : outcome;
 
 describe("watchAntigravityPromptOutcome", () => {

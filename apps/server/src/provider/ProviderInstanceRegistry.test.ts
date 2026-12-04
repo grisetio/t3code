@@ -991,9 +991,10 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     () =>
       Effect.gen(function* () {
         const { instance, status, reads } = yield* makeClaudeDirectUsageInstance(500);
+        // The startup check holds the refresh lock first, and its failed read is not cached.
         const failed = yield* instance.snapshot.refresh;
         expect(failed.usageLimits?.unavailable?.reason).toBe("probeFailed");
-        expect(yield* Ref.get(reads)).toBe(1);
+        expect(yield* Ref.get(reads)).toBe(2);
 
         yield* Ref.set(status, 200);
         yield* instance.snapshot.refreshUsage!;
@@ -1002,14 +1003,14 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           28, 49,
         ]);
         expect(limitsOnly.usageLimits?.resetCredits).toMatchObject({ availableCount: 2 });
-        expect(yield* Ref.get(reads)).toBe(2);
+        expect(yield* Ref.get(reads)).toBe(3);
 
         // Manual refreshes within a minute reuse the read.
         yield* instance.snapshot.refreshUsage!;
         const full = yield* instance.snapshot.refresh;
         expect(full.usageLimits?.windows.map((window) => window.usedPercent)).toEqual([28, 49]);
         expect(full.usageLimits?.resetCredits).toMatchObject({ availableCount: 2 });
-        expect(yield* Ref.get(reads)).toBe(2);
+        expect(yield* Ref.get(reads)).toBe(3);
       }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerTest)),
   );
 
