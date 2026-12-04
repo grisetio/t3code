@@ -5,6 +5,8 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CodeOrchestrationInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
@@ -112,5 +114,69 @@ describe("T3 device instructions", () => {
     assert.include(withProxy, "including `delegate_task`");
     assert.include(withProxy, "tool_call({ name, arguments })");
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
+  });
+});
+
+describe("T3 orchestration instructions with device approval", () => {
+  const passwordSudo =
+    'A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p \'\' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.';
+
+  it("keep the password-based sudo recipe when device approval is off", () => {
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, passwordSudo);
+    assert.equal(t3CodeOrchestrationInstructions(), T3_CODE_ORCHESTRATION_INSTRUCTIONS);
+    assert.equal(t3CodeOrchestrationInstructions(false), T3_CODE_ORCHESTRATION_INSTRUCTIONS);
+    assert.deepEqual(t3CodeOrchestrationSections(true, false), t3CodeOrchestrationSections());
+    assert.equal(
+      t3OrchestrationSystemPrompt(true, true, false),
+      t3OrchestrationSystemPrompt(true, true),
+    );
+  });
+
+  it("drop only the password-based sudo recipe when device approval is on", () => {
+    const state = { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: true } as const;
+    const outputs = [
+      t3CodeOrchestrationInstructions(true),
+      t3CodeOrchestrationSections(false, true).join("\n\n"),
+      t3OrchestrationSystemPrompt(true, true, true)!,
+      t3OrchestrationPrompt({
+        prompt: "Install it.",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        orchestrationDelivered: false,
+        deviceInstructionsDelivered: false,
+        deviceApproval: true,
+      }),
+      t3AcpPromptWithInstructions({
+        prompt: "Install it.",
+        state: { ...state, deviceApproval: true },
+      }),
+    ];
+    for (const output of outputs) {
+      assert.notInclude(output, "sudo -S");
+      assert.notInclude(output, "sudo password");
+      assert.include(
+        output,
+        "A login, token, PIN or pairing code only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Asked only to schedule: `schedule_task` without running its prompt.",
+      );
+    }
+    assert.equal(
+      t3CodeOrchestrationInstructions(true),
+      T3_CODE_ORCHESTRATION_INSTRUCTIONS.replace(
+        passwordSudo,
+        "A login, token, PIN or pairing code only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Asked only to schedule: `schedule_task` without running its prompt.",
+      ),
+    );
+  });
+
+  it("reach ACP agents again when device approval changes mid-thread", () => {
+    const state = { interactionMode: "default", hasT3Mcp: true, hasDeviceTools: false } as const;
+    assert.notEqual(
+      t3AcpPromptWithInstructions({
+        prompt: "Install it.",
+        state: { ...state, deviceApproval: true },
+        previousState: { ...state, deviceApproval: false },
+      }),
+      "Install it.",
+    );
   });
 });

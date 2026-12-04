@@ -484,11 +484,10 @@ export interface AcpAdapterV2Flavor {
   /** The flavor's runtime refuses a version the policy rates broken when it starts. */
   readonly checksVersionAtHandshake?: boolean;
   /**
-   * Runs before `session/prompt`; the check reports a failure hidden by a clean stop or a
-   * retired (silent) prompt, or `completed` if the agent had finished. A failure restarts the
-   * runtime; a `broken` thread starts a fresh session. A prompt-steer passes its turn's first
-   * check as `turnStart`, so evidence from earlier in the turn still counts. A native context
-   * checkpoint the prompt wrote (`compactedCheckpointIndex`) is a compaction, not a failure.
+   * Runs before `session/prompt`; reports a failure hidden by a clean stop or a retired (silent)
+   * prompt, or `completed` if the agent finished. A failure restarts the runtime; a `broken` thread
+   * starts fresh. A prompt-steer passes its turn's first check as `turnStart` so earlier evidence
+   * counts. A native checkpoint the prompt wrote (`compactedCheckpointIndex`) is not a failure.
    */
   readonly watchPromptOutcome?: (
     sessionId: string,
@@ -10800,6 +10799,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
+            deviceApproval: deviceApproval.enabled(),
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -10845,7 +10845,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
-            deviceApproval: deviceApproval.enabled(),
+            deviceApproval: instructionState.deviceApproval,
             runtimePolicy: turnInput.runtimePolicy,
             pullRequestLinking:
               sessionSetup === null ||

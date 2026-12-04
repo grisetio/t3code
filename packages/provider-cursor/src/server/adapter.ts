@@ -3003,6 +3003,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             orchestrationDelivered: delivered.orchestration,
             deviceInstructionsDelivered: delivered.device,
             providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
+            deviceApproval: deviceApproval.enabled(),
             providerInstructionsDelivered: delivered.backgroundWait,
           });
           const userText =

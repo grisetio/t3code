@@ -130,6 +130,7 @@ describe("Pi device approval guidance", () => {
         result!.systemPrompt.includes("Never pipe a password into sudo."),
         deviceApproval,
       );
+      assert.equal(result!.systemPrompt.includes("sudo -S"), !deviceApproval);
     }
   });
 });

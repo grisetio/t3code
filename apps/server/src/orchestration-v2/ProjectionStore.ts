@@ -1941,10 +1941,8 @@ function waitingTurnItemAsPendingRequest(
 
 /**
  * Secret and elevation cards are answered while their agent waits in the run.
- * A link card's agent asked without waiting, so the card waits on the user
- * after its run, until the user writes in the thread again or a later run
- * completes, either of which moves past it. The shell SQL checks the later run
- * in its link queries.
+ * A link card's agent did not wait, so the card outlives its run until the user
+ * writes again or a later run completes. The shell SQL checks the later run too.
  */
 const waitsOnUser = (
   item: OrchestrationV2TurnItem,

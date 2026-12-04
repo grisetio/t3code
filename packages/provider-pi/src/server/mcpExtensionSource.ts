@@ -1,5 +1,5 @@
 // No T3 imports inside the string; resolve Pi and typebox from the user's Pi install.
-import { T3_CODE_ORCHESTRATION_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { t3CodeOrchestrationInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   DEVICE_APPROVAL_INSTRUCTIONS,
   PULL_REQUEST_LINKING_INSTRUCTIONS,
@@ -31,7 +31,8 @@ const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const DEVICE_APPROVAL_ENV = ${JSON.stringify(T3_PI_DEVICE_APPROVAL_ENV)};
-const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
+const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3CodeOrchestrationInstructions().trim())};
+const DEVICE_APPROVAL_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3CodeOrchestrationInstructions(true).trim())};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const DEVICE_APPROVAL_INSTRUCTIONS = ${JSON.stringify(DEVICE_APPROVAL_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -653,11 +654,12 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
+    const deviceApproval = env(DEVICE_APPROVAL_ENV) === "1";
     const instructions =
-      ORCHESTRATION_INSTRUCTIONS +
+      (deviceApproval ? DEVICE_APPROVAL_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) +
       "\\n\\n" +
       PULL_REQUEST_LINKING_INSTRUCTIONS +
-      (env(DEVICE_APPROVAL_ENV) === "1" ? "\\n\\n" + DEVICE_APPROVAL_INSTRUCTIONS : "");
+      (deviceApproval ? "\\n\\n" + DEVICE_APPROVAL_INSTRUCTIONS : "");
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       // A full prompt override bypasses Pi's later section rendering.
