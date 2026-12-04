@@ -6,10 +6,35 @@ import * as Schema from "effect/Schema";
 const decodeKnownTurnItemPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJson),
 );
+const decodeKnownTurnItemPayloadSync = Schema.decodeUnknownSync(
+  Schema.fromJsonString(OrchestrationV2TurnItemJson),
+);
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const decodeTurnItemJson = Schema.decodeUnknownEffect(OrchestrationV2TurnItemJson);
+const decodeTurnItemJsonSync = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
 const isUnknownTurnItemJson = hasUnknownUnionTag(OrchestrationV2TurnItemJson.members, "type");
 const warnedUnknownTurnItemTypes = new Set<string>();
+
+const unknownTurnItem = (payload: string) => {
+  const parsed = parseJson(payload);
+  return Option.isSome(parsed) && isUnknownTurnItemJson(parsed.value)
+    ? (parsed.value as Record<string, unknown>)
+    : undefined;
+};
+
+const asNotice = (raw: Record<string, unknown>) => {
+  const inProgress =
+    raw.status === "idle" ||
+    raw.status === "pending" ||
+    raw.status === "running" ||
+    raw.status === "waiting";
+  return {
+    ...raw,
+    type: "system_notice",
+    status: inProgress ? "cancelled" : raw.status,
+    message: `This item (${String(raw.type)}) was recorded by a newer version of T3 Code and can't be shown here.`,
+  };
+};
 
 /**
  * Rows written by a newer server can carry item types this one lacks; one such row must not make
@@ -17,11 +42,8 @@ const warnedUnknownTurnItemTypes = new Set<string>();
  * is left as is. Malformed rows of known types still fail.
  */
 export const decodeTurnItemPayload = Effect.fnUntraced(function* (payload: string) {
-  const parsed = parseJson(payload);
-  if (Option.isNone(parsed) || !isUnknownTurnItemJson(parsed.value)) {
-    return yield* decodeKnownTurnItemPayload(payload);
-  }
-  const raw = parsed.value as Record<string, unknown>;
+  const raw = unknownTurnItem(payload);
+  if (raw === undefined) return yield* decodeKnownTurnItemPayload(payload);
   const unknownType = String(raw.type);
   if (!warnedUnknownTurnItemTypes.has(unknownType)) {
     warnedUnknownTurnItemTypes.add(unknownType);
@@ -30,15 +52,13 @@ export const decodeTurnItemPayload = Effect.fnUntraced(function* (payload: strin
       firstItemId: raw.id,
     });
   }
-  const inProgress =
-    raw.status === "idle" ||
-    raw.status === "pending" ||
-    raw.status === "running" ||
-    raw.status === "waiting";
-  return yield* decodeTurnItemJson({
-    ...raw,
-    type: "system_notice",
-    status: inProgress ? "cancelled" : raw.status,
-    message: `This item (${unknownType}) was recorded by a newer version of T3 Code and can't be shown here.`,
-  });
+  return yield* decodeTurnItemJson(asNotice(raw));
 });
+
+/** `decodeTurnItemPayload` for synchronous loops: it throws instead of failing and does not log. */
+export const decodeTurnItemPayloadSync = (payload: string) => {
+  const raw = unknownTurnItem(payload);
+  return raw === undefined
+    ? decodeKnownTurnItemPayloadSync(payload)
+    : decodeTurnItemJsonSync(asNotice(raw));
+};

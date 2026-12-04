@@ -62,9 +62,7 @@ export function Sheet(props: SheetProps) {
                   type: "button",
                   icon: { name: "xmark", type: "sfSymbol" },
                   accessibilityLabel:
-                    props.title === undefined
-                      ? gt("Close")
-                      : gt("Close {title}", { title: props.title }),
+                    props.title === undefined ? gt`Close` : gt`Close ${{ title: props.title }}`,
                   identifier: `app-sheet-close-${screenId}`,
                   disabled: props.dismissDisabled,
                   onPress: close,

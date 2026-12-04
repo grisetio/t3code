@@ -2,7 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 
-import { decodeTurnItemPayload } from "./TurnItemPayload.ts";
+import { decodeTurnItemPayload, decodeTurnItemPayloadSync } from "./TurnItemPayload.ts";
 
 // A row as written by a server with device approval; this branch knows the type.
 const elevationRequest = {
@@ -82,3 +82,15 @@ it.effect("decodes elevation requests strictly, never as notices", () =>
     assert.isTrue(Exit.isFailure(exit));
   }),
 );
+
+it("reads unknown turn item types as notices on the synchronous path too", () => {
+  const item = decodeTurnItemPayloadSync(JSON.stringify({ ...futureItem, status: "running" }));
+  assert.strictEqual(item.type, "system_notice");
+  assert.strictEqual(String(item.id), futureItem.id);
+  assert.strictEqual(item.status, "cancelled");
+  assert.strictEqual(decodeTurnItemPayloadSync(JSON.stringify(elevationRequest)).type, "elevation_request");
+  assert.throws(() =>
+    decodeTurnItemPayloadSync(JSON.stringify({ ...elevationRequest, type: "system_notice" })),
+  );
+  assert.throws(() => decodeTurnItemPayloadSync("{not json"));
+});

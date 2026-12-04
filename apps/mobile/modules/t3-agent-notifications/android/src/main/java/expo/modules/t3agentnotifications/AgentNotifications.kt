@@ -49,6 +49,7 @@ object AgentNotifications {
   private const val ALERT_CHANNEL = "agent-alerts"
   private const val ACTIVITY_TAG = "t3-agent-activity"
   private const val ALERT_TAG = "t3-agent-alert"
+  private const val ALERT_THREAD_TAG = "$ALERT_TAG-thread:"
   private const val ACTIVITY_ID = 73001
   private const val EXTRA_ALERT_PATH = "expo.modules.t3agentnotifications.ALERT_PATH"
   private const val MAX_MESSAGE_AGE_MS = 10 * 60 * 1000L
@@ -90,6 +91,7 @@ object AgentNotifications {
     val manager = manager(context)
     manager.activeNotifications.filter {
       it.tag == ACTIVITY_TAG || it.tag == ALERT_TAG ||
+        it.tag?.startsWith(ALERT_THREAD_TAG) == true ||
         it.tag?.startsWith("$ALERT_TAG-summary:") == true
     }
       .forEach { manager.cancel(it.tag, it.id) }
@@ -116,13 +118,14 @@ object AgentNotifications {
     if (paths.isEmpty()) return
     val manager = manager(context)
     val active = manager.activeNotifications
+    val isAlert = { tag: String? -> tag == ALERT_TAG || tag?.startsWith(ALERT_THREAD_TAG) == true }
     val removed = active.filter {
-      it.tag == ALERT_TAG &&
+      isAlert(it.tag) &&
         it.notification.extras.getString(EXTRA_ALERT_PATH) in sudoPendingThreads
     }
     if (removed.isEmpty()) return
     removed.forEach { manager.cancel(it.tag, it.id) }
-    val remainingGroups = active.filter { it.tag == ALERT_TAG && it !in removed }
+    val remainingGroups = active.filter { isAlert(it.tag) && it !in removed }
       .map { it.notification.group }.toSet()
     removed.map { it.notification.group }.toSet().filter { it !in remainingGroups }
       .forEach { manager.cancel("$ALERT_TAG-summary:$it", 0) }
@@ -190,13 +193,14 @@ object AgentNotifications {
       val path = data["alert_path"]
       val visibleThread = threadOnScreen
       val onScreen = resumed && visibleThread != null && path == visibleThread
+      val current = advanceThreadAlert(prefs, data)
       // In front, the app already shows a waiting request, so its push posts silently; without
       // it, tapping the shade after the phone locks would reach only the full-unlock activity
       // entry. Our relay marks sudo pushes; upstream relays strip the marker, so an unmarked alert
       // for a thread JS reports as waiting on a request is that request's push.
       if (SudoApprovals.isSudoApproval(data)) {
         SudoApprovals.post(context, data, alertId, silent = resumed)
-      } else if (!onScreen && !(resumed && path in sudoPendingThreads)) {
+      } else if (!onScreen && current && !(resumed && path in sudoPendingThreads)) {
         postAlert(context, scheme, data, alertId)
       }
       prefs.edit().remove("seenAlerts").putString(
@@ -204,7 +208,7 @@ object AgentNotifications {
         (seen.takeLast(63) + alertId).joinToString("\n")
       ).apply()
       // Android drops posts to a blocked channel, so that alert shows nothing.
-      return !onScreen && (
+      return !onScreen && current && (
         Build.VERSION.SDK_INT < 26 ||
           manager(context).getNotificationChannel(ALERT_CHANNEL)?.importance !=
           NotificationManager.IMPORTANCE_NONE
@@ -222,37 +226,71 @@ object AgentNotifications {
     val title = data["alert_title"].orEmpty().take(120)
     // Grouped alerts list up to five 120-character thread titles.
     val body = data["alert_body"].orEmpty().take(608)
-    val id = alertId.hashCode()
-    val group = data["alert_group"]?.takeIf { it.isNotBlank() } ?: ALERT_TAG
+    val threadGroup = data["alert_group"]?.takeIf { it.isNotBlank() }
+    // alert_id is unique per turn; keying on the thread makes its next alert replace this one.
+    // The tag carries the whole group, since distinct groups can share a String hash.
+    val tag = threadGroup?.let { "$ALERT_THREAD_TAG$it" } ?: ALERT_TAG
+    val id = if (threadGroup != null) 0 else alertId.hashCode()
+    val group = threadGroup ?: ALERT_TAG
     val notification = base(context, ALERT_CHANNEL)
       .setContentTitle(title).setContentText(body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
       .setAutoCancel(true)
       .setGroup(group)
-      .setContentIntent(contentIntent(context, scheme, data["alert_path"], id))
+      .setContentIntent(
+        contentIntent(context, scheme, data["alert_path"], (threadGroup ?: alertId).hashCode()),
+      )
       .addExtras(Bundle().apply { putString(EXTRA_ALERT_PATH, data["alert_path"]) })
       .build()
-    manager(context).notify(ALERT_TAG, id, notification)
+    manager(context).notify(tag, id, notification)
+    postGroupSummary(context, scheme, group, data)
+  }
+
+  // updated_at is when the relay read the thread's current state, so unlike the turn's own
+  // time it never moves backward: a push stamped earlier than the thread's last alert is late.
+  private fun advanceThreadAlert(prefs: SharedPreferences, data: Map<String, String>): Boolean {
+    val group = data["alert_group"]?.takeIf { it.isNotBlank() }
+    val at = data["updated_at"]?.toLongOrNull()
+    if (group == null || at == null) return true
+    val times = prefs.getString("threadAlertTimes", null)?.lines().orEmpty()
+      .mapNotNull { line ->
+        val parts = line.split('\t', limit = 2)
+        parts.getOrNull(1)?.let { key -> parts[0].toLongOrNull()?.let { key to it } }
+      }
+      .toMap()
+    val late = at < (times[group] ?: Long.MIN_VALUE)
+    if (!late) {
+      val kept = (times - group).entries.toList().takeLast(63).map { "${it.value}\t${it.key}" }
+      prefs.edit().putString("threadAlertTimes", (kept + "$at\t$group").joinToString("\n")).apply()
+    }
+    return !late
+  }
+
+  private fun postGroupSummary(
+    context: Context,
+    scheme: String,
+    group: String,
+    data: Map<String, String>
+  ) {
     val children = manager(context).activeNotifications.filter {
       it.tag == ALERT_TAG && it.notification.group == group
     }
-    if (children.size > 1) {
-      val style = NotificationCompat.InboxStyle()
-      children.forEach {
-        style.addLine(it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT))
-      }
-      val summary = base(context, ALERT_CHANNEL)
-        .setContentTitle(title)
-        .setContentText(body)
-        .setStyle(style)
-        .setGroup(group)
-        .setGroupSummary(true)
-        .setSilent(true)
-        .setAutoCancel(true)
-        .setContentIntent(contentIntent(context, scheme, data["alert_path"], 0))
-        .build()
-      manager(context).notify("$ALERT_TAG-summary:$group", 0, summary)
+    if (children.size <= 1) return
+    val style = NotificationCompat.InboxStyle()
+    children.forEach {
+      style.addLine(it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TEXT))
     }
+    val summary = base(context, ALERT_CHANNEL)
+      .setContentTitle(data["alert_title"].orEmpty().take(120))
+      .setContentText(data["alert_body"].orEmpty().take(608))
+      .setStyle(style)
+      .setGroup(group)
+      .setGroupSummary(true)
+      .setSilent(true)
+      .setAutoCancel(true)
+      .setContentIntent(contentIntent(context, scheme, data["alert_path"], 0))
+      .build()
+    manager(context).notify("$ALERT_TAG-summary:$group", 0, summary)
   }
 
   /**
