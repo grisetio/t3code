@@ -211,6 +211,59 @@ describe("subscription widget snapshots", () => {
     expect(snapshot.providers[0]?.detail).toBe("Subscription remaining");
     expect(snapshot.providers[0]?.windows[0]?.remaining).toBe(20);
   });
+  it("includes Antigravity quotas with compact group labels", () => {
+    const snapshot = buildSubscriptionUsageSnapshot(
+      presentations([
+        provider({
+          instanceId: ProviderInstanceId.make("antigravity"),
+          driver: ProviderDriverKind.make("antigravity"),
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                id: "gemini-5h",
+                kind: "session",
+                label: "Gemini Models · 5-hour",
+                usedPercent: 15,
+                resetsAt: "2026-09-05T12:10:00.000Z",
+                windowDurationMins: 300,
+              },
+              {
+                id: "gemini-weekly",
+                kind: "weekly",
+                label: "Gemini Models · Weekly",
+                usedPercent: 78,
+                resetsAt: "2026-09-08T12:00:00.000Z",
+                windowDurationMins: 10080,
+              },
+              {
+                id: "3p-5h",
+                kind: "session",
+                label: "Claude and GPT models · 5-hour",
+                usedPercent: 0,
+                windowDurationMins: 300,
+              },
+            ],
+          },
+        }),
+      ]),
+      deepLink,
+    );
+    expect(snapshot.checkedAt).toBe(now);
+    expect(snapshot.providers).toHaveLength(1);
+    expect(snapshot.providers[0]).toMatchObject({
+      name: "Antigravity",
+      colors: { light: "#8c7bd1", dark: "#8c7bd1" },
+      detail: "Subscription remaining",
+      expiresAt: now + 10 * 60_000,
+      totalWindows: 3,
+      windows: [
+        { kind: "weekly", label: "Gemini 7d", remaining: 22 },
+        { kind: "session", label: "Gemini 5h", remaining: 85 },
+        { kind: "session", label: "Claude/GPT 5h", remaining: 100 },
+      ],
+    });
+  });
 });
 
 describe("subscription widget expiry", () => {

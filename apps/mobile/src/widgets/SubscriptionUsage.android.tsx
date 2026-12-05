@@ -70,7 +70,7 @@ export function SubscriptionUsage(props: SubscriptionUsageProps, environment: Wi
   ];
 
   const pad = 14;
-  const labelWidth = 92;
+  const labelWidth = 100;
   const footer = 16;
   const widgetWidth = environment.width ?? 320;
   const contentWidth = widgetWidth - pad * 2;
@@ -268,7 +268,8 @@ export function SubscriptionUsage(props: SubscriptionUsageProps, environment: Wi
   );
 
   const row = (line: Line) => {
-    const label = `${line.provider} ${line.type === "window" ? line.window.label : ""}`.trim();
+    const providerLabel = line.provider === "Antigravity" ? "Agy" : line.provider;
+    const label = `${providerLabel} ${line.type === "window" ? line.window.label : ""}`.trim();
     if (line.type === "note")
       return (
         <Row

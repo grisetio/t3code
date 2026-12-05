@@ -81,9 +81,11 @@ function SubscriptionUsage(
   const columns = providers.map((provider) => {
     const stale = provider.windows.length > 0 && now >= provider.expiresAt;
     const period =
-      widgetEnvironment.configuration?.[
-        provider.name === "Claude" ? "claudePeriod" : "codexPeriod"
-      ] ?? "auto";
+      provider.name === "Claude"
+        ? (widgetEnvironment.configuration?.claudePeriod ?? "auto")
+        : provider.name === "Codex"
+          ? (widgetEnvironment.configuration?.codexPeriod ?? "auto")
+          : "auto";
     const windows = stale
       ? []
       : provider.windows.filter((window) => period === "auto" || window.kind === period);
@@ -120,7 +122,13 @@ function SubscriptionUsage(
     const barModifiers = [
       progressViewStyle("linear"),
       frame({ height: 4 }),
-      ...(monochrome ? [] : [tint(provider.name === "Claude" ? "#d97757" : "#8e8e93")]),
+      ...(monochrome
+        ? []
+        : [
+            tint(
+              provider.colors?.[appearance] ?? (provider.name === "Claude" ? "#d97757" : "#8e8e93"),
+            ),
+          ]),
     ];
     if (accessory) {
       return (
