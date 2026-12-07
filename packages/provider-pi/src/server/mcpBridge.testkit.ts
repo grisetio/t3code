@@ -76,7 +76,6 @@ export async function loadMcpBridge(
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
-  const commands = new Map<string, (args: string) => Promise<void>>();
   const bashBuilds: Array<{ readonly cwd: string; readonly options: unknown }> = [];
   const bashRuns: Array<Record<string, unknown>> = [];
   const tools: RegisteredTool[] = [];
@@ -124,7 +123,6 @@ export async function loadMcpBridge(
       },
     },
     AbortSignal,
-    Buffer,
     NodeCrypto,
     NodePath,
     Type: {
@@ -175,8 +173,7 @@ export async function loadMcpBridge(
       });
     },
     pi: {
-      // Pi runs every handler for an event and keeps the last result. A returned
-      // system prompt becomes the forced prompt the next handler sees.
+      // Pi runs every handler for an event; keep the last result like its prompt chain.
       on: (name: string, handler: AgentStartHook) => {
         const previous = handlers.get(name);
         // The trust notice shares events with the hooks under test; folders here are trusted.
@@ -188,24 +185,12 @@ export async function loadMcpBridge(
             ? run
             : async (event, ctx) => {
                 const first = await previous(event, ctx);
-                const next =
-                  first?.systemPrompt === undefined
-                    ? event
-                    : {
-                        ...event,
-                        systemPrompt: first.systemPrompt,
-                        systemPromptOptions: {
-                          ...event.systemPromptOptions,
-                          forceSystemPrompt: first.systemPrompt,
-                        },
-                      };
-                return (await run(next, ctx)) ?? first;
+                return (await run(event, ctx)) ?? first;
               },
         );
       },
       getSettings: () => options.bash?.settings ?? {},
-      registerCommand: (name: string, command: { handler: (args: string) => Promise<void> }) =>
-        commands.set(name, command.handler),
+      registerCommand: () => {},
       registerTool: (tool: RegisteredTool) => {
         if (options.allowsTool && !options.allowsTool(tool.name)) return;
         const index = tools.findIndex((current) => current.name === tool.name);
@@ -272,7 +257,6 @@ export async function loadMcpBridge(
   };
   return {
     handlers,
-    commands,
     tools,
     declaredTools,
     callableTools: () => callableTools().map((tool) => tool.name),

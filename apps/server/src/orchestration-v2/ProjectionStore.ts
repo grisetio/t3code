@@ -107,7 +107,6 @@ import type * as Statement from "effect/sql/Statement";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
-import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
@@ -571,26 +570,6 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
-/** Root-agent rows a post-compaction skill reminder is derived from, ordered newest first. */
-export interface ProjectionPostCompactionSkillSources {
-  readonly compaction: {
-    readonly id: TurnItemId;
-    readonly ordinal: number;
-    readonly runId: RunId;
-  };
-  readonly toolItems: ReadonlyArray<{
-    readonly ordinal: number;
-    readonly type: "dynamic_tool" | "command_execution";
-    readonly toolName: string | null;
-    readonly input: unknown;
-  }>;
-  readonly userMessages: ReadonlyArray<{
-    readonly ordinal: number;
-    readonly text: string;
-    readonly contextRecords: unknown;
-  }>;
-}
-
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -916,15 +895,6 @@ export interface ProjectionStoreV2Shape {
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
-  /**
-   * The latest completed root compaction of a provider thread that no eligible later run has
-   * completed past yet, with the rows its skills are read from. Undefined when none is pending.
-   */
-  readonly getPostCompactionSkillSources: (input: {
-    readonly threadId: ThreadId;
-    readonly providerThreadId: ProviderThreadId;
-    readonly currentRunId: RunId;
-  }) => Effect.Effect<ProjectionPostCompactionSkillSources | undefined, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
     kind: ProjectionRecoveryKind,
     projects?: {
@@ -1576,14 +1546,6 @@ const decodeContextTransferPayload = Schema.decodeUnknownEffect(
 
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
-
-function parseJsonOrUndefined(json: string): unknown {
-  try {
-    return JSON.parse(json);
-  } catch {
-    return undefined;
-  }
-}
 
 function parseEncodedPayload(json: string): Record<string, unknown> {
   return JSON.parse(json) as Record<string, unknown>;
@@ -7076,203 +7038,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.mapError(controlReadError(threadId)),
       );
 
-    const getPostCompactionSkillSources: ProjectionStoreV2Shape["getPostCompactionSkillSources"] =
-      ({ threadId, providerThreadId, currentRunId }) =>
-        sql
-          .withTransaction(
-            Effect.gen(function* () {
-              // Ends every turn without a compaction after one indexed seek.
-              const compactions = yield* sql<{
-                readonly turn_item_id: TurnItemId;
-                readonly ordinal: number;
-                readonly run_id: RunId;
-                readonly run_ordinal: number;
-                readonly completed_at: string;
-              }>`
-                SELECT item.turn_item_id, item.ordinal, item.run_id, run.ordinal AS run_ordinal,
-                  COALESCE(json_extract(item.payload_json, '$.completedAt'), item.updated_at)
-                    AS completed_at
-                FROM orchestration_v2_projection_turn_items AS item
-                  INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
-                INNER JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
-                LEFT JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id
-                WHERE item.thread_id = ${threadId}
-                  AND item.type = 'compaction' AND item.status = 'completed'
-                  AND item.parent_item_id IS NULL
-                  AND (node.node_id IS NULL OR (node.kind <> 'subagent' AND (node.parent_node_id IS NULL OR node.parent_node_id = node.root_node_id)))
-                  AND (item.provider_thread_id IS NULL OR item.provider_thread_id = ${providerThreadId})
-                  AND run.thread_id = ${threadId}
-                  AND run.provider_thread_id = ${providerThreadId}
-                  AND run.status <> 'rolled_back'
-                ORDER BY item.ordinal DESC
-              `;
-              if (compactions.length === 0) return undefined;
-
-              // Same rule as contextBoundaryOrdinal. A steering restart replaces userMessageId,
-              // so the run's first prompt item decides whether a schedule started it.
-              const freshRuns = yield* sql<{
-                readonly run_id: RunId;
-                readonly ordinal: number;
-                readonly counts: number;
-                readonly scheduled: number;
-              }>`
-                SELECT run.run_id, run.ordinal,
-                  run.status <> 'queued' AND NOT (
-                    run.status = 'cancelled'
-                    AND json_extract(run.payload_json, '$.startedAt') IS NULL
-                    AND json_extract(run.payload_json, '$.restartContinuationOfRunId') IS NULL
-                  ) AS counts,
-                  COALESCE(
-                    (
-                      SELECT json_extract(prompt.payload_json, '$.scheduledTaskId') IS NOT NULL
-                      FROM orchestration_v2_projection_turn_items AS prompt
-                      WHERE prompt.run_id = run.run_id AND prompt.type = 'user_message'
-                      ORDER BY prompt.ordinal ASC
-                      LIMIT 1
-                    ),
-                    (
-                      SELECT json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
-                      FROM orchestration_v2_projection_messages AS message
-                      WHERE message.message_id = json_extract(run.payload_json, '$.userMessageId')
-                    ),
-                    0
-                  ) AS scheduled
-                FROM orchestration_v2_projection_runs AS run
-                WHERE run.thread_id = ${threadId}
-                  AND json_extract(run.payload_json, '$.freshContext') = 1
-              `;
-              const scheduledRunIds = freshRuns
-                .filter((run) => run.scheduled === 1)
-                .map((run) => run.run_id);
-              const boundary = freshRuns.reduce(
-                (latest, run) =>
-                  run.counts === 1 && run.scheduled !== 1 ? Math.max(latest, run.ordinal) : latest,
-                0,
-              );
-              const compaction = compactions.find(
-                (row) => row.run_ordinal >= boundary && !scheduledRunIds.includes(row.run_id),
-              );
-              if (compaction === undefined) return undefined;
-
-              const runScope = sql`
-                run.thread_id = ${threadId}
-                AND run.provider_thread_id = ${providerThreadId}
-                AND run.status NOT IN ('rolled_back', 'queued')
-                AND run.ordinal >= ${boundary}
-                AND run.run_id NOT IN (SELECT value FROM json_each(${encodeIdList(scheduledRunIds)}))
-              `;
-
-              // Only one run is active at a time, so any other run that completed after the
-              // compaction started after it too, whatever its ordinal. A resumed turn carries no
-              // reminder and a dropped prompt never reached the provider, so neither counts.
-              const followers = yield* sql<{
-                readonly role: string | null;
-                readonly text: string | null;
-              }>`
-                SELECT message.role, substr(json_extract(message.payload_json, '$.text'), 1, 512) AS text
-                FROM orchestration_v2_projection_runs AS run
-                LEFT JOIN orchestration_v2_projection_messages AS message
-                  ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
-                WHERE ${runScope}
-                  AND run.status = 'completed'
-                  AND run.run_id NOT IN (${compaction.run_id}, ${currentRunId})
-                  AND run.completed_at > ${compaction.completed_at}
-                  AND json_extract(run.payload_json, '$.freshContext') IS NOT 1
-                  AND json_extract(run.payload_json, '$.manualContinuationOfRunId') IS NULL
-                  AND json_extract(run.payload_json, '$.restartContinuationOfRunId') IS NULL
-                  AND NOT (
-                    COALESCE(json_extract(message.payload_json, '$.createdBy'), '') = 'agent'
-                    AND COALESCE(json_extract(message.payload_json, '$.creationSource'), '') = 'provider'
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
-                    WHERE turn.provider_thread_id = ${providerThreadId}
-                      AND turn.run_attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
-                      AND json_extract(turn.payload_json, '$.promptDropped') = 1
-                  )
-                ORDER BY run.completed_at ASC
-                LIMIT 64
-              `;
-              const delivered = followers.some(
-                (row) => !isSlashCommandMessage({ role: row.role ?? "user", text: row.text ?? "" }),
-              );
-              if (delivered) return undefined;
-
-              // Root-agent rows only: a native subagent's reads never entered the root context.
-              // The instr checks skip parsing payloads that cannot name a skill.
-              const toolRows = yield* sql<{
-                readonly ordinal: number;
-                readonly type: "dynamic_tool" | "command_execution";
-                readonly tool_name: string | null;
-                readonly input_type: string | null;
-                readonly input: string | number | null;
-              }>`
-                SELECT item.ordinal, item.type,
-                  json_extract(item.payload_json, '$.toolName') AS tool_name,
-                  json_type(item.payload_json, '$.input') AS input_type,
-                  json_extract(item.payload_json, '$.input') AS input
-                FROM orchestration_v2_projection_turn_items AS item
-                  INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
-                INNER JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
-                LEFT JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id
-                WHERE item.thread_id = ${threadId}
-                  AND item.type IN ('dynamic_tool', 'command_execution')
-                  AND item.status = 'completed'
-                  AND item.parent_item_id IS NULL
-                  AND (node.node_id IS NULL OR (node.kind <> 'subagent' AND (node.parent_node_id IS NULL OR node.parent_node_id = node.root_node_id)))
-                  AND (item.provider_thread_id IS NULL OR item.provider_thread_id = ${providerThreadId})
-                  AND (instr(item.payload_json, 'SKILL.md') > 0 OR instr(item.payload_json, '"Skill"') > 0)
-                  AND ${runScope}
-                ORDER BY item.ordinal DESC
-              `;
-              const messageRows = yield* sql<{
-                readonly ordinal: number;
-                readonly text: string | null;
-                readonly records: string | null;
-              }>`
-                SELECT item.ordinal,
-                  substr(json_extract(message.payload_json, '$.text'), 1, 512) AS text,
-                  json_extract(message.payload_json, '$.context.records') AS records
-                FROM orchestration_v2_projection_turn_items AS item
-                  INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
-                INNER JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
-                INNER JOIN orchestration_v2_projection_messages AS message
-                  ON message.message_id = json_extract(item.payload_json, '$.messageId')
-                WHERE item.thread_id = ${threadId}
-                  AND item.type = 'user_message'
-                  AND item.parent_item_id IS NULL
-                  AND message.role = 'user'
-                  AND (instr(message.payload_json, '"skill"') > 0 OR instr(message.payload_json, '/skill:') > 0)
-                  AND ${runScope}
-                ORDER BY item.ordinal DESC
-              `;
-              return {
-                compaction: {
-                  id: compaction.turn_item_id,
-                  ordinal: compaction.ordinal,
-                  runId: compaction.run_id,
-                },
-                toolItems: toolRows.map((row) => ({
-                  ordinal: row.ordinal,
-                  type: row.type,
-                  toolName: row.tool_name,
-                  input:
-                    (row.input_type === "object" || row.input_type === "array") &&
-                    typeof row.input === "string"
-                      ? parseJsonOrUndefined(row.input)
-                      : row.input,
-                })),
-                userMessages: messageRows.map((row) => ({
-                  ordinal: row.ordinal,
-                  text: row.text ?? "",
-                  contextRecords:
-                    row.records === null ? undefined : parseJsonOrUndefined(row.records),
-                })),
-              } satisfies ProjectionPostCompactionSkillSources;
-            }),
-          )
-          .pipe(Effect.mapError(controlReadError(threadId)));
-
     const getMessageCount: ProjectionStoreV2Shape["getMessageCount"] = (threadId) =>
       sql<{
         count: number;
@@ -10900,7 +10665,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
-      getPostCompactionSkillSources: readOnReader(getPostCompactionSkillSources),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       hasRunInterruptRequest: readOnReader(hasRunInterruptRequest),

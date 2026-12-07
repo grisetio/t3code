@@ -43,7 +43,6 @@ import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
-import type { PostCompactionSkillReminder } from "./postCompactionSkills.ts";
 import type {
   ProviderSelectionTransitionInput,
   ProviderSelectionTransitionPlan,
@@ -613,8 +612,6 @@ export interface ProviderAdapterV2TurnInput {
     /** ISO time the note was last set, so a resent note reads as earlier state, not news. */
     readonly updatedAt?: string;
   }>;
-  /** One-shot reminder of skills loaded before the latest completed compaction. */
-  readonly postCompactionSkills?: PostCompactionSkillReminder;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

@@ -543,11 +543,7 @@ const openCheckpointSession = Effect.fn("openCheckpointSession")(function* (opti
         if (done(event)) return seen;
       }
     });
-  const startTurn = (
-    ordinal: number,
-    messageText: string,
-    extra?: Partial<ProviderAdapter.ProviderAdapterV2TurnInput>,
-  ) =>
+  const startTurn = (ordinal: number, messageText: string) =>
     Effect.gen(function* () {
       const turnInput = makeTurnInput({
         threadId,
@@ -559,7 +555,7 @@ const openCheckpointSession = Effect.fn("openCheckpointSession")(function* (opti
         ordinal,
         messageText,
       });
-      yield* session.startTurn({ ...turnInput, ...extra });
+      yield* session.startTurn(turnInput);
       return turnInput;
     });
   return {
@@ -590,15 +586,11 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         [USER_INPUT_STEP, PLANNER_STEP],
         [USER_INPUT_STEP, PLANNER_STEP, CHECKPOINT_STEP, PLANNER_STEP],
         [USER_INPUT_STEP, PLANNER_STEP],
-        [USER_INPUT_STEP, PLANNER_STEP],
       ];
       const opened = yield* openCheckpointSession({
         onPrompt: (index, appendSteps) => Effect.sync(() => appendSteps(promptSteps[index] ?? [])),
       });
       const { prompts, startTurn } = opened;
-      const postCompactionSkills = {
-        skills: [{ path: "/skills/release/SKILL.md" }],
-      };
 
       yield* startTurn(1, "first");
       yield* opened.throughTerminal;
@@ -626,17 +618,12 @@ describe("AntigravityAdapterV2 silent compaction", () => {
         null,
       );
 
-      yield* startTurn(3, "third", { postCompactionSkills });
+      yield* startTurn(3, "third");
       assert.lengthOf(compactionItems(yield* opened.throughTerminal), 0);
-      yield* startTurn(4, "/plan", { postCompactionSkills });
-      yield* opened.throughTerminal;
       assert.equal(opened.runtimes(), 1, "a compaction does not restart the agent");
       assert.include(prompts[0], "<t3_code_instructions>");
       assert.notInclude(prompts[1], "<t3_code_instructions>");
       assert.include(prompts[2], "<t3_code_instructions>");
-      assert.include(prompts[2], "<t3_post_compaction_skills>");
-      assert.include(prompts[2], "/skills/release/SKILL.md");
-      assert.notInclude(prompts[3], "<t3_post_compaction_skills>");
     }).pipe(Effect.provide(layerSession)),
   );
 

@@ -1,5 +1,4 @@
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
-import { formatPostCompactionSkillReminder } from "@t3tools/provider-core/server/postCompactionSkills";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   makeProviderTextDeltaCoalescer,
@@ -46,6 +45,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
@@ -962,6 +962,49 @@ function withConfigReads(
   threadName?: string,
 ): CodexReplay.CodexAppServerReplayTranscript {
   return { ...transcript, entries: withConfigReadBeforeTurnStart(transcript.entries, threadName) };
+}
+
+/** The history read every compaction makes to restore the skills its thread loaded. */
+function codexSkillHistoryRead(input: {
+  readonly id: number;
+  readonly threadId: string;
+  readonly cwd?: string;
+  readonly items?: ReadonlyArray<unknown>;
+}): Array<CodexReplay.CodexAppServerReplayEntry> {
+  return [
+    {
+      type: "expect_outbound",
+      label: "skill history",
+      frame: {
+        id: input.id,
+        method: "thread/read",
+        params: { threadId: input.threadId, includeTurns: true },
+      },
+    },
+    {
+      type: "emit_inbound",
+      label: "skill history",
+      frame: {
+        id: input.id,
+        result: {
+          thread: {
+            id: input.threadId,
+            cwd: input.cwd ?? "/workspace",
+            turns:
+              input.items === undefined
+                ? []
+                : [{ id: "history-turn", status: "completed", items: input.items }],
+          },
+        },
+      },
+    },
+  ];
+}
+
+/** Completes `emitted` once the replay reaches the inbound entry with `label`. */
+function onReplayEmit(label: string, emitted: Deferred.Deferred<void>) {
+  return (entry: { readonly label?: string | undefined }) =>
+    entry.label === label ? Deferred.succeed(emitted, undefined) : Effect.void;
 }
 
 function makeCodexReplayTranscript(input: {
@@ -5410,22 +5453,21 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             },
           },
           { type: "emit_inbound", label: "restored", frame: { id: 4, result: {} } },
+          ...codexSkillHistoryRead({ id: 5, threadId: nativeThreadId }),
         ],
       });
       // Codex queues items injected mid-turn as pending input and samples again.
       const wireOrder: Array<string> = [];
-      const restoreRequested = yield* Deferred.make<void>();
+      const historyRead = yield* Deferred.make<void>();
       const harness = yield* makeCodexReplayHarness(
         transcript,
         undefined,
         (method) =>
-          method === "thread/inject_items"
-            ? Effect.sync(() => wireOrder.push(method)).pipe(
-                Effect.andThen(Deferred.succeed(restoreRequested, undefined)),
-              )
+          method === "thread/inject_items" || method === "thread/read"
+            ? Effect.sync(() => wireOrder.push(method))
             : Effect.void,
         undefined,
-        undefined,
+        onReplayEmit("skill history", historyRead),
         undefined,
         undefined,
         (method) =>
@@ -5474,12 +5516,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection,
       });
       yield* harness.firstTerminal;
-      yield* Deferred.await(restoreRequested);
+      yield* Deferred.await(historyRead);
       assert.equal(harness.terminalEvents()[0]?.status, "completed");
       assert.deepEqual(
         wireOrder,
-        ["item/completed", "turn/completed", "thread/inject_items"],
-        "restored T3 context while the compacting native turn was still running",
+        ["item/completed", "turn/completed", "thread/inject_items", "thread/read"],
+        "restored T3 context or skills while the compacting native turn was still running",
       );
     }).pipe(
       Effect.provide(
@@ -5555,11 +5597,23 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             },
           },
+          ...codexSkillHistoryRead({ id: 4, threadId: nativeThreadId }),
         ],
       });
       const requested: Array<string> = [];
-      const harness = yield* makeCodexReplayHarness(transcript, undefined, (method) =>
-        Effect.sync(() => requested.push(method)),
+      const historyRead = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(
+        transcript,
+        undefined,
+        (method) => Effect.sync(() => requested.push(method)),
+        undefined,
+        onReplayEmit("skill history", historyRead),
+        undefined,
+        undefined,
+        (method) =>
+          method === "item/completed" || method === "turn/completed"
+            ? Effect.sync(() => requested.push(method))
+            : Effect.void,
       );
       yield* (yield* McpProviderSessions.McpProviderSessions).set({
         environmentId: EnvironmentId.make("test"),
@@ -5580,216 +5634,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         }),
       );
       yield* harness.firstTerminal;
+      yield* Deferred.await(historyRead);
       assert.equal(harness.terminalEvents()[0]?.status, "completed");
       assert.notInclude(
         requested,
         "thread/inject_items",
         "injected T3 context that Codex kept in its compacted history",
       );
+      assert.deepEqual(requested.slice(-3), ["item/completed", "turn/completed", "thread/read"]);
     }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
-        ),
-      ),
-    ),
-  );
-
-  it.effect("injects the post-compaction skill reminder once, outside restored context", () =>
-    Effect.gen(function* () {
-      const nativeThreadId = "skills-thread";
-      const nativeTurnId = "skills-turn";
-      const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
-        nativeThreadId,
-        codexInput: [{ type: "text", text: "work" }],
-        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
-        modelSelection: CODEX_TEST_MODEL_SELECTION,
-        hasT3Mcp: true,
-      });
-      const postCompactionSkills = {
-        skills: [{ path: "/skills/review/SKILL.md" }],
-      };
-      const reminder = formatPostCompactionSkillReminder(postCompactionSkills)!;
-      const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" });
-      const transcript = makeCodexReplayTranscript({
-        scenario: "post-compaction-skills",
-        entries: [
-          ...entries.slice(0, 5),
-          {
-            type: "expect_outbound",
-            label: "name thread",
-            frame: {
-              id: 3,
-              method: "thread/name/set",
-              params: { threadId: nativeThreadId, name: CODEX_TEST_THREAD_TITLE },
-            },
-          },
-          { type: "emit_inbound", label: "named", frame: { id: 3, result: {} } },
-          {
-            type: "expect_outbound",
-            label: "skill reminder",
-            frame: {
-              id: 4,
-              method: "thread/inject_items",
-              params: {
-                threadId: nativeThreadId,
-                items: [
-                  {
-                    type: "message",
-                    role: "developer",
-                    content: [{ type: "input_text", text: reminder }],
-                  },
-                ],
-              },
-            },
-          },
-          { type: "emit_inbound", label: "reminded", frame: { id: 4, result: {} } },
-          {
-            type: "expect_outbound",
-            label: "turn/start",
-            frame: { id: 5, method: "turn/start", params },
-          },
-          {
-            type: "emit_inbound",
-            label: "turn/start",
-            frame: {
-              id: 5,
-              result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
-            },
-          },
-          ...entries.slice(7),
-          {
-            type: "emit_inbound",
-            label: "compacted",
-            frame: {
-              method: "item/completed",
-              params: {
-                threadId: nativeThreadId,
-                turnId: nativeTurnId,
-                item: { type: "contextCompaction", id: "compact-again" },
-              },
-            },
-          },
-          {
-            type: "emit_inbound",
-            label: "done",
-            frame: {
-              method: "turn/completed",
-              params: {
-                threadId: nativeThreadId,
-                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
-              },
-            },
-          },
-          {
-            type: "expect_outbound",
-            label: "restore context without the reminder",
-            frame: {
-              id: 6,
-              method: "thread/inject_items",
-              params: {
-                threadId: nativeThreadId,
-                items: Object.entries(params.additionalContext ?? {}).map(([key, entry]) => ({
-                  type: "message",
-                  role: "developer",
-                  content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
-                })),
-              },
-            },
-          },
-          { type: "emit_inbound", label: "restored", frame: { id: 6, result: {} } },
-        ],
-      });
-      const requests: Array<{ readonly method: string; readonly params: unknown }> = [];
-      const restoreRequested = yield* Deferred.make<void>();
-      const harness = yield* makeCodexReplayHarness(transcript, undefined, (method, params) =>
-        Effect.suspend(() => {
-          requests.push({ method, params });
-          return method === "thread/inject_items" &&
-            requests.filter((request) => request.method === method).length === 2
-            ? Deferred.succeed(restoreRequested, undefined)
-            : Effect.void;
-        }),
-      );
-      yield* (yield* McpProviderSessions.McpProviderSessions).set({
-        environmentId: EnvironmentId.make("test"),
-        threadId: harness.threadId,
-        providerSessionId: "skills-session",
-        providerInstanceId: ProviderInstanceId.make("codex"),
-        endpoint: "http://127.0.0.1:43123/mcp",
-        authorizationHeader: "Bearer test",
-        browserToolsAvailable: true,
-      });
-      yield* harness.runtime.startTurn({
-        ...makeCodexTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("skills-attempt"),
-          text: "work",
-        }),
-        postCompactionSkills,
-      });
-      yield* harness.firstTerminal;
-      yield* Deferred.await(restoreRequested);
-      assert.equal(harness.terminalEvents()[0]?.status, "completed");
-      const methods = requests.map((request) => request.method);
-      assert.isBelow(methods.indexOf("thread/inject_items"), methods.indexOf("turn/start"));
-      const turnStart = requests.find((request) => request.method === "turn/start")?.params;
-      assert.notInclude(JSON.stringify(turnStart), "t3_post_compaction_skills");
-      const restore = requests.filter((request) => request.method === "thread/inject_items")[1];
-      assert.notInclude(JSON.stringify(restore?.params), "t3_post_compaction_skills");
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
-        ),
-      ),
-    ),
-  );
-
-  it.effect.each([
-    { case: "no remembered skills", text: "work", skills: false },
-    { case: "a slash command", text: "/review the diff", skills: true },
-  ] as const)("does not inject a skill reminder for $case", ({ text, skills }) =>
-    Effect.gen(function* () {
-      const nativeThreadId = `skills-skip-${skills}`;
-      const transcript = makeCodexReplayTranscript({
-        scenario: `post-compaction-skills-skip-${skills}`,
-        entries: codexReplayPreamble({ nativeThreadId, nativeTurnId: "skip-turn", prompt: text }),
-      });
-      const methods: Array<string> = [];
-      const harness = yield* makeCodexReplayHarness(transcript, undefined, (method) =>
-        Effect.sync(() => {
-          methods.push(method);
-        }),
-      );
-      yield* harness.runtime.startTurn({
-        ...makeCodexTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make(`skills-skip-${skills}`),
-          text,
-        }),
-        ...(skills
-          ? {
-              postCompactionSkills: {
-                skills: [{ path: "/skills/review/SKILL.md" }],
-              },
-            }
-          : {}),
-      });
-      assert.include(methods, "turn/start");
-      assert.notInclude(methods, "thread/inject_items");
-    }).pipe(
-      Effect.scoped,
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,
@@ -5847,9 +5700,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             },
           },
+          ...codexSkillHistoryRead({ id: 4, threadId: nativeThreadId }),
         ],
       });
-      const harness = yield* makeCodexReplayHarness(transcript);
+      const wireOrder: Array<string> = [];
+      const historyRead = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(
+        transcript,
+        undefined,
+        (method) =>
+          method === "thread/read" ? Effect.sync(() => wireOrder.push(method)) : Effect.void,
+        undefined,
+        onReplayEmit("skill history", historyRead),
+        undefined,
+        undefined,
+        (method) =>
+          Effect.sync(() => {
+            if (method === "item/completed" || method === "turn/completed") wireOrder.push(method);
+          }),
+      );
       assert.isDefined(harness.runtime.compactThread);
       yield* harness.runtime.compactThread!(
         makeCodexTestTurnInput({
@@ -5861,6 +5730,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         }),
       );
       yield* harness.firstTerminal;
+      yield* Deferred.await(historyRead);
       const items = harness.events.flatMap((event) =>
         event.type === "turn_item.updated" && event.turnItem.type === "compaction"
           ? [event.turnItem]
@@ -5871,6 +5741,428 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ["running", "completed"],
       );
       assert.equal(items[0]?.id, items[1]?.id);
+      assert.equal(harness.terminalEvents()[0]?.status, "completed");
+      assert.deepEqual(wireOrder, ["item/completed", "turn/completed", "thread/read"]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("restores the catalog skills a thread loaded inside each compacting turn", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const repo = path.join(root, "repo");
+      const skillPath = (name: string) => path.join(root, "skills", name, "SKILL.md");
+      const writeFile = (file: string, body: string) =>
+        fileSystem
+          .makeDirectory(path.dirname(file), { recursive: true })
+          .pipe(Effect.andThen(fileSystem.writeFileString(file, body)));
+      for (const name of ["release", "review", "hidden", "off"]) {
+        yield* writeFile(skillPath(name), `${name} v1`);
+      }
+      yield* writeFile(path.join(repo, "docs", "release", "SKILL.md"), "repo notes");
+
+      const nativeThreadId = "skill-restore-thread";
+      const history = [
+        {
+          type: "userMessage",
+          id: "user-1",
+          content: [
+            {
+              type: "text",
+              text: "ship with $release and $hidden or $off today",
+              text_elements: [],
+            },
+            { type: "skill", name: "review", path: skillPath("review") },
+          ],
+        },
+        {
+          type: "commandExecution",
+          id: "read-repo-skill",
+          command: "cat docs/release/SKILL.md",
+          cwd: repo,
+          status: "completed",
+          commandActions: [
+            {
+              type: "read",
+              command: "cat docs/release/SKILL.md",
+              name: "SKILL.md",
+              path: "docs/release/SKILL.md",
+            },
+          ],
+        },
+        { type: "someFutureItem", id: "future" },
+      ];
+      const catalog = {
+        data: [
+          {
+            cwd: repo,
+            errors: [],
+            skills: ["release", "review", "hidden", "off"].map((name) => ({
+              name,
+              description: `${name} skill`,
+              path: skillPath(name),
+              scope: "user",
+              enabled: name !== "off",
+            })),
+          },
+        ],
+      };
+      const restoredItem = (name: string, body: string) => ({
+        item: {
+          type: "message",
+          role: "developer",
+          content: [
+            {
+              type: "input_text",
+              text: `<skill>\n<name>${name}</name>\n<path>${skillPath(name)}</path>\n${body}\n</skill>`,
+            },
+          ],
+        },
+        retention: "default",
+      });
+      const compaction = (ordinal: number, firstId: number, releaseBody: string) => {
+        const nativeTurnId = `skill-restore-turn-${ordinal}`;
+        const item = { type: "contextCompaction", id: `skill-compaction-${ordinal}` };
+        return [
+          {
+            type: "expect_outbound",
+            label: "compact",
+            frame: {
+              id: firstId,
+              method: "thread/compact/start",
+              params: { threadId: nativeThreadId },
+            },
+          },
+          { type: "emit_inbound", label: "compact", frame: { id: firstId, result: {} } },
+          {
+            type: "emit_inbound",
+            label: "start",
+            frame: {
+              method: "turn/started",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+              },
+            },
+          },
+          ...(["item/started", "item/completed"] as const).map((method) => ({
+            type: "emit_inbound" as const,
+            label: method,
+            frame: { method, params: { threadId: nativeThreadId, turnId: nativeTurnId, item } },
+          })),
+          // Restoring mid-turn would make Codex sample again, so the history read waits for this.
+          {
+            type: "emit_inbound",
+            label: "complete",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+              },
+            },
+          },
+          ...codexSkillHistoryRead({
+            id: firstId + 1,
+            threadId: nativeThreadId,
+            cwd: repo,
+            items: history,
+          }),
+          {
+            type: "expect_outbound",
+            label: "skills",
+            frame: { id: firstId + 2, method: "skills/list", params: { cwds: [repo] } },
+          },
+          { type: "emit_inbound", label: "skills", frame: { id: firstId + 2, result: catalog } },
+          {
+            type: "expect_outbound",
+            label: "restore skills",
+            frame: {
+              id: firstId + 3,
+              method: "thread/inject_items",
+              params: {
+                threadId: nativeThreadId,
+                items: [restoredItem("release", releaseBody), restoredItem("review", "review v1")],
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: `restored ${ordinal}`,
+            frame: { id: firstId + 3, result: {} },
+          },
+        ] satisfies Array<CodexReplay.CodexAppServerReplayEntry>;
+      };
+      const transcript = makeCodexReplayTranscript({
+        scenario: "skill-restore",
+        entries: [
+          ...codexReplayPreamble({
+            nativeThreadId,
+            nativeTurnId: "unused",
+            prompt: "unused",
+          }).slice(0, 5),
+          ...compaction(1, 3, "release v1"),
+          ...compaction(2, 7, "release v2"),
+        ],
+      });
+      const restored = [yield* Deferred.make<void>(), yield* Deferred.make<void>()] as const;
+      const wireOrder: Array<string> = [];
+      const record = (method: string) => Effect.sync(() => wireOrder.push(method));
+      const harness = yield* makeCodexReplayHarness(
+        transcript,
+        undefined,
+        (method) =>
+          ["thread/read", "skills/list", "thread/inject_items"].includes(method)
+            ? record(method)
+            : Effect.void,
+        undefined,
+        (entry) =>
+          entry.label === "restored 1"
+            ? Deferred.succeed(restored[0], undefined)
+            : entry.label === "restored 2"
+              ? Deferred.succeed(restored[1], undefined)
+              : Effect.void,
+        undefined,
+        undefined,
+        (method) =>
+          method === "item/completed" || method === "turn/completed" ? record(method) : Effect.void,
+      );
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("test"),
+        threadId: harness.threadId,
+        providerSessionId: "skill-restore-session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+        tools: { servers: [], disabledSkills: ["hidden"], fingerprint: "hidden" },
+      });
+      const compact = (ordinal: number) =>
+        Effect.gen(function* () {
+          yield* harness.runtime.compactThread!({
+            ...makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`skill-restore-attempt-${ordinal}`),
+              text: "/compact",
+            }),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+          });
+          yield* harness.awaitTerminal(ordinal);
+        });
+
+      yield* compact(1);
+      yield* Deferred.await(restored[0]);
+      // The second restore reads the skill fresh from disk.
+      yield* fileSystem.writeFileString(skillPath("release"), "release v2");
+      yield* compact(2);
+      yield* Deferred.await(restored[1]);
+      assert.deepEqual(
+        harness.terminalEvents().map((event) => event.status),
+        ["completed", "completed"],
+      );
+      const restore = [
+        "item/completed",
+        "turn/completed",
+        "thread/read",
+        "skills/list",
+        "thread/inject_items",
+      ];
+      assert.deepEqual(
+        wireOrder,
+        [...restore, ...restore],
+        "restored skills while the compacting native turn was still running",
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("skips disabled skills when a thread compacts before its first turn", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped();
+      const skillPath = (name: string) => path.join(root, "skills", name, "SKILL.md");
+      for (const name of ["release", "hidden"]) {
+        yield* fileSystem.makeDirectory(path.dirname(skillPath(name)), { recursive: true });
+        yield* fileSystem.writeFileString(skillPath(name), `${name} body`);
+      }
+      // A thread that reaches compaction without ensureThread or a turn, like a resumed one.
+      const nativeThreadId = "compact-first-thread";
+      const nativeTurnId = "compact-first-turn";
+      const appThreadId = ThreadId.make("thread-compact-first");
+      const item = { type: "contextCompaction", id: "compact-first-item" };
+      const transcript = makeCodexReplayTranscript({
+        scenario: "compact-first-skills",
+        entries: [
+          ...codexReplayPreamble({
+            nativeThreadId: "harness-thread",
+            nativeTurnId: "unused",
+            prompt: "unused",
+          }).slice(0, 5),
+          {
+            type: "expect_outbound",
+            label: "compact",
+            frame: { id: 3, method: "thread/compact/start", params: { threadId: nativeThreadId } },
+          },
+          { type: "emit_inbound", label: "compact", frame: { id: 3, result: {} } },
+          {
+            type: "emit_inbound",
+            label: "start",
+            frame: {
+              method: "turn/started",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+              },
+            },
+          },
+          ...(["item/started", "item/completed"] as const).map((method) => ({
+            type: "emit_inbound" as const,
+            label: method,
+            frame: { method, params: { threadId: nativeThreadId, turnId: nativeTurnId, item } },
+          })),
+          {
+            type: "emit_inbound",
+            label: "complete",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+              },
+            },
+          },
+          ...codexSkillHistoryRead({
+            id: 4,
+            threadId: nativeThreadId,
+            cwd: root,
+            items: [
+              {
+                type: "userMessage",
+                id: "user",
+                content: [{ type: "text", text: "use $release and $hidden", text_elements: [] }],
+              },
+            ],
+          }),
+          {
+            type: "expect_outbound",
+            label: "skills",
+            frame: { id: 5, method: "skills/list", params: { cwds: [root] } },
+          },
+          {
+            type: "emit_inbound",
+            label: "skills",
+            frame: {
+              id: 5,
+              result: {
+                data: [
+                  {
+                    cwd: root,
+                    errors: [],
+                    skills: ["release", "hidden"].map((name) => ({
+                      name,
+                      description: `${name} skill`,
+                      path: skillPath(name),
+                      scope: "user",
+                      enabled: true,
+                    })),
+                  },
+                ],
+              },
+            },
+          },
+          {
+            type: "expect_outbound",
+            label: "restore skills",
+            frame: {
+              id: 6,
+              method: "thread/inject_items",
+              params: {
+                threadId: nativeThreadId,
+                items: [
+                  {
+                    item: {
+                      type: "message",
+                      role: "developer",
+                      content: [
+                        {
+                          type: "input_text",
+                          text: `<skill>\n<name>release</name>\n<path>${skillPath("release")}</path>\nrelease body\n</skill>`,
+                        },
+                      ],
+                    },
+                    retention: "default",
+                  },
+                ],
+              },
+            },
+          },
+          { type: "emit_inbound", label: "restored", frame: { id: 6, result: {} } },
+        ],
+      });
+      const restored = yield* Deferred.make<void>();
+      const harness = yield* makeCodexReplayHarness(
+        transcript,
+        undefined,
+        undefined,
+        undefined,
+        onReplayEmit("restored", restored),
+      );
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("test"),
+        threadId: appThreadId,
+        providerSessionId: "compact-first-session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+        tools: { servers: [], disabledSkills: ["hidden"], fingerprint: "hidden" },
+      });
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      yield* harness.runtime.compactThread!(
+        makeCodexTestTurnInput({
+          threadId: appThreadId,
+          providerThread: {
+            ...harness.providerThread,
+            id: idAllocator.derive.providerThread({
+              driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+              nativeThreadId,
+            }),
+            appThreadId,
+            nativeThreadRef: {
+              driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+              nativeId: nativeThreadId,
+              strength: "strong",
+            },
+          },
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("compact-first-attempt"),
+          text: "/compact",
+        }),
+      );
+      yield* harness.firstTerminal;
+      yield* Deferred.await(restored);
       assert.equal(harness.terminalEvents()[0]?.status, "completed");
     }).pipe(
       Effect.provide(

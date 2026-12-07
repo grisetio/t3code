@@ -91,10 +91,6 @@ import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
-import {
-  formatPostCompactionSkillReminder,
-  isSlashCommandPrompt,
-} from "@t3tools/provider-core/server/postCompactionSkills";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import {
@@ -10851,9 +10847,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               sessionSetup === null ||
               flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
           });
-          const postCompactionSkillReminder = isSlashCommandPrompt(userText)
-            ? undefined
-            : formatPostCompactionSkillReminder(turnInput.postCompactionSkills);
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
             !isNativeSlashCommand &&
@@ -10876,9 +10869,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 text: formatAcpAppContextEntry(entry),
               })),
             );
-          }
-          if (postCompactionSkillReminder !== undefined) {
-            prompt.push({ type: "text", text: postCompactionSkillReminder });
           }
           if (sendRuntimeInstructions) {
             prompt.push({ type: "text", text: runtimeInstructions });

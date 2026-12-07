@@ -116,7 +116,6 @@ import {
 import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
-import { formatPostCompactionSkillReminder } from "@t3tools/provider-core/server/postCompactionSkills";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -8367,66 +8366,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       assert.notInclude(yield* startTurn(after, persisted!, 1), note);
     }).pipe(
       Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
-        ),
-      ),
-    ),
-  );
-
-  it.effect("prepends the post-compaction skill reminder as trusted text", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarnessWithOptions({
-        close: (sdkMessages) => Queue.shutdown(sdkMessages),
-        freshQueueOnReopen: true,
-      });
-      const postCompactionSkills = {
-        skills: [{ path: "/skills/review/SKILL.md" }],
-      };
-      const runTurn = Effect.fnUntraced(function* (
-        ordinal: number,
-        text: string,
-        skills: typeof postCompactionSkills | undefined,
-      ) {
-        yield* harness.runtime.startTurn({
-          ...makeClaudeTestTurnInput({
-            threadId: harness.threadId,
-            providerThread: harness.providerThread,
-            now: yield* DateTime.now,
-            attemptId: RunAttemptId.make(`post-compaction-skills-${ordinal}`),
-            providerTurnOrdinal: ordinal,
-            text,
-            attachments: [],
-          }),
-          ...(skills === undefined ? {} : { postCompactionSkills: skills }),
-        });
-        const content = harness.offeredMessages.at(-1)?.message.content;
-        yield* harness.offerAndWait(
-          makeResultFrame({ uuid: `post-compaction-skills-result-${ordinal}`, result: "Done." }),
-        );
-        yield* Queue.take(harness.terminalReceipts);
-        return content;
-      });
-
-      const reminded = yield* runTurn(0, "Review the diff", postCompactionSkills);
-      assert.isArray(reminded);
-      assert.deepEqual(reminded?.[0], {
-        type: "text",
-        text: formatPostCompactionSkillReminder(postCompactionSkills)!,
-      });
-      assert.include(JSON.stringify(reminded?.[1]), "Review the diff");
-      assert.notInclude(JSON.stringify(reminded), "<external_");
-      // A slash command runs only when it opens a plain-text prompt.
-      assert.equal(yield* runTurn(1, "/review", postCompactionSkills), "/review");
-      assert.notInclude(
-        JSON.stringify(yield* runTurn(2, "Keep going", undefined)),
-        "t3_post_compaction_skills",
-      );
-    }).pipe(
       Effect.provide(
         Layer.mergeAll(
           IdAllocator.layer,

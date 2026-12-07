@@ -130,10 +130,7 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
-import {
-  formatPostCompactionSkillReminder,
-  isSlashCommandPrompt,
-} from "@t3tools/provider-core/server/postCompactionSkills";
+import { codexSkillRestoreItems, readCodexSkillHistory } from "../../provider/CodexSkillRestore.ts";
 import {
   DEVICE_APPROVAL_INSTRUCTIONS,
   DeviceApprovalInstructions,
@@ -2289,6 +2286,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const deviceApproval = yield* DeviceApprovalInstructions;
+  const path = yield* Path.Path;
   // The elicitation handler shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const readMcpSession = (threadId: ThreadId | null) =>
@@ -2765,6 +2763,39 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // Once a turn opens Codex may answer without its servers, so only a thread still
         // starting counts its MCP servers.
         const appThreadByNativeThread = new Map<string, ThreadId>();
+        // Compaction drops the skills a turn loaded. Rebuild them from Codex's own history, so
+        // a T3 restart loses nothing; "default" retention lets the next compaction drop this copy.
+        const restoreLoadedSkills = Effect.fn("CodexAdapterV2.restoreLoadedSkills")(
+          function* (threadId: string) {
+            const history = readCodexSkillHistory(
+              yield* client.raw
+                .request("thread/read", { threadId, includeTurns: true })
+                .pipe(Effect.timeout("10 seconds")),
+            );
+            if (history === undefined) return;
+            const { data } = yield* client
+              .request("skills/list", { cwds: [history.cwd] })
+              .pipe(Effect.timeout("10 seconds"));
+            const appThreadId = appThreadByNativeThread.get(threadId);
+            const mcpSession =
+              appThreadId === undefined ? undefined : yield* mcpSessions.read(appThreadId);
+            const items = yield* codexSkillRestoreItems({
+              history,
+              catalog: data.flatMap((entry) => entry.skills),
+              disabledSkills: mcpSession?.tools?.disabledSkills ?? [],
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            );
+            if (items.length === 0) return;
+            yield* client
+              .request("thread/inject_items", { threadId, items })
+              .pipe(Effect.timeout("10 seconds"));
+          },
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to restore Codex skills after compaction.", { cause }),
+          ),
+        );
         const startingMcpServers = new Map<string, Set<string>>();
         const resumingThreads = new Set<ThreadId>();
         let reportedStartupPhase:
@@ -6260,10 +6291,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerNotification("item/completed", (payload) =>
           Effect.gen(function* () {
-            if (payload.item.type === "contextCompaction")
+            if (payload.item.type === "contextCompaction") {
               yield* Ref.update(threadsAwaitingContextRestore, (current) =>
                 new Set(current).add(payload.threadId),
               );
+            }
             if (
               (payload.item.type === "subAgentActivity" ||
                 payload.item.type === "collabAgentToolCall") &&
@@ -8156,11 +8188,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               next.delete(payload.threadId);
               return [true, next] as const;
             });
-            if (compacted && !compactionKeepsAdditionalContext)
-              // Fork requests off the notification reader so it can read their responses.
-              yield* restoreAdditionalContext(payload.threadId).pipe(
+            if (compacted) {
+              // Fork requests off the notification reader so it can read their responses. Skills
+              // also wait for turn/completed: mid-turn injections queue as pending input and make
+              // Codex sample again.
+              if (!compactionKeepsAdditionalContext)
+                yield* restoreAdditionalContext(payload.threadId).pipe(
+                  Effect.forkIn(scope, { startImmediately: true }),
+                );
+              yield* restoreLoadedSkills(payload.threadId).pipe(
                 Effect.forkIn(scope, { startImmediately: true }),
               );
+            }
             const context = (yield* Ref.get(activeTurns)).get(payload.turn.id);
             if (context === undefined) {
               return;
@@ -8433,37 +8472,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (!appThreadByNativeThread.has(threadId)) {
               appThreadByNativeThread.set(threadId, turnInput.threadId);
               yield* reportStartupPhase();
-            }
-            // One-shot, not additionalContext: Codex caps entries at 4 KB, skips unchanged values,
-            // and restoreAdditionalContext would replay a stale list after a later compaction.
-            // Retries and continuations pass no input; their first attempt already injected it.
-            const postCompactionReminder = formatPostCompactionSkillReminder(
-              turnInput.postCompactionSkills,
-            );
-            if (
-              postCompactionReminder !== undefined &&
-              codexInput.length > 0 &&
-              !isSlashCommandPrompt(turnInput.message.text)
-            ) {
-              yield* client
-                .request("thread/inject_items", {
-                  threadId,
-                  items: [
-                    {
-                      type: "message",
-                      role: "developer",
-                      content: [{ type: "input_text", text: postCompactionReminder }],
-                    },
-                  ],
-                })
-                .pipe(
-                  Effect.timeout("10 seconds"),
-                  Effect.catch((cause) =>
-                    Effect.logWarning("Failed to inject Codex post-compaction skill reminder.", {
-                      cause,
-                    }),
-                  ),
-                );
             }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
@@ -9065,6 +9073,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           compactThread: Effect.fn("CodexAdapterV2.compactThread")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
+              if (!appThreadByNativeThread.has(threadId)) {
+                appThreadByNativeThread.set(threadId, turnInput.threadId);
+                yield* reportStartupPhase();
+              }
               yield* Ref.update(pendingRootTurns, (current) =>
                 new Map(current).set(threadId, { turnInput }),
               );
@@ -10250,6 +10262,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               );
               pinStdioMcpServers(response.thread.id, stdioMcpServers);
+              appThreadByNativeThread.set(response.thread.id, threadInput.targetThreadId);
+              yield* reportStartupPhase();
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {
                 const { historyMode } = yield* ensureInitialized.pipe(

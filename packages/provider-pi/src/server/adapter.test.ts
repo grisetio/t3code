@@ -46,7 +46,6 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
-import { formatPostCompactionSkillReminder } from "@t3tools/provider-core/server/postCompactionSkills";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
@@ -58,10 +57,7 @@ import {
 } from "./adapter.ts";
 import { makePiRpcConnection, type PiRpcRecord } from "./rpc.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
-import {
-  PI_T3_POST_COMPACTION_SKILLS_COMMAND,
-  PI_T3_SERVICE_TIER_COMMAND,
-} from "./mcpExtensionSource.ts";
+import { PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
 
 const layerTest = Layer.mergeAll(
@@ -269,9 +265,6 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
   let promptDisposition = true;
   let currentModel = "default";
   const serviceTierCommand = `/${PI_T3_SERVICE_TIER_COMMAND}`;
-  const extensionCommand = (message: unknown) =>
-    String(message).startsWith(serviceTierCommand) ||
-    String(message).startsWith(`/${PI_T3_POST_COMPACTION_SKILLS_COMMAND}`);
 
   const emit = (record: PiRpcRecord, chunkBytes?: number) =>
     Effect.gen(function* () {
@@ -332,9 +325,6 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
       case "prompt":
         if (String(record["message"]).startsWith(serviceTierCommand)) {
           serviceTier = String(record["message"]).slice(serviceTierCommand.length).trim() || null;
-          return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
-        }
-        if (extensionCommand(record["message"])) {
           return promptDisposition ? { ...base, data: { disposition: "handled" } } : base;
         }
         if (isCompacting) {
@@ -413,7 +403,10 @@ const makeFakePiWithResponses = Effect.fnUntraced(function* (
         stdinBuffer = stdinBuffer.slice(newline + 1);
         if (line.length === 0) continue;
         const record = decodeJsonLine(line) as PiRpcRecord;
-        if (record["type"] === "prompt" && !extensionCommand(record["message"])) {
+        if (
+          record["type"] === "prompt" &&
+          !String(record["message"]).startsWith(serviceTierCommand)
+        ) {
           promptThinkingLevels.push(thinkingLevel);
           promptModels.push(currentModel);
           promptServiceTiers.push(serviceTier);
@@ -2951,72 +2944,6 @@ describe("PiAdapterV2", () => {
           `/${PI_T3_SERVICE_TIER_COMMAND} priority`,
           `/${PI_T3_SERVICE_TIER_COMMAND} ultrafast`,
           `/${PI_T3_SERVICE_TIER_COMMAND}`,
-        ],
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
-
-  it.effect("stages post-compaction skills before the untouched prompt and clears stale ones", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      const postCompactionSkills = {
-        skills: [{ path: "/skills/review/SKILL.md" }, { name: "deploy" }],
-      };
-      const turn = (text: string, runOrdinal: number, withSkills: boolean) =>
-        Effect.gen(function* () {
-          const appThread = yield* makeAppThread("default", THREAD_ID);
-          const runId = RunId.make(`run:${THREAD_ID}:${runOrdinal}`);
-          yield* runtime.startTurn({
-            appThread,
-            threadId: THREAD_ID,
-            runId,
-            runOrdinal,
-            providerTurnOrdinal: runOrdinal,
-            attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
-            rootNodeId: NodeId.make(`node:${runId}:root`),
-            providerThread,
-            message: {
-              messageId: `message:${THREAD_ID}:${runOrdinal}` as never,
-              text,
-              attachments: [],
-              createdBy: "user",
-              creationSource: "web",
-            },
-            modelSelection: modelSelection("default"),
-            runtimePolicy,
-            ...(withSkills ? { postCompactionSkills } : {}),
-          });
-          while ((yield* fake.takeRequest("prompt"))["message"] !== text) {}
-          yield* fake.emit({ type: "agent_start" });
-          yield* fake.emit({ type: "agent_end", messages: [], willRetry: false });
-          yield* fake.emit({ type: "agent_settled" });
-          yield* takeEvent((event) => event.type === "turn.terminal");
-        });
-
-      yield* turn("Hello pi", 1, true);
-      yield* turn("Later", 2, false);
-      yield* turn("/skill:review now", 3, true);
-      yield* turn("Plain", 4, false);
-
-      const reminder = formatPostCompactionSkillReminder(postCompactionSkills)!;
-      const command = `/${PI_T3_POST_COMPACTION_SKILLS_COMMAND}`;
-      assert.deepEqual(
-        fake
-          .allRequests()
-          .flatMap((request) => (request["type"] === "prompt" ? [request["message"]] : [])),
-        [
-          `${command} ${Buffer.from(reminder, "utf8").toString("base64")}`,
-          "Hello pi",
-          command,
-          "Later",
-          "/skill:review now",
-          "Plain",
         ],
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),

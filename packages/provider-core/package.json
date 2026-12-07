@@ -103,10 +103,6 @@
       "types": "./src/server/pathExpansion.ts",
       "import": "./src/server/pathExpansion.ts"
     },
-    "./server/postCompactionSkills": {
-      "types": "./src/server/postCompactionSkills.ts",
-      "import": "./src/server/postCompactionSkills.ts"
-    },
     "./server/processGroup": {
       "types": "./src/server/processGroup.ts",
       "import": "./src/server/processGroup.ts"
