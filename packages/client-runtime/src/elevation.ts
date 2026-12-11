@@ -642,11 +642,29 @@ export function elevationSeriesLine(
 }
 
 /**
+ * What a request is called where it isn't quoted: sudo asks for admin, a latch capability for
+ * access. A request whose payload didn't decode is taken for sudo, the only kind older servers send.
+ */
+const elevationRequestNoun = (kind: ElevationRequestView["kind"] | undefined) =>
+  kind === "capability" ? "access request" : "admin request";
+
+/** A lock-screen card's title, which names neither the agent nor what it asked for. */
+export function elevationHiddenTitle(input: {
+  readonly kind: ElevationRequestView["kind"] | undefined;
+  readonly machine: string;
+}): string {
+  const noun = elevationRequestNoun(input.kind);
+  return `${noun.charAt(0).toUpperCase()}${noun.slice(1)} on ${input.machine}`;
+}
+
+/**
  * A banner's two lines. The first request leads with the card's headline, then its thread and
  * machine; from the second on it says which request this is, the headline moving underneath.
  */
 export function elevationNoticeText(input: {
   readonly headline: string;
+  /** The signed payload's kind; undefined when it didn't decode. */
+  readonly kind: ElevationRequestView["kind"] | undefined;
   readonly series: ElevationRequestSeries | undefined;
   readonly threadId: string | null;
   readonly threadTitle: string | null;
@@ -656,7 +674,7 @@ export function elevationNoticeText(input: {
   const byT3 = input.raisedByT3 === true;
   if (input.series !== undefined) {
     return {
-      title: `${ordinal(input.series.ordinal)} admin request ${seriesScope(input.threadId)}`,
+      title: `${ordinal(input.series.ordinal)} ${elevationRequestNoun(input.kind)} ${seriesScope(input.threadId)}`,
       detail: [input.headline, input.machine].join(" · "),
     };
   }

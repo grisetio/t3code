@@ -162,6 +162,7 @@ function BannerContent(props: {
       decoded,
       agentName: context.agent?.name ?? null,
     }),
+    kind: view?.view.kind,
     series: request.series,
     threadId: request.threadId,
     threadTitle: context.threadTitle,

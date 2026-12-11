@@ -8,6 +8,7 @@ import {
   elevationEndedLine,
   elevationFailureMessage,
   elevationHeadline,
+  elevationHiddenTitle,
   elevationPasswordWords,
   elevationRequestDetails,
   elevationRequestSource,
@@ -568,7 +569,7 @@ export function ElevationApprovalCard(props: {
         <View className="gap-1">
           {context.agent ? <ElevationAgentMark agent={context.agent} size={14} named /> : null}
           <Text numberOfLines={2} className="font-t3-semibold text-lg text-foreground">
-            Admin request on {context.machine}
+            {elevationHiddenTitle({ kind: decoded?.view.kind, machine: context.machine })}
           </Text>
         </View>
         {errorLine}

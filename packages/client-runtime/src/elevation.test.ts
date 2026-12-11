@@ -16,6 +16,7 @@ import {
   elevationFailureMessage,
   elevationHeadline,
   elevationPasswordWords,
+  elevationHiddenTitle,
   elevationNoticeText,
   elevationRequestSource,
   elevationSeriesLine,
@@ -809,7 +810,7 @@ describe("elevationNoticeText", () => {
     machine: "Killian's MacBook Pro",
   };
   it("leads with the headline, then the thread and machine", () => {
-    expect(elevationNoticeText({ ...base, series: undefined })).toEqual({
+    expect(elevationNoticeText({ ...base, kind: "sudo", series: undefined })).toEqual({
       title: "“Deploying release .7 to the Mac”",
       detail: "Deploy device approval .7 · Killian's MacBook Pro",
     });
@@ -819,6 +820,7 @@ describe("elevationNoticeText", () => {
     expect(
       elevationNoticeText({
         ...base,
+        kind: "sudo",
         series: { ordinal: 2, first: { elevationStatus: "approved" } },
       }),
     ).toEqual({
@@ -827,11 +829,46 @@ describe("elevationNoticeText", () => {
     });
   });
 
+  it("calls a repeat capability request an access request", () => {
+    expect(
+      elevationNoticeText({
+        ...base,
+        headline: "Claude wants cloudflare.dns.write",
+        kind: "capability",
+        series: { ordinal: 2, first: { elevationStatus: "approved" } },
+      }),
+    ).toEqual({
+      title: "2nd access request this turn",
+      detail: "Claude wants cloudflare.dns.write · Killian's MacBook Pro",
+    });
+    expect(
+      elevationNoticeText({
+        ...base,
+        headline: "Claude wants cloudflare.dns.write",
+        kind: "capability",
+        threadId: null,
+        threadTitle: null,
+        series: { ordinal: 3, first: { elevationStatus: "pending" } },
+      }).title,
+    ).toBe("3rd access request in a few minutes");
+  });
+
+  it("takes a repeat whose payload didn't decode for sudo", () => {
+    expect(
+      elevationNoticeText({
+        ...base,
+        kind: undefined,
+        series: { ordinal: 2, first: { elevationStatus: "approved" } },
+      }).title,
+    ).toBe("2nd admin request this turn");
+  });
+
   it("says a request no thread claims wasn't placed", () => {
     expect(
       elevationNoticeText({
         ...base,
         headline: "Claude wants admin access",
+        kind: "sudo",
         threadId: null,
         threadTitle: null,
         series: undefined,
@@ -840,6 +877,21 @@ describe("elevationNoticeText", () => {
       title: "Claude wants admin access",
       detail: "Killian's MacBook Pro · thread not found",
     });
+  });
+});
+
+describe("elevationHiddenTitle", () => {
+  it("names the kind of request and the machine only", () => {
+    const machine = "Killian's MacBook Pro";
+    expect(elevationHiddenTitle({ kind: "sudo", machine })).toBe(
+      "Admin request on Killian's MacBook Pro",
+    );
+    expect(elevationHiddenTitle({ kind: "capability", machine })).toBe(
+      "Access request on Killian's MacBook Pro",
+    );
+    expect(elevationHiddenTitle({ kind: undefined, machine })).toBe(
+      "Admin request on Killian's MacBook Pro",
+    );
   });
 });
 

@@ -8,6 +8,7 @@ import {
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
 import { useNavigate, useParams } from "@tanstack/react-router";
+import * as Result from "effect/Result";
 import { useEffect, useRef } from "react";
 
 import { useQuietThreadShell } from "../../state/entities";
@@ -141,6 +142,7 @@ function useNoticeText(entry: PendingElevationRequest) {
       decoded: entry.decoded,
       agentName: agent?.name ?? null,
     }),
+    kind: Result.isSuccess(entry.decoded) ? entry.decoded.success.view.kind : undefined,
     series: request.series,
     threadId: request.threadId,
     threadTitle: thread?.title ?? null,
