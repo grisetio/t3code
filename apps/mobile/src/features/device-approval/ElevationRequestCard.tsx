@@ -1,19 +1,20 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  decodeElevationSudoRequestPayload,
+  decodeElevationItemPayload,
   elevationCommandFinished,
-  elevationHeadline,
+  elevationItemDisplay,
   elevationLinkedCommandKey,
-  elevationRequestFacts,
-  elevationRequestFallbackView,
   elevationRequestStatusView,
   elevationResolvedSummary,
+  type ElevationRequestItem,
 } from "@t3tools/client-runtime/elevation";
-import { elevationCommandDisplay } from "@t3tools/client-runtime/elevation-command";
 import { turnItemOutputText } from "@t3tools/client-runtime/work-log/item-detail";
-import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
+import {
+  escapeElevationDisplayText,
+  type EnvironmentId,
+  type OrchestrationV2ProjectedTurnItem,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import * as Result from "effect/Result";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated as NativeAnimated,
@@ -84,11 +85,12 @@ export function ElevationRequestCard(props: {
   readonly runActive: boolean;
 }) {
   const { item, visibility } = props.projectedItem;
+  const kind = item.type === "elevation_request" ? item.kind : null;
   const payload = item.type === "elevation_request" ? item.payload : null;
   // Stable bytes keep the comparison code from recomputing on every render.
   const decoded = useMemo(
-    () => (payload === null ? null : decodeElevationSudoRequestPayload(payload)),
-    [payload],
+    () => (kind === null ? null : decodeElevationItemPayload({ kind, payload })),
+    [kind, payload],
   );
   // Approved on this card: it stays, showing "✓ Approved", a moment after the request resolves.
   const [held, setHeld] = useState(false);
@@ -239,8 +241,8 @@ export function ElevationRequestCard(props: {
                 requestId: item.requestId,
                 threadId: item.threadId,
                 decoded: decoded!,
-                explanation: item.explanation,
-                changes: item.changes,
+                explanation: item.kind === "sudo" ? item.explanation : null,
+                changes: item.kind === "sudo" ? item.changes : undefined,
                 series,
               }}
               onApproving={setHeld}
@@ -255,19 +257,14 @@ export function ElevationRequestCard(props: {
   );
 }
 
-type ElevationItem = Extract<
-  OrchestrationV2ProjectedTurnItem["item"],
-  { readonly type: "elevation_request" }
->;
-
 /**
  * A work-log row: "✓ Approved  python3 /home/…/deploy.py --wait". Tap for the reason, the whole command, how and when
  * it ended, and where it ran when that isn't the default.
  */
 function ResolvedElevationRow(props: {
   readonly environmentId: EnvironmentId;
-  readonly item: ElevationItem;
-  readonly decoded: ReturnType<typeof decodeElevationSudoRequestPayload> | null;
+  readonly item: ElevationRequestItem;
+  readonly decoded: ReturnType<typeof decodeElevationItemPayload>;
   readonly command: OrchestrationV2ProjectedTurnItem | undefined;
   readonly iconColor: ColorValue;
   readonly themeAppearance: "light" | "dark";
@@ -281,13 +278,22 @@ function ResolvedElevationRow(props: {
     here: thisKeyId === null ? null : { kind: "phone", keyId: thisKeyId },
     deniedHere: wasDeniedHere(item.requestId),
   });
-  const decodedSuccess =
-    props.decoded !== null && Result.isSuccess(props.decoded) ? props.decoded.success : null;
-  const view = decodedSuccess?.view ?? elevationRequestFallbackView(item);
-  const context = useElevationRequestContext(props.environmentId, item.threadId, view.host);
-  const display = elevationCommandDisplay(
-    decodedSuccess?.payload ?? { command: { argv: item.argv } },
+  const context = useElevationRequestContext(
+    props.environmentId,
+    item.threadId,
+    escapeElevationDisplayText(item.host),
   );
+  const {
+    command: display,
+    headline,
+    facts,
+    warnings,
+  } = elevationItemDisplay({
+    item,
+    decoded: props.decoded,
+    cwd: context.checkout,
+    agentName: context.agent?.name ?? null,
+  });
 
   // A light tick when an approved command finishes while its row is on screen.
   const wasRunning = useRef(props.runActive);
@@ -302,11 +308,6 @@ function ResolvedElevationRow(props: {
   // Pending on another client: the request is answered there or from the banner.
   const pending = status.kind === "pending";
   const summary = elevationResolvedSummary(status.label, display);
-  const headline = elevationHeadline({
-    explanation: item.explanation,
-    decoded: props.decoded ?? Result.fail("invalid"),
-    agentName: context.agent?.name ?? null,
-  });
 
   return (
     <WorkLogBlock>
@@ -360,10 +361,7 @@ function ResolvedElevationRow(props: {
             {status.detail ? (
               <Text className="text-sm text-foreground-muted">{status.detail}</Text>
             ) : null}
-            <ElevationRequestFacts
-              facts={elevationRequestFacts(view, { cwd: context.checkout })}
-              warnings={view.warnings}
-            />
+            <ElevationRequestFacts facts={facts} warnings={warnings} />
             {props.command === undefined ? null : (
               <ElevationCommandOutput
                 environmentId={props.environmentId}

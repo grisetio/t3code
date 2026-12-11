@@ -2450,6 +2450,41 @@ describe("one row per sudo", () => {
     }
   });
 
+  it("names a latch capability by its signed target, beside the command it never takes over", () => {
+    const capability = projected(
+      {
+        ...base("latch-request", "2026-06-20T00:00:03.000Z", 2),
+        status: "cancelled",
+        type: "elevation_request",
+        requestId: ElevationRequestId.make("latch"),
+        kind: "capability",
+        host: "box",
+        capability: {
+          id: "cloudflare.dns.write",
+          verb: "http_proxy",
+          target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+          methods: ["POST"],
+          leaseTtlSecs: 900,
+          maxUses: 20,
+        },
+        payload: "e30",
+        elevationStatus: "denied",
+        resolvedBy: null,
+      },
+      2,
+    );
+    const rows = activities(buildThreadFeed([sudoCommand("failed"), capability]));
+    expect(rows.map((activity) => activity.projectedItem.item.id)).toEqual([
+      "sudo-command",
+      "latch-request",
+    ]);
+    expect(rows[1]?.summary).toBe("latch request");
+    expect(rows[1]?.detail).toBe(
+      "cloudflare.dns.write · POST https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+    );
+    expect(rows[1]?.elevationCommand).toBeUndefined();
+  });
+
   it("gives the settled row the command's later update", () => {
     const cache = createThreadFeedCache();
     const settled = request("denied");

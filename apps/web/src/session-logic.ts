@@ -1058,6 +1058,7 @@ function reuseTimelineEntries(
           (item.type === "user_input_request" && item.questionAnswer !== undefined) ||
           (item.type === "user_message" && item.messageId.startsWith("async-answer:")) ||
           (item.type === "elevation_request" &&
+            item.kind === "sudo" &&
             item.commandItemId !== undefined &&
             item.elevationStatus !== "pending"),
       )

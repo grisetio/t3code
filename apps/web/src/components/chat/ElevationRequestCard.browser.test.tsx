@@ -118,6 +118,55 @@ function request(
   };
 }
 
+const CAPABILITY_TARGET = "https://api.cloudflare.com/client/v4/zones/*/dns_records*";
+const capability = {
+  id: "cloudflare.dns.write",
+  verb: "http_proxy",
+  target: CAPABILITY_TARGET,
+  methods: ["POST"],
+  leaseTtlSecs: 900,
+  maxUses: 20,
+};
+
+function capabilityRequest(
+  keyIds: readonly string[],
+  ended: Pick<ElevationRequestItem, "elevationStatus" | "resolvedBy"> = {
+    elevationStatus: "pending",
+    resolvedBy: null,
+  },
+): ElevationRequestItem {
+  const signed = {
+    v: 1,
+    kind: "capability",
+    nonce: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    issuedAt: 1793318400,
+    expiresAt: 1793318500,
+    host: { name: "box", machineId: "PrG9Q5lH63YpmOVmzMLgmceREYsvQFecxPfaK1Bht_k" },
+    brokerKeyId: "EBESExQVFhcYGRobHB0eHw",
+    user: "kgriset",
+    callerUid: 502,
+    sessionId: "thread-sudo",
+    capability,
+    keyIds,
+  };
+  const {
+    kind: _kind,
+    argv: _argv,
+    runAs: _runAs,
+    cwd: _cwd,
+    warnings: _warnings,
+    explanation: _explanation,
+    ...shared
+  } = request(keyIds, ended) as Extract<ElevationRequestItem, { readonly kind: "sudo" }>;
+  return {
+    ...shared,
+    requestId: ElevationRequestId.make("req-capability"),
+    kind: "capability",
+    capability,
+    payload: Base64Url.encode(new TextEncoder().encode(JSON.stringify(signed))),
+  };
+}
+
 /** `foldsAfter`: the turn has ended and folds once the card hands over. */
 function timeline(item: ElevationRequestItem, foldsAfter = false) {
   return (
@@ -229,5 +278,41 @@ describe("ElevationRequestCard", () => {
     await advance(ELEVATION_COLLAPSE_MS);
     expect(useElevationHandoverStore.getState().runIds.has(runId)).toBe(false);
     expect(screen.getByRole("button", { name: /^Denied/ }).query()).not.toBeNull();
+  });
+
+  it("shows a latch capability's signed target in its card, then in its settled row", async () => {
+    setup();
+    await using screen = await render(timeline(capabilityRequest([PHONE_KEY])));
+    await expect
+      .element(screen.getByText("An agent wants cloudflare.dns.write"))
+      .toBeInTheDocument();
+    await expect.element(screen.getByText(`POST ${CAPABILITY_TARGET}`)).toBeInTheDocument();
+    // A browser that isn't set up to approve can still deny.
+    await expect.element(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
+    using _timers = fakeTimers();
+    await screen.rerender(
+      timeline(
+        capabilityRequest([PHONE_KEY], {
+          elevationStatus: "approved",
+          resolvedBy: { deviceLabel: "Galaxy Z Fold", keyId: PHONE_KEY },
+        }),
+      ),
+    );
+    await advance(ELEVATION_SETTLE_MS + ELEVATION_COLLAPSE_MS);
+    expect(
+      screen.getByRole("button", { name: `Approved · POST ${CAPABILITY_TARGET}` }).query(),
+    ).not.toBeNull();
+  });
+
+  it("renders a capability seen only in history as its row, never an empty sudo command", async () => {
+    setup();
+    await using screen = await render(
+      timeline(capabilityRequest([PHONE_KEY], { elevationStatus: "denied", resolvedBy: null })),
+    );
+    const row = screen.getByRole("button", { name: `Denied · POST ${CAPABILITY_TARGET}` });
+    await expect.element(row).toBeInTheDocument();
+    await userEvent.click(row);
+    await expect.element(screen.getByText("cloudflare.dns.write (http_proxy)")).toBeInTheDocument();
+    await expect.element(screen.getByText("15 min, up to 20 uses")).toBeInTheDocument();
   });
 });

@@ -128,8 +128,9 @@ export const RelayAgentActivityState = Schema.Struct({
   headline: TrimmedNonEmptyString,
   detail: Schema.optional(TrimmedNonEmptyString),
   /**
-   * Set while the approval is a device-approval sudo. Relays that predate it
-   * drop it from both the request and the proof, so the push stays a plain approval.
+   * Set while the approval is a device approval, a sudo or a latch capability alike. Relays
+   * that predate it drop it from both the request and the proof, so the push stays a plain
+   * approval.
    */
   pendingRequestKind: Schema.optional(RelayAgentPendingRequestKind),
   modelTitle: TrimmedNonEmptyString,

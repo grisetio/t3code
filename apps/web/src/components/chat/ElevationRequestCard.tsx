@@ -1,28 +1,19 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  decodeElevationSudoRequestPayload,
+  decodeElevationItemPayload,
   elevationCommandFinished,
   elevationDecodeFailureMessage,
   elevationEndedLine,
-  elevationHeadline,
-  elevationRequestFacts,
-  elevationRequestFallbackView,
+  elevationItemDisplay,
   elevationRequestStatusView,
   elevationResolvedSummary,
   type ElevationRequestFact,
   type ElevationRequestItem,
   type ElevationWarningView,
 } from "@t3tools/client-runtime/elevation";
-import {
-  elevationCommandDisplay,
-  type ElevationCommandDisplay,
-} from "@t3tools/client-runtime/elevation-command";
+import type { ElevationCommandDisplay } from "@t3tools/client-runtime/elevation-command";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type {
-  ElevationPayloadDecodeFailure,
-  EnvironmentId,
-  OrchestrationV2ProjectedTurnItem,
-} from "@t3tools/contracts";
+import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
 import * as Result from "effect/Result";
 import { CheckIcon, ClockIcon, MinusIcon, ShieldIcon, XIcon } from "lucide-react";
 import {
@@ -63,22 +54,6 @@ const STATUS_ICONS = {
   expired: ClockIcon,
   cancelled: MinusIcon,
 } as const;
-
-// The headline reads the payload only to name an enrollment, which an unsigned item never is.
-const UNSIGNED: Result.Result<never, ElevationPayloadDecodeFailure> = Result.fail("invalid");
-
-function itemView(item: ElevationRequestItem) {
-  // Unsigned fallbacks never claim to be an enrollment.
-  const fallback = { ...elevationRequestFallbackView(item), enroll: null };
-  const unsigned = { command: { argv: item.argv } };
-  if (item.payload === null) {
-    return { view: fallback, signed: unsigned, decoded: null };
-  }
-  const decoded = decodeElevationSudoRequestPayload(item.payload);
-  return Result.isSuccess(decoded)
-    ? { view: decoded.success.view, signed: decoded.success.payload, decoded }
-    : { view: fallback, signed: unsigned, decoded };
-}
 
 // A card only grows in when it arrives while the thread is open; rows remount as they scroll in.
 const FRESH_CARD_MS = 3_000;
@@ -172,14 +147,15 @@ export function ElevationRequestCard(props: {
     const timer = setTimeout(endCollapse, ELEVATION_COLLAPSE_MS);
     return () => clearTimeout(timer);
   }, [phase]);
-  const { view, signed, decoded } = itemView(item);
-  const command = elevationCommandDisplay(signed);
-  const headline = elevationHeadline({
-    explanation: item.explanation,
-    decoded: decoded ?? UNSIGNED,
-    agentName: agent?.name ?? null,
-  });
-  const facts = elevationRequestFacts(view, { cwd: workspaceRoot ?? null });
+  const decoded = decodeElevationItemPayload(item);
+  const { command, headline, facts, warnings, enroll, explanation, changes } = elevationItemDisplay(
+    {
+      item,
+      decoded,
+      cwd: workspaceRoot ?? null,
+      agentName: agent?.name ?? null,
+    },
+  );
   const card =
     phase === "row" ? null : (
       <div
@@ -201,16 +177,16 @@ export function ElevationRequestCard(props: {
               environmentId={props.environmentId}
               requestId={item.requestId}
               threadId={item.threadId}
-              explanation={item.explanation}
-              changes={item.changes ?? null}
+              explanation={explanation}
+              changes={changes}
               series={series}
               dataItemType={item.type}
               agent={agent}
               headline={headline}
-              enrollKey={view.enroll?.publicKey ?? null}
+              enrollKey={enroll?.publicKey ?? null}
               command={command}
               facts={facts}
-              warnings={view.warnings}
+              warnings={warnings}
               decodeFailure={
                 decoded !== null && Result.isFailure(decoded)
                   ? elevationDecodeFailureMessage(decoded.failure)
@@ -250,7 +226,7 @@ export function ElevationRequestCard(props: {
             how={status.kind === "pending" ? null : status.how}
             detail={status.kind === "pending" ? null : status.detail}
             facts={facts}
-            warnings={view.warnings}
+            warnings={warnings}
             output={
               props.command === undefined ? null : (
                 <CommandItemOutput

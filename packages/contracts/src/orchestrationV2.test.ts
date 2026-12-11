@@ -754,3 +754,76 @@ describe("withMessageSenderNote", () => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
   });
 });
+
+describe("elevation request turn items", () => {
+  const base = {
+    id: "elevation:c992f488-d1ed-4c24-9684-689affe32708",
+    threadId: "thread:elevation",
+    runId: "run:elevation",
+    nodeId: "node:elevation",
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 7,
+    status: "completed",
+    title: null,
+    startedAt: "2026-11-03T12:00:18.792Z",
+    completedAt: "2026-11-03T12:00:59.049Z",
+    updatedAt: "2026-11-03T12:00:59.049Z",
+    type: "elevation_request",
+    requestId: "c992f488-d1ed-4c24-9684-689affe32708",
+    host: "mac",
+    elevationStatus: "approved",
+    resolvedBy: { deviceLabel: "phone" },
+  };
+  // A row as servers before capability requests stored it.
+  const sudoRow = {
+    ...base,
+    kind: "sudo",
+    argv: ["sudo", "/bin/ls", "/var/root"],
+    runAs: "root",
+    cwd: "/repo",
+    warnings: [],
+    explanation: null,
+    payload: null,
+  };
+  const capability = {
+    id: "cloudflare.dns.write",
+    verb: "http_proxy",
+    target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+    methods: ["POST", "PUT", "PATCH"],
+    leaseTtlSecs: 900,
+    maxUses: 20,
+  };
+  const capabilityRow = { ...base, kind: "capability", capability, payload: "e30" };
+  const sendOverWire = Schema.encodeSync(Schema.toCodecJson(OrchestrationV2TurnItem));
+  const readFromWire = Schema.decodeUnknownSync(Schema.toCodecJson(OrchestrationV2TurnItem));
+
+  it("still decodes stored sudo rows, and round-trips both kinds", () => {
+    for (const row of [sudoRow, capabilityRow]) {
+      const item = decodeOrchestrationV2TurnItemJson(row);
+      expect(item.type).toBe("elevation_request");
+      expect(encodeOrchestrationV2TurnItemJson(item)).toEqual(row);
+      expect(readFromWire(sendOverWire(item))).toEqual(item);
+    }
+    const sudo = decodeOrchestrationV2TurnItemJson(sudoRow);
+    expect(sudo.type === "elevation_request" && sudo.kind === "sudo" && sudo.argv).toEqual(
+      sudoRow.argv,
+    );
+    const lease = decodeOrchestrationV2TurnItemJson(capabilityRow);
+    expect(
+      lease.type === "elevation_request" && lease.kind === "capability" && lease.capability,
+    ).toEqual(capability);
+  });
+
+  it("keeps each kind's fields to itself", () => {
+    expect(() => decodeOrchestrationV2TurnItemJson({ ...sudoRow, kind: "capability" })).toThrow();
+    expect(() =>
+      decodeOrchestrationV2TurnItemJson({ ...capabilityRow, capability: undefined }),
+    ).toThrow();
+    // A capability is only recorded once latchd's signed payload decoded.
+    expect(() => decodeOrchestrationV2TurnItemJson({ ...capabilityRow, payload: null })).toThrow();
+    expect(() => decodeOrchestrationV2TurnItemJson({ ...sudoRow, kind: "lease" })).toThrow();
+  });
+});

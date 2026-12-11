@@ -12,7 +12,11 @@ import {
   turnItemIsWithdrawnReply,
   turnItemIsWorkspacePreparation,
 } from "@t3tools/client-runtime/state/turn-item-presentation";
-import { elevationCommandRowKey, elevationCommandRows } from "@t3tools/client-runtime/elevation";
+import {
+  elevationCommandRowKey,
+  elevationCommandRows,
+  elevationItemSummary,
+} from "@t3tools/client-runtime/elevation";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isLiveSubagentTurnItem,
@@ -69,13 +73,7 @@ import type {
   ScheduledTaskId,
   TurnItemId,
 } from "@t3tools/contracts";
-import {
-  escapeElevationDisplayText,
-  idleCompactionOf,
-  isCompactionCommandMessage,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { idleCompactionOf, isCompactionCommandMessage, RunId, ThreadId } from "@t3tools/contracts";
 import {
   classifyToolActivity,
   collectToolFilePaths,
@@ -761,7 +759,9 @@ function itemSummary(
     case "link_request":
       return resolve(msg`Link ${{ target: linkRequestTargetName(item, resolve) }}`);
     case "elevation_request":
-      return resolve(msg("sudo request"));
+      return item.kind === "capability"
+        ? resolve(msg("latch request"))
+        : resolve(msg("sudo request"));
     case "dynamic_tool": {
       const classified = classifyToolActivity({
         itemType: "dynamic_tool_call",
@@ -836,7 +836,7 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: MessageResolver): s
     case "link_request":
       return item.reason || null;
     case "elevation_request":
-      return item.argv.map(escapeElevationDisplayText).join(" ");
+      return elevationItemSummary(item);
     case "feedback_request":
       return item.preview.subject;
     case "handoff_request":

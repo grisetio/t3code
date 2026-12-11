@@ -444,7 +444,7 @@ describe("ElevationService", () => {
 
         const recorded = yield* Queue.take(fixture.commands);
         assert.strictEqual(recorded.type, "elevation_request.record");
-        if (recorded.type === "elevation_request.record") {
+        if (recorded.type === "elevation_request.record" && recorded.kind === "sudo") {
           assert.strictEqual(recorded.elevationStatus, "pending");
           assert.strictEqual(recorded.turnItemId, request.turnItemId);
           assert.deepStrictEqual(recorded.argv, basic.decoded.argv);
@@ -646,7 +646,8 @@ describe("ElevationService", () => {
       yield* module.send({ type: "result", outcome: "too_large" });
       const recorded = yield* Queue.take(fixture.commands);
       assert.strictEqual(recorded.type, "elevation_request.record");
-      if (recorded.type === "elevation_request.record") {
+      assert.strictEqual(recorded.type === "elevation_request.record" && recorded.kind, "sudo");
+      if (recorded.type === "elevation_request.record" && recorded.kind === "sudo") {
         assert.strictEqual(recorded.elevationStatus, "cancelled");
         assert.strictEqual(recorded.failure, "too_large");
         assert.isNull(recorded.payload);
@@ -884,18 +885,58 @@ const openCapability = Effect.fn("test.openCapability")(function* (
 
 const ownUid = NodeOS.userInfo().uid;
 
+const capabilityRecord = (commands: Fixture["commands"]) =>
+  Effect.gen(function* () {
+    const command = yield* Queue.take(commands);
+    assert.strictEqual(command.type === "elevation_request.record" && command.kind, "capability");
+    return command.type === "elevation_request.record" && command.kind === "capability"
+      ? command
+      : yield* Effect.die("not a capability record");
+  });
+
+const threadElevationItem = (turnItemId: TurnItemId) =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+      turnItemTypes: ["elevation_request"],
+      messageRoles: [],
+    });
+    const item = turnItems.find((candidate) => candidate.id === turnItemId);
+    return item?.type === "elevation_request" ? item : yield* Effect.die("no elevation item");
+  });
+
 describe("ElevationService capability relay", () => {
-  it.effect("relays latchd's request for the asking thread without recording it there", () =>
+  it.effect("records latchd's request in the asking thread and resolves it on the result", () =>
     Effect.gen(function* () {
       yield* setupRunningThread;
       const fixture = yield* makeFixture({ peerUid: ownUid });
       const payload = capabilityPayload();
       const { latchd, request, bytes } = yield* openCapability(fixture, payload);
       assert.strictEqual(request.threadId, threadId);
-      assert.isNull(request.turnItemId);
       assert.isNull(request.explanation);
       assert.strictEqual(request.payload, payload);
-      assert.strictEqual(yield* Queue.size(fixture.commands), 0);
+
+      const recorded = yield* capabilityRecord(fixture.commands);
+      assert.isNotNull(request.turnItemId);
+      assert.strictEqual(recorded.turnItemId, request.turnItemId);
+      assert.strictEqual(recorded.runId, runId);
+      assert.strictEqual(recorded.requestId, request.requestId);
+      assert.strictEqual(recorded.elevationStatus, "pending");
+      assert.strictEqual(recorded.payload, payload);
+      assert.strictEqual(recorded.host, capabilityVectorsJson.payloads[0]!.decoded.host.name);
+      assert.deepStrictEqual(
+        recorded.capability,
+        capabilityVectorsJson.payloads[0]!.decoded.capability,
+      );
+      const pending = yield* threadElevationItem(recorded.turnItemId);
+      assert.strictEqual(pending.kind, "capability");
+      assert.strictEqual(pending.status, "waiting");
+      // The shell's pending request is what reaches thread lists and the phone's push.
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      assert.strictEqual(
+        (yield* projections.getThreadShell(threadId))?.pendingRuntimeRequest?.elevation,
+        true,
+      );
 
       const signature = sign(
         vectorsJson.keys.enrolled.pkcs8Der,
@@ -925,6 +966,69 @@ describe("ElevationService capability relay", () => {
           ],
         },
       );
+      const resolved = yield* nextResolve(fixture.commands);
+      assert.strictEqual(resolved.turnItemId, recorded.turnItemId);
+      assert.strictEqual(resolved.elevationStatus, "approved");
+      assert.deepStrictEqual(resolved.resolvedBy, { deviceLabel: "Pixel", keyId: enrolledKeyId });
+      const approved = yield* threadElevationItem(recorded.turnItemId);
+      assert.strictEqual(approved.kind, "capability");
+      assert.strictEqual(approved.elevationStatus, "approved");
+      assert.strictEqual(approved.status, "completed");
+      assert.isNull((yield* projections.getThreadShell(threadId))?.pendingRuntimeRequest ?? null);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("settles its thread item when denied, when latchd hangs up, and on expiry", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+
+      const denied = yield* openCapability(fixture);
+      const deniedRecord = yield* capabilityRecord(fixture.commands);
+      yield* fixture.service.respond({ requestId: denied.request.requestId, decision: "deny" });
+      assert.deepStrictEqual(yield* denied.latchd.receive, { type: "response", decision: "deny" });
+      yield* denied.latchd.send({ type: "result", outcome: "denied" });
+      const deniedResolve = yield* nextResolve(fixture.commands);
+      assert.strictEqual(deniedResolve.turnItemId, deniedRecord.turnItemId);
+      assert.strictEqual(deniedResolve.elevationStatus, "denied");
+      assert.strictEqual(
+        (yield* threadElevationItem(deniedRecord.turnItemId)).elevationStatus,
+        "denied",
+      );
+
+      const hungUp = yield* openCapability(fixture);
+      const hungUpRecord = yield* capabilityRecord(fixture.commands);
+      yield* hungUp.latchd.close;
+      const hungUpResolve = yield* nextResolve(fixture.commands);
+      assert.strictEqual(hungUpResolve.turnItemId, hungUpRecord.turnItemId);
+      assert.strictEqual(hungUpResolve.elevationStatus, "cancelled");
+      assert.isNull(hungUpResolve.resolvedBy);
+
+      const expiring = yield* openCapability(fixture);
+      const expiringRecord = yield* capabilityRecord(fixture.commands);
+      yield* TestClock.setTime((capabilityVectorsJson.payloads[0]!.decoded.expiresAt + 5) * 1000);
+      const expiredResolve = yield* nextResolve(fixture.commands);
+      assert.strictEqual(expiredResolve.turnItemId, expiringRecord.turnItemId);
+      assert.strictEqual(expiredResolve.elevationStatus, "expired");
+      assert.isNull(yield* expiring.latchd.receive);
+      assert.strictEqual(
+        (yield* threadElevationItem(expiringRecord.turnItemId)).elevationStatus,
+        "expired",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("lists a request no live run matches apart, recording nothing", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+      // Asked from a terminal, or a thread that isn't running here.
+      const { request } = yield* openCapability(
+        fixture,
+        capabilityPayload({ sessionId: "thread:elsewhere" }),
+      );
+      assert.isNull(request.threadId);
+      assert.isNull(request.turnItemId);
       assert.strictEqual(yield* Queue.size(fixture.commands), 0);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
@@ -935,6 +1039,8 @@ describe("ElevationService capability relay", () => {
       const { latchd, request, bytes } = yield* openCapability(fixture);
       // Nothing runs in the named thread, so the request is the machine's.
       assert.isNull(request.threadId);
+      assert.isNull(request.turnItemId);
+      assert.strictEqual(yield* Queue.size(fixture.commands), 0);
       const error = yield* fixture.service
         .respond(approval(request.requestId, sign(vectorsJson.keys.enrolled.pkcs8Der, bytes)))
         .pipe(Effect.flip);
@@ -949,8 +1055,12 @@ describe("ElevationService capability relay", () => {
       yield* setupRunningThread;
       const fixture = yield* makeFixture({ peerUid: ownUid });
       const { latchd, request } = yield* openCapability(fixture);
+      const recorded = yield* capabilityRecord(fixture.commands);
       yield* fixture.service.cancelRun(runId);
       assert.deepStrictEqual(yield* latchd.receive, { type: "cancel", reason: "interrupted" });
+      const resolved = yield* nextResolve(fixture.commands);
+      assert.strictEqual(resolved.turnItemId, recorded.turnItemId);
+      assert.strictEqual(resolved.elevationStatus, "cancelled");
       const late = yield* fixture.service
         .respond({ requestId: request.requestId, decision: "deny" })
         .pipe(Effect.flip);

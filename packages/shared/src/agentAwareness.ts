@@ -71,7 +71,10 @@ export interface AgentAwarenessState {
   readonly phase: AgentAwarenessPhase;
   readonly headline: string;
   readonly detail?: string;
-  /** Set while the approval is a device-approval sudo, so phones can route it on its own. */
+  /**
+   * Set while the approval is a device approval (a sudo or a latch capability), so phones can
+   * route it on its own. The relay only knows `"sudo"`, which stands for both.
+   */
   readonly pendingRequestKind?: "sudo";
   readonly modelTitle: string;
   readonly updatedAt: string;

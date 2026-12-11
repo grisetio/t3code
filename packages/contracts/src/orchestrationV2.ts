@@ -59,6 +59,7 @@ import {
 } from "./threadSearch.ts";
 import {
   ElevationBase64Url,
+  ElevationCapability,
   ElevationRequestId,
   ElevationRequestStatus,
   ElevationResolvedBy,
@@ -2009,15 +2010,22 @@ export type OrchestrationV2ElevationChanges = typeof OrchestrationV2ElevationCha
  * Display fields mirror the payload for lists and history. A client that signs
  * renders from `payload` instead (docs/internals/device-approval.md).
  */
-const OrchestrationV2ElevationRequestFields = {
+const OrchestrationV2ElevationRequestSharedFields = {
   type: Schema.Literal("elevation_request"),
   requestId: ElevationRequestId,
+  host: Schema.String,
+  elevationStatus: OrchestrationV2ElevationRequestStatus,
+  failure: Schema.optionalKey(OrchestrationV2ElevationRequestFailure),
+  resolvedBy: Schema.NullOr(OrchestrationV2ElevationResolvedBy),
+} as const;
+
+const OrchestrationV2SudoElevationRequestFields = {
+  ...OrchestrationV2ElevationRequestSharedFields,
   kind: Schema.Literal("sudo"),
   argv: Schema.Array(Schema.String),
   /** Null when no payload was built. */
   runAs: Schema.NullOr(Schema.String),
   cwd: Schema.String,
-  host: Schema.String,
   warnings: Schema.Array(ElevationWarning),
   /** From the agent's tool call; unverified. */
   explanation: Schema.NullOr(Schema.String),
@@ -2032,9 +2040,17 @@ const OrchestrationV2ElevationRequestFields = {
   changes: Schema.optionalKey(OrchestrationV2ElevationChanges),
   /** The exact signed bytes, null when the module could not build them (see `failure`). */
   payload: Schema.NullOr(ElevationBase64Url),
-  elevationStatus: OrchestrationV2ElevationRequestStatus,
-  failure: Schema.optionalKey(OrchestrationV2ElevationRequestFailure),
-  resolvedBy: Schema.NullOr(OrchestrationV2ElevationResolvedBy),
+} as const;
+
+/**
+ * A latch capability lease, recorded only once latchd's signed payload decoded. Servers that
+ * predate it record none, and clients that predate it can't read a thread holding one.
+ */
+const OrchestrationV2CapabilityElevationRequestFields = {
+  ...OrchestrationV2ElevationRequestSharedFields,
+  kind: Schema.Literal("capability"),
+  capability: ElevationCapability,
+  payload: ElevationBase64Url,
 } as const;
 
 export const OrchestrationV2HandoffRequestStatus = Schema.Literals([
@@ -2287,7 +2303,11 @@ export const OrchestrationV2TurnItem = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
-    ...OrchestrationV2ElevationRequestFields,
+    ...OrchestrationV2SudoElevationRequestFields,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2TurnItemBaseFields,
+    ...OrchestrationV2CapabilityElevationRequestFields,
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -3207,7 +3227,11 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
-    ...OrchestrationV2ElevationRequestFields,
+    ...OrchestrationV2SudoElevationRequestFields,
+  }),
+  Schema.Struct({
+    ...OrchestrationV2TurnItemJsonBaseFields,
+    ...OrchestrationV2CapabilityElevationRequestFields,
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
@@ -4389,6 +4413,21 @@ const OrchestrationV2InternalCommand = Schema.Union([
     payload: Schema.NullOr(ElevationBase64Url),
     elevationStatus: Schema.Literals(["pending", "cancelled"]),
     failure: Schema.optionalKey(OrchestrationV2ElevationRequestFailure),
+  }),
+  /** Internal: latchd's request, recorded only once its signed payload decoded. */
+  Schema.Struct({
+    type: Schema.Literal("elevation_request.record"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    nodeId: NodeId,
+    turnItemId: TurnItemId,
+    requestId: ElevationRequestId,
+    kind: Schema.Literal("capability"),
+    capability: ElevationCapability,
+    host: Schema.String,
+    payload: ElevationBase64Url,
+    elevationStatus: Schema.Literal("pending"),
   }),
   /** Fails unless the request is still pending, so the first answer wins. */
   Schema.Struct({

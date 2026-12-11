@@ -12359,20 +12359,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
           type: "elevation_request",
           requestId: command.requestId,
-          kind: command.kind,
-          argv: command.argv,
-          runAs: command.runAs,
-          cwd: command.cwd,
           host: command.host,
-          warnings: command.warnings,
-          explanation: command.explanation,
-          ...(command.agentCommand === undefined ? {} : { agentCommand: command.agentCommand }),
-          ...(command.commandItemId === undefined ? {} : { commandItemId: command.commandItemId }),
-          ...(command.changes === undefined ? {} : { changes: command.changes }),
-          payload: command.payload,
           elevationStatus: command.elevationStatus,
-          ...(command.failure === undefined ? {} : { failure: command.failure }),
           resolvedBy: null,
+          ...(command.kind === "capability"
+            ? { kind: command.kind, capability: command.capability, payload: command.payload }
+            : {
+                kind: command.kind,
+                argv: command.argv,
+                runAs: command.runAs,
+                cwd: command.cwd,
+                warnings: command.warnings,
+                explanation: command.explanation,
+                ...(command.agentCommand === undefined
+                  ? {}
+                  : { agentCommand: command.agentCommand }),
+                ...(command.commandItemId === undefined
+                  ? {}
+                  : { commandItemId: command.commandItemId }),
+                ...(command.changes === undefined ? {} : { changes: command.changes }),
+                payload: command.payload,
+                ...(command.failure === undefined ? {} : { failure: command.failure }),
+              }),
         },
       });
     },

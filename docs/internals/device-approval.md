@@ -412,15 +412,21 @@ rule) with these keys:
   the keys under `/etc/t3-elevation/keys/<user>/` belong to
   `T3_ELEVATION_KEY_USER`, else the server's own user. Set it when the server
   runs under a service account (`User=agent`) for a person's keys.
-- The server never records a capability request as a turn item: turn items
-  are persisted, and an older client would fail to read a new kind. A request
-  whose `sessionId` names a thread with a live run carries that `threadId` with
-  `turnItemId: null`; clients list every request without a turn item apart,
-  and use its thread only to name the agent and link to it.
-- Clients render the card only from the decoded payload: `capability.id` and
-  `verb`, `methods` and `target`, the lease (`leaseTtlSecs`, `maxUses`),
-  `callerUid` and `host.name`, all through
-  [display escaping](#display-escaping). The explanation is ignored.
+- A request whose `sessionId` names a thread with a live run is recorded on
+  that run as an `elevation_request` item with `kind: "capability"`, mirroring
+  `capability` and `host.name` beside the signed `payload`. Like a sudo item it
+  becomes the thread's pending request, so the relay pushes it to the phone
+  (`pendingRequestKind: "sudo"`, which marks any device approval) and the card
+  shows in the thread. A request no live run matches, such as one from a
+  terminal, has no turn item and is listed apart. Clients older than this read
+  `kind` as `"sudo"` only, so a thread holding a capability item fails to
+  decode there until they update.
+- Clients sign only from the decoded payload, refused unless it decodes as the
+  item's `kind`, and render the card from it: `capability.id` and `verb`,
+  `methods` and `target`, the lease (`leaseTtlSecs`, `maxUses`), `callerUid`
+  and `host.name`, all through [display escaping](#display-escaping). History
+  falls back to the mirrored `capability` only if the payload no longer
+  decodes. The explanation is ignored.
 - Signers choose the context from the decoded `kind`: the browser approver and
   desktop main decode before they sign, `t3-se-sign sign --context
   sudo|capability` (default `sudo`), and the Android module's `sign` takes an
@@ -672,8 +678,8 @@ by interrupting the helper when another device answers.
   like `secret_request`. `resolve` fails unless the item is `pending`, so the
   first answer wins. A waiting item in a live run shows as the thread's
   `pendingRuntimeRequest` with kind `command`.
-- A request attributed to no thread, and every capability request, has no
-  turn item. Clients get every pending request, with its payload, from the
+- A request attributed to no thread, or a capability no live run matches, has
+  no turn item. Clients get every pending request, with its payload, from the
   `elevationSubscribe` stream, which also drives the cross-environment banner.
   Clients list requests with no turn item (`turnItemId: null`) at the top of
   the threads list, under their machine, since there is no thread card to

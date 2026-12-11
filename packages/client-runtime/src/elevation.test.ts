@@ -6,8 +6,8 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import capabilityVectorsJson from "../../contracts/test-vectors/capability-approval.json" with { type: "json" };
 
 import {
+  decodeElevationItemPayload,
   decodeElevationRequestPayload,
-  decodeElevationSudoRequestPayload,
   elevationAgent,
   elevationCapabilityDisplay,
   elevationCapabilityFacts,
@@ -24,6 +24,8 @@ import {
   elevationDeviceBlockedReason,
   elevationEndedLine,
   elevationResolvedSummary,
+  elevationItemDisplay,
+  elevationItemSummary,
   elevationRequestFallbackView,
   elevationRequestStatusView,
   uniqueElevationApproverLabel,
@@ -68,7 +70,7 @@ function encodePayload(command: {
 describe("decodeElevationRequestPayload", () => {
   it("shows every payload string escaped and warnings tied to the argument they name", () => {
     const decoded = Result.getOrThrow(
-      decodeElevationSudoRequestPayload(
+      decodeElevationRequestPayload(
         encodePayload({
           argv: ["python3", "x​.py"],
           resolvedPath: "/Users/kgriset/.local/bin/python3",
@@ -76,6 +78,7 @@ describe("decodeElevationRequestPayload", () => {
         }),
       ),
     );
+    if (decoded.view.kind !== "sudo") throw new Error("Not a sudo");
     expect(decoded.view.host).toBe("mac\\u{202E}book");
     expect(decoded.view.cwd).toBe("/tmp/x\\ny");
     expect(decoded.view.commandArgv).toEqual(["python3", "x\\u{200B}.py"]);
@@ -276,6 +279,9 @@ describe("capability requests", () => {
       { label: "Host", value: "macbook-pro", mono: false },
     ]);
     expect(elevationCapabilityFacts({ ...view, maxUses: 1 })[1]?.value).toBe("15 min, once");
+    expect(
+      elevationCapabilityFacts({ ...view, callerUid: null }).map((fact) => fact.label),
+    ).toEqual(["Capability", "Lease", "Host"]);
   });
 
   it("names lease lengths plainly", () => {
@@ -286,9 +292,109 @@ describe("capability requests", () => {
     expect(elevationLeaseDuration(5400)).toBe("1 h 30 min");
   });
 
-  it("refuses a capability where only a sudo can be, such as a thread item", () => {
-    const refused = decodeElevationSudoRequestPayload(basic!.payload);
-    expect(Result.isFailure(refused) ? refused.failure : "ok").toBe("unknown_kind");
+  it("decodes a thread item's payload only as the kind the item says", () => {
+    const sudoPayload = encodePayload({ argv: ["ls"], resolvedPath: "/bin/ls", warnings: [] });
+    const asCapability = decodeElevationItemPayload({
+      kind: "capability",
+      payload: basic!.payload,
+    });
+    expect(asCapability !== null && Result.isSuccess(asCapability)).toBe(true);
+    expect(decodeElevationItemPayload({ kind: "sudo", payload: basic!.payload })).toEqual(
+      Result.fail("invalid"),
+    );
+    expect(decodeElevationItemPayload({ kind: "capability", payload: sudoPayload })).toEqual(
+      Result.fail("invalid"),
+    );
+    expect(decodeElevationItemPayload({ kind: "sudo", payload: null })).toBeNull();
+  });
+});
+
+describe("elevationItemDisplay", () => {
+  const [basic] = capabilityVectorsJson.payloads;
+  const capability = {
+    id: "cloudflare.dns.write",
+    verb: "http_proxy",
+    target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+    methods: ["POST", "PUT", "PATCH"],
+    leaseTtlSecs: 900,
+    maxUses: 20,
+  };
+  const line = "POST PUT PATCH https://api.cloudflare.com/client/v4/zones/*/dns_records*";
+  const capabilityItem = (payload: string) =>
+    ({
+      type: "elevation_request",
+      kind: "capability",
+      requestId: "req-1",
+      host: "macbook-pro",
+      capability,
+      payload,
+      elevationStatus: "approved",
+      resolvedBy: null,
+    }) as unknown as Parameters<typeof elevationItemDisplay>[0]["item"];
+
+  it("renders a capability item from its signed payload", () => {
+    const item = capabilityItem(basic!.payload);
+    const display = elevationItemDisplay({
+      item,
+      decoded: decodeElevationItemPayload(item),
+      cwd: "/repo",
+      agentName: "Codex",
+    });
+    expect(display.headline).toBe("Codex wants cloudflare.dns.write");
+    expect(display.command.short).toBe(line);
+    expect(display.facts.map((fact) => fact.label)).toEqual([
+      "Capability",
+      "Lease",
+      "Caller",
+      "Host",
+    ]);
+    expect(display.explanation).toBeNull();
+    expect(display.changes).toBeNull();
+    expect(display.enroll).toBeNull();
+  });
+
+  it("falls back to the mirrored capability, never an empty sudo command", () => {
+    const item = capabilityItem("AAAA");
+    const decoded = decodeElevationItemPayload(item);
+    expect(decoded !== null && Result.isFailure(decoded)).toBe(true);
+    const display = elevationItemDisplay({ item, decoded, cwd: null, agentName: null });
+    expect(display.headline).toBe("An agent wants cloudflare.dns.write");
+    expect(display.command).toEqual({ lines: [line], short: line, programs: [capability.id] });
+    expect(display.facts).toEqual([
+      { label: "Capability", value: "cloudflare.dns.write (http_proxy)", mono: true },
+      { label: "Lease", value: "15 min, up to 20 uses", mono: false },
+      { label: "Host", value: "macbook-pro", mono: false },
+    ]);
+    expect(elevationItemSummary(item)).toBe(`cloudflare.dns.write · ${line}`);
+  });
+
+  it("falls back to the mirrored argv for a sudo item with no payload", () => {
+    const item = {
+      type: "elevation_request",
+      kind: "sudo",
+      requestId: "req-2",
+      argv: ["sudo", "/bin/ls", "/var/root"],
+      runAs: "root",
+      cwd: "/repo",
+      host: "mac",
+      warnings: [],
+      explanation: "List root's home",
+      payload: null,
+      elevationStatus: "cancelled",
+      failure: "too_large",
+      resolvedBy: null,
+    } as unknown as Parameters<typeof elevationItemDisplay>[0]["item"];
+    const display = elevationItemDisplay({
+      item,
+      decoded: decodeElevationItemPayload(item),
+      cwd: "/repo",
+      agentName: null,
+    });
+    expect(display.headline).toBe("“List root's home”");
+    expect(display.command.short).toContain("/bin/ls /var/root");
+    expect(display.facts).toEqual([]);
+    expect(display.explanation).toBe("List root's home");
+    expect(elevationItemSummary(item)).toBe("sudo /bin/ls /var/root");
   });
 });
 
@@ -758,6 +864,7 @@ describe("elevationCommandRows", () => {
       {
         id,
         type: "elevation_request",
+        kind: "sudo",
         elevationStatus,
         ...(commandItemId === undefined ? {} : { commandItemId }),
       },

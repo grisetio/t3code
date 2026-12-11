@@ -1317,7 +1317,9 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
         ? `Linked ${item.linkedLabel ?? item.url ?? "an environment"} (${item.linkedAccess}).`
         : `Asked the user to link ${item.url ?? "an environment"}: ${item.linkStatus}.`;
     case "elevation_request":
-      return `Asked the user to approve \`${item.argv.join(" ")}\`: ${item.elevationStatus}.`;
+      return item.kind === "capability"
+        ? `Asked the user to approve the latch capability \`${item.capability.id}\`: ${item.elevationStatus}.`
+        : `Asked the user to approve \`${item.argv.join(" ")}\`: ${item.elevationStatus}.`;
     case "subagent":
       return item.result ?? item.progress ?? item.prompt;
     case "dynamic_tool":

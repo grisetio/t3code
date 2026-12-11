@@ -36,6 +36,11 @@ export type ElevationRequestItem = Extract<
   OrchestrationV2TurnItem,
   { readonly type: "elevation_request" }
 >;
+export type ElevationSudoRequestItem = Extract<ElevationRequestItem, { readonly kind: "sudo" }>;
+export type ElevationCapabilityRequestItem = Extract<
+  ElevationRequestItem,
+  { readonly kind: "capability" }
+>;
 
 export const ELEVATION_APPROVE_ON_PHONE = "Approve on your phone";
 /** The approval window is configurable, so the text names no duration. */
@@ -355,15 +360,17 @@ export function decodeElevationRequestPayload(
   );
 }
 
-/** A thread item only ever holds a sudo request; any other kind there reads as one to refuse. */
-export function decodeElevationSudoRequestPayload(
-  payloadBase64Url: string,
-): Result.Result<DecodedElevationSudoPayload, ElevationPayloadDecodeFailure> {
-  const decoded = decodeElevationRequestPayload(payloadBase64Url);
-  if (Result.isFailure(decoded)) return Result.fail(decoded.failure);
-  return isDecodedElevationSudo(decoded.success)
-    ? Result.succeed(decoded.success)
-    : Result.fail("unknown_kind");
+/**
+ * A thread item's payload, refused when it was signed as another kind than the item says, so a
+ * sudo row never asks to sign a lease or the other way round. Null when the item has none.
+ */
+export function decodeElevationItemPayload(
+  item: Pick<ElevationRequestItem, "kind" | "payload">,
+): Result.Result<DecodedElevationPayload, ElevationPayloadDecodeFailure> | null {
+  if (item.payload === null) return null;
+  const decoded = decodeElevationRequestPayload(item.payload);
+  if (Result.isFailure(decoded)) return decoded;
+  return decoded.success.payload.kind === item.kind ? decoded : Result.fail("invalid");
 }
 
 /** "15 min", "1 h 30 min", "45 s": a lease's length from its signed seconds. */
@@ -388,18 +395,22 @@ export function elevationCapabilityDisplay(
   return { lines: [line], short: line, programs: [view.id] };
 }
 
-/** Everything else the signed capability says, under its command line. */
+/** Everything else the capability says, under its command line. No caller when it isn't known. */
 export function elevationCapabilityFacts(
   view: Pick<
     ElevationCapabilityRequestView,
-    "id" | "verb" | "leaseTtlSecs" | "maxUses" | "callerUid" | "host"
-  >,
+    "id" | "verb" | "leaseTtlSecs" | "maxUses" | "host"
+  > & {
+    readonly callerUid: number | null;
+  },
 ): readonly ElevationRequestFact[] {
   const uses = view.maxUses === 1 ? "once" : `up to ${view.maxUses} uses`;
   return [
     { label: "Capability", value: `${view.id} (${view.verb})`, mono: true },
     { label: "Lease", value: `${elevationLeaseDuration(view.leaseTtlSecs)}, ${uses}`, mono: false },
-    { label: "Caller", value: `uid ${view.callerUid}`, mono: false },
+    ...(view.callerUid === null
+      ? []
+      : [{ label: "Caller" as const, value: `uid ${view.callerUid}`, mono: false }]),
     { label: "Host", value: view.host, mono: false },
   ];
 }
@@ -423,13 +434,16 @@ export function elevationHeadline(input: {
 }): string {
   const decoded = Result.isSuccess(input.decoded) ? input.decoded.success : null;
   if (decoded?.view.enroll) return `Add device ${decoded.view.enroll.label}`;
-  const agent = input.agentName === null ? "An agent" : escapeElevationDisplayText(input.agentName);
+  const agent = elevationAgentLabel(input.agentName);
   // Only the signed capability names what a capability request is for.
   if (decoded?.view.kind === "capability") return `${agent} wants ${decoded.view.id}`;
   const reason = elevationReason(input.explanation);
   if (reason !== null) return `“${reason}”`;
   return `${agent} wants admin access`;
 }
+
+const elevationAgentLabel = (agentName: string | null) =>
+  agentName === null ? "An agent" : escapeElevationDisplayText(agentName);
 
 /**
  * "Approved · python3 /home/…/deploy.py --wait": a resolved row's one line, for its accessible
@@ -492,7 +506,7 @@ export function elevationRequestDetails(
 
 /**
  * Whether a request has no card in a thread, so it is listed at the top of the threads list:
- * T3's own, ones no thread claimed, and capability requests, which are never thread items.
+ * T3's own, and ones no live run claimed, such as a capability asked for from a terminal.
  */
 export const elevationRequestListedApart = (request: {
   readonly turnItemId: string | null;
@@ -745,7 +759,9 @@ export function elevationCommandRowKey(row: OrchestrationV2ProjectedTurnItem): s
 /** `elevationCommandRowKey` of the command row the server linked this request to, if any. */
 export function elevationLinkedCommandKey(row: OrchestrationV2ProjectedTurnItem): string | null {
   const { item } = row;
-  return item.type === "elevation_request" && item.commandItemId !== undefined
+  return item.type === "elevation_request" &&
+    item.kind === "sudo" &&
+    item.commandItemId !== undefined
     ? projectedItemKey(row, item.commandItemId)
     : null;
 }
@@ -817,9 +833,9 @@ export function elevationEndedLine(
   }
 }
 
-/** The display fields the server mirrored, for items that have no payload to decode. */
+/** The display fields the server mirrored, for sudo items that have no payload to decode. */
 export function elevationRequestFallbackView(
-  item: Pick<ElevationRequestItem, "argv" | "runAs" | "cwd" | "host" | "warnings">,
+  item: Pick<ElevationSudoRequestItem, "argv" | "runAs" | "cwd" | "host" | "warnings">,
 ): Pick<ElevationSudoRequestView, "host" | "runAs" | "commandArgv" | "cwd" | "warnings"> {
   return {
     host: escapeElevationDisplayText(item.host),
@@ -832,6 +848,99 @@ export function elevationRequestFallbackView(
       message: warningMessage(warning, []),
     })),
   };
+}
+
+/** The capability the server mirrored, for history whose payload no longer decodes. */
+function elevationCapabilityFallbackView(item: ElevationCapabilityRequestItem) {
+  const { capability } = item;
+  return {
+    host: escapeElevationDisplayText(item.host),
+    id: escapeElevationDisplayText(capability.id),
+    verb: escapeElevationDisplayText(capability.verb),
+    target: escapeElevationDisplayText(capability.target),
+    methods: capability.methods.map(escapeElevationDisplayText),
+    leaseTtlSecs: capability.leaseTtlSecs,
+    maxUses: capability.maxUses,
+    callerUid: null,
+  };
+}
+
+/** What a thread's card and row show for one request, whichever kind it is. */
+export interface ElevationItemDisplay {
+  readonly headline: string;
+  readonly host: string;
+  readonly command: ElevationCommandDisplay;
+  readonly facts: readonly ElevationRequestFact[];
+  readonly warnings: readonly ElevationWarningView[];
+  readonly enroll: ElevationEnrollView | null;
+  /** The agent's reason from its tool call; latch passes none on. */
+  readonly explanation: string | null;
+  readonly changes: ElevationSudoRequestItem["changes"] | null;
+}
+
+/**
+ * Renders from the signed payload when it decoded as the item's kind, else from what the server
+ * mirrored, which only history shows: a card that signs needs `decoded` to succeed.
+ */
+export function elevationItemDisplay(input: {
+  readonly item: ElevationRequestItem;
+  /** `decodeElevationItemPayload(item)`, kept by the caller so its bytes stay stable. */
+  readonly decoded: ReturnType<typeof decodeElevationItemPayload>;
+  readonly cwd: string | null;
+  readonly agentName: string | null;
+}): ElevationItemDisplay {
+  const { item, decoded } = input;
+  const explanation = item.kind === "sudo" ? item.explanation : null;
+  const changes = item.kind === "sudo" ? (item.changes ?? null) : null;
+  const headline = elevationHeadline({
+    explanation,
+    decoded: decoded ?? Result.fail("invalid"),
+    agentName: input.agentName,
+  });
+  if (decoded !== null && Result.isSuccess(decoded)) {
+    const { view } = decoded.success;
+    return {
+      headline,
+      host: view.host,
+      ...elevationRequestDetails(decoded.success, { cwd: input.cwd }),
+      warnings: view.warnings,
+      enroll: view.enroll,
+      explanation,
+      changes,
+    };
+  }
+  if (item.kind === "capability") {
+    const view = elevationCapabilityFallbackView(item);
+    return {
+      headline: `${elevationAgentLabel(input.agentName)} wants ${view.id}`,
+      host: view.host,
+      command: elevationCapabilityDisplay(view),
+      facts: elevationCapabilityFacts(view),
+      warnings: [],
+      enroll: null,
+      explanation,
+      changes,
+    };
+  }
+  const view = elevationRequestFallbackView(item);
+  return {
+    headline,
+    host: view.host,
+    command: elevationCommandDisplay({ command: { argv: item.argv } }),
+    facts: elevationRequestFacts(view, { cwd: input.cwd }),
+    warnings: view.warnings,
+    // Unsigned fallbacks never claim to be an enrollment.
+    enroll: null,
+    explanation,
+    changes,
+  };
+}
+
+/** A request's one line in plain text: sudo's argv, or the capability and its target. */
+export function elevationItemSummary(item: ElevationRequestItem): string {
+  if (item.kind === "sudo") return item.argv.map(escapeElevationDisplayText).join(" ");
+  const view = elevationCapabilityFallbackView(item);
+  return `${view.id} · ${elevationCapabilityDisplay(view).short}`;
 }
 
 /** One signer key per environment and user; the Android module rejects other aliases. */

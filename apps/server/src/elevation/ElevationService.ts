@@ -47,6 +47,7 @@ import {
   type OrchestrationV2ElevationChanges,
   type OrchestrationV2ElevationRequestFailure,
   type OrchestrationV2ElevationResolvedBy,
+  type OrchestrationV2InternalCommand,
   type OrchestrationV2ProviderRef,
 } from "@t3tools/contracts";
 import { DeviceApprovalInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -202,6 +203,17 @@ interface RelayedItem {
   readonly run: LiveRun;
   readonly turnItemId: TurnItemId;
 }
+
+/** What one `elevation_request.record` says about its request, without where it goes. */
+type RecordedRequest =
+  Extract<
+    OrchestrationV2InternalCommand,
+    { readonly type: "elevation_request.record" }
+  > extends infer Command
+    ? Command extends unknown
+      ? Omit<Command, "type" | "commandId" | "threadId" | "runId" | "nodeId" | "turnItemId">
+      : never
+    : never;
 
 /** A sudo this server spawned, with what became of it for the live test. */
 interface OwnSudo extends ServerSudo {
@@ -418,6 +430,21 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
   });
   yield* removeStaleInstallKeys;
 
+  const dispatchRecord = (run: LiveRun, turnItemId: TurnItemId, request: RecordedRequest) =>
+    orchestrator
+      .dispatch({
+        type: "elevation_request.record",
+        commandId: CommandId.make(`elevation:${turnItemId}:record`),
+        threadId: run.threadId,
+        runId: run.runId,
+        nodeId: run.rootNodeId,
+        turnItemId,
+        ...request,
+      })
+      .pipe(
+        Effect.tapError((cause) => Effect.logWarning("Device approval couldn't record", cause)),
+      );
+
   const record = (
     run: LiveRun,
     turnItemId: TurnItemId,
@@ -438,13 +465,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     },
   ) => {
     const { agentCommand, commandItemId, changes, ...rest } = fields;
-    return orchestrator.dispatch({
-      type: "elevation_request.record",
-      commandId: CommandId.make(`elevation:${turnItemId}:record`),
-      threadId: run.threadId,
-      runId: run.runId,
-      nodeId: run.rootNodeId,
-      turnItemId,
+    return dispatchRecord(run, turnItemId, {
       kind: "sudo",
       ...rest,
       ...(agentCommand === undefined ? {} : { agentCommand }),
@@ -645,9 +666,10 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
   });
 
   /**
-   * latchd's request: no hello, no attribution by process chain, nothing recorded on a thread.
-   * Agents carry their thread in `T3CODE_THREAD_ID`, which latch passes on as `sessionId`
-   * unverified, so it only names the thread whose live run asked.
+   * latchd's request: no hello and no attribution by process chain. Agents carry their thread in
+   * `T3CODE_THREAD_ID`, which latch passes on as `sessionId` unverified, so it only picks the live
+   * run whose thread holds the card. A request no live run matches, such as one from a terminal,
+   * is listed apart.
    */
   const relayCapability = Effect.fn("ElevationService.relayCapability")(function* (
     encoded: string,
@@ -662,12 +684,26 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     const runs = yield* liveRuns;
     const run = runs.find((candidate) => candidate.threadId === payload.sessionId) ?? null;
     const requestId = ElevationRequestId.make(NodeCrypto.randomUUID());
+    let item: RelayedItem | null = null;
+    if (run !== null) {
+      const turnItemId = TurnItemId.make(`elevation:${requestId}`);
+      const recorded = yield* dispatchRecord(run, turnItemId, {
+        requestId,
+        kind: "capability",
+        capability: payload.capability,
+        host: payload.host.name,
+        payload: encoded,
+        elevationStatus: "pending",
+      }).pipe(Effect.option);
+      // A run that ended meanwhile still gets the banner, without a thread item.
+      if (Option.isSome(recorded)) item = { run, turnItemId };
+    }
     const createdAt = yield* DateTime.now;
     yield* relay({
       request: {
         requestId,
         threadId: run?.threadId ?? null,
-        turnItemId: null,
+        turnItemId: item?.turnItemId ?? null,
         payload: encoded,
         explanation: null,
         createdAt,
@@ -678,7 +714,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
         new Set(runs.map((candidate) => candidate.runId)),
       ),
       runId: run?.runId ?? null,
-      item: null,
+      item,
       payload,
       payloadBytes,
       connection,
@@ -815,10 +851,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
           payload: null,
           elevationStatus: "cancelled",
           failure: message.outcome,
-        }).pipe(
-          Effect.tapError((cause) => Effect.logWarning("Device approval couldn't record", cause)),
-          Effect.ignore,
-        );
+        }).pipe(Effect.ignore);
       }
       return;
     }
@@ -847,10 +880,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
         changes: requestChanges,
         payload: message.payload,
         elevationStatus: "pending",
-      }).pipe(
-        Effect.tapError((cause) => Effect.logWarning("Device approval couldn't record", cause)),
-        Effect.option,
-      );
+      }).pipe(Effect.option);
       // A run that ended meanwhile still gets the banner, without a thread item.
       if (Option.isSome(recorded)) item = { run: attribution.run, turnItemId };
     }

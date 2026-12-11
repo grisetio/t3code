@@ -1228,28 +1228,33 @@ describe("AgentAwarenessRelay", () => {
   );
 
   // A subagent shows only while it waits, and its row clears through the
-  // deferred tombstone like any live state that ends.
-  it.effect.each([
-    {
-      thread: "a thread",
-      relationshipToParent: null,
-      phases: [
-        ["running", undefined],
-        ["waiting_for_approval", "sudo"],
-        ["running", undefined],
-      ],
-    },
-    {
-      thread: "a subagent",
-      relationshipToParent: "subagent",
-      phases: [
-        ["waiting_for_approval", "sudo"],
-        [undefined, undefined],
-      ],
-    },
-  ] as const)(
-    "publishes $thread's pending sudo request as a sudo approval and clears it when it ends",
-    ({ relationshipToParent, phases }) =>
+  // deferred tombstone like any live state that ends. A latch capability
+  // routes to the phone's device approval channel like a sudo.
+  it.effect.each(
+    (["sudo", "capability"] as const).flatMap((kind) => [
+      {
+        kind,
+        thread: "a thread",
+        relationshipToParent: null,
+        phases: [
+          ["running", undefined],
+          ["waiting_for_approval", "sudo"],
+          ["running", undefined],
+        ],
+      },
+      {
+        kind,
+        thread: "a subagent",
+        relationshipToParent: "subagent" as const,
+        phases: [
+          ["waiting_for_approval", "sudo"],
+          [undefined, undefined],
+        ],
+      },
+    ]),
+  )(
+    "publishes $thread's pending $kind request as a device approval and clears it when it ends",
+    ({ kind, relationshipToParent, phases }) =>
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
         const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
@@ -1317,15 +1322,30 @@ describe("AgentAwarenessRelay", () => {
             updatedAt: now,
             type: "elevation_request",
             requestId: ElevationRequestId.make("request"),
-            kind: "sudo",
-            argv: ["/usr/bin/true"],
-            runAs: "root",
-            cwd: "/workspace",
             host: "host",
-            warnings: [],
-            explanation: "Check sudo",
-            payload: null,
             resolvedBy: null,
+            ...(kind === "capability"
+              ? {
+                  kind,
+                  capability: {
+                    id: "cloudflare.dns.write",
+                    verb: "http_proxy",
+                    target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+                    methods: ["POST"],
+                    leaseTtlSecs: 900,
+                    maxUses: 20,
+                  },
+                  payload: "e30",
+                }
+              : {
+                  kind,
+                  argv: ["/usr/bin/true"],
+                  runAs: "root",
+                  cwd: "/workspace",
+                  warnings: [],
+                  explanation: "Check sudo",
+                  payload: null,
+                }),
             ...fields,
           },
         });

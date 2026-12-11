@@ -33,6 +33,25 @@ const elevationRequest = {
   payload: null,
   resolvedBy: { deviceLabel: "phone" },
 };
+// A latch capability lease recorded in its thread.
+const capabilityRequest = {
+  ...elevationRequest,
+  kind: "capability",
+  argv: undefined,
+  runAs: undefined,
+  cwd: undefined,
+  warnings: undefined,
+  explanation: undefined,
+  capability: {
+    id: "cloudflare.dns.write",
+    verb: "http_proxy",
+    target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+    methods: ["POST"],
+    leaseTtlSecs: 900,
+    maxUses: 20,
+  },
+  payload: "e30",
+};
 // The same row from a server with an item type this one lacks.
 const futureItem = { ...elevationRequest, type: "future_item" };
 
@@ -83,12 +102,28 @@ it.effect("decodes elevation requests strictly, never as notices", () =>
   }),
 );
 
+it.effect("decodes stored capability requests strictly beside sudo ones", () =>
+  Effect.gen(function* () {
+    const item = yield* decodeTurnItemPayload(JSON.stringify(capabilityRequest));
+    assert.strictEqual(item.type === "elevation_request" && item.kind, "capability");
+    assert.notProperty(item, "argv");
+    const sudo = decodeTurnItemPayloadSync(JSON.stringify(elevationRequest));
+    assert.strictEqual(sudo.type === "elevation_request" && sudo.kind, "sudo");
+    const { capability: _capability, ...withoutCapability } = capabilityRequest;
+    const exit = yield* Effect.exit(decodeTurnItemPayload(JSON.stringify(withoutCapability)));
+    assert.isTrue(Exit.isFailure(exit));
+  }),
+);
+
 it("reads unknown turn item types as notices on the synchronous path too", () => {
   const item = decodeTurnItemPayloadSync(JSON.stringify({ ...futureItem, status: "running" }));
   assert.strictEqual(item.type, "system_notice");
   assert.strictEqual(String(item.id), futureItem.id);
   assert.strictEqual(item.status, "cancelled");
-  assert.strictEqual(decodeTurnItemPayloadSync(JSON.stringify(elevationRequest)).type, "elevation_request");
+  assert.strictEqual(
+    decodeTurnItemPayloadSync(JSON.stringify(elevationRequest)).type,
+    "elevation_request",
+  );
   assert.throws(() =>
     decodeTurnItemPayloadSync(JSON.stringify({ ...elevationRequest, type: "system_notice" })),
   );

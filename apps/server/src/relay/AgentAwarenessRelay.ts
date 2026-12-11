@@ -138,7 +138,7 @@ function shouldPublishAgentAwarenessEvent(
         isTurnItemPayload(event.payload) &&
         (turnItemUpdateCanEndBackgroundWork(event.payload) ||
           turnItemCanChangeUserWait(event.payload) ||
-          // The thread shell folds a sudo into its pending request (ProjectionStore).
+          // The thread shell folds an elevation request into its pending request (ProjectionStore).
           event.payload.type === "elevation_request")
       );
     case "message.updated":

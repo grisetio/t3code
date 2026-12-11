@@ -38,10 +38,7 @@ const adapter = {
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
   layerDatabase,
-  ProjectionStore.layer.pipe(
-    Layer.provide(NodeCrypto.layerDigest),
-    Layer.provide(layerDatabase),
-  ),
+  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(layerDatabase)),
   EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
   ProviderReplayHarness.layerWithRegistry(
     { name: "elevation-request" },
@@ -130,6 +127,11 @@ const elevationItem = Effect.fn("test.elevationItem")(function* () {
   return item?.type === "elevation_request" ? item : yield* Effect.die("no elevation item");
 });
 
+const sudoItem = Effect.fn("test.sudoItem")(function* () {
+  const item = yield* elevationItem();
+  return item.kind === "sudo" ? item : yield* Effect.die("not a sudo item");
+});
+
 const pendingRequests = Effect.fn("test.pendingRequests")(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const shell = yield* projections.getThreadShell(threadId);
@@ -146,7 +148,7 @@ it.effect("a recorded request waits in the thread, then resolves with who answer
     yield* setupRunningThread;
     yield* record(orchestrator);
 
-    const pending = yield* elevationItem();
+    const pending = yield* sudoItem();
     assert.strictEqual(pending.elevationStatus, "pending");
     assert.strictEqual(pending.status, "waiting");
     assert.deepStrictEqual(pending.argv, ["sudo", "nix-collect-garbage", "-d"]);
@@ -165,7 +167,7 @@ it.effect("a recorded request waits in the thread, then resolves with who answer
       resolvedBy: { deviceLabel: "Pixel 9 Pro Fold", keyId: "AAAAAAAAAAAAAAAAAAAAAA" },
     });
 
-    const approved = yield* elevationItem();
+    const approved = yield* sudoItem();
     assert.strictEqual(approved.elevationStatus, "approved");
     assert.strictEqual(approved.status, "completed");
     assert.deepStrictEqual(approved.resolvedBy, {
@@ -227,10 +229,72 @@ it.effect("the first answer wins and a request is recorded once", () =>
       .pipe(Effect.flip);
     assert.strictEqual(duplicate._tag, "OrchestratorDispatchError");
 
-    const denied = yield* elevationItem();
+    const denied = yield* sudoItem();
     assert.strictEqual(denied.elevationStatus, "denied");
     assert.deepStrictEqual(denied.resolvedBy, { deviceLabel: "Web" });
     assert.deepStrictEqual(denied.argv, ["sudo", "nix-collect-garbage", "-d"]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+const capability = {
+  id: "cloudflare.dns.write",
+  verb: "http_proxy",
+  target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+  methods: ["POST", "PUT", "PATCH"],
+  leaseTtlSecs: 900,
+  maxUses: 20,
+};
+
+it.effect("a capability request waits in the thread like a sudo, then resolves", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* setupRunningThread;
+    yield* orchestrator.dispatch({
+      type: "elevation_request.record",
+      commandId: CommandId.make("elevation:record-capability"),
+      threadId,
+      runId,
+      nodeId,
+      turnItemId,
+      requestId: ElevationRequestId.make("elevation-request-1"),
+      kind: "capability",
+      capability,
+      host: "macbook",
+      payload: "e30",
+      elevationStatus: "pending",
+    });
+
+    const pending = yield* elevationItem();
+    assert.strictEqual(pending.kind, "capability");
+    assert.strictEqual(pending.status, "waiting");
+    assert.strictEqual(pending.elevationStatus, "pending");
+    assert.deepStrictEqual(pending.kind === "capability" ? pending.capability : null, capability);
+    assert.notProperty(pending, "argv");
+    // The thread shell folds it into the pending request that reaches lists and relay push.
+    for (const summary of yield* pendingRequests()) {
+      assert.strictEqual(summary?.id, RuntimeRequestId.make(turnItemId));
+      assert.strictEqual(summary?.kind, "command");
+      assert.strictEqual(summary?.elevation, true);
+      assert.strictEqual(summary?.userOnly, true);
+    }
+
+    yield* orchestrator.dispatch({
+      type: "elevation_request.resolve",
+      commandId: CommandId.make("elevation:deny-capability"),
+      threadId,
+      turnItemId,
+      elevationStatus: "denied",
+      resolvedBy: { deviceLabel: "Pixel 9 Pro Fold", keyId: "AAAAAAAAAAAAAAAAAAAAAA" },
+    });
+    const denied = yield* elevationItem();
+    assert.strictEqual(denied.kind, "capability");
+    assert.strictEqual(denied.elevationStatus, "denied");
+    assert.strictEqual(denied.status, "cancelled");
+    assert.deepStrictEqual(denied.resolvedBy, {
+      deviceLabel: "Pixel 9 Pro Fold",
+      keyId: "AAAAAAAAAAAAAAAAAAAAAA",
+    });
+    assert.deepStrictEqual(yield* pendingRequests(), [null, null]);
   }).pipe(Effect.provide(layerTest)),
 );
 

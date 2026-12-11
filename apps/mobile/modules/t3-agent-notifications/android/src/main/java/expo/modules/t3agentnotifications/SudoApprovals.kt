@@ -77,7 +77,7 @@ object SudoApprovals {
   fun channel(): NotificationChannel? =
     if (Build.VERSION.SDK_INT >= 26) {
       NotificationChannel(CHANNEL, "Sudo approvals", NotificationManager.IMPORTANCE_HIGH).apply {
-        description = "An agent asks to run a command as admin."
+        description = "An agent asks to run a command as admin or to use a credential."
         lockscreenVisibility = Notification.VISIBILITY_PRIVATE
       }
     } else {
