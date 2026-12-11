@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  decodeElevationRequestPayload,
+  decodeElevationSudoRequestPayload,
   elevationCommandFinished,
   elevationHeadline,
   elevationLinkedCommandKey,
@@ -87,7 +87,7 @@ export function ElevationRequestCard(props: {
   const payload = item.type === "elevation_request" ? item.payload : null;
   // Stable bytes keep the comparison code from recomputing on every render.
   const decoded = useMemo(
-    () => (payload === null ? null : decodeElevationRequestPayload(payload)),
+    () => (payload === null ? null : decodeElevationSudoRequestPayload(payload)),
     [payload],
   );
   // Approved on this card: it stays, showing "✓ Approved", a moment after the request resolves.
@@ -267,7 +267,7 @@ type ElevationItem = Extract<
 function ResolvedElevationRow(props: {
   readonly environmentId: EnvironmentId;
   readonly item: ElevationItem;
-  readonly decoded: ReturnType<typeof decodeElevationRequestPayload> | null;
+  readonly decoded: ReturnType<typeof decodeElevationSudoRequestPayload> | null;
   readonly command: OrchestrationV2ProjectedTurnItem | undefined;
   readonly iconColor: ColorValue;
   readonly themeAppearance: "light" | "dark";

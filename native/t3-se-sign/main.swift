@@ -4,9 +4,11 @@
 //
 //   status [--key FILE]                  no prompt: Touch ID, lid, model, and the key's state
 //   create --key FILE                    no prompt: writes FILE, prints the SPKI DER public key
-//   sign --key FILE --purpose P          one Touch ID sheet; stdin is one line, the base64url
-//                                        message; prints the DER signature over
-//                                        "t3-elevation-v1\0" || message
+//   sign --key FILE [--context K] --purpose P
+//                                        one Touch ID sheet; stdin is one line, the base64url
+//                                        message; prints the DER signature over context || message,
+//                                        "t3-elevation-v1\0" for K = sudo (the default) and
+//                                        "latch-capability-v1\0" for K = capability
 //
 // Every command prints one JSON object. Closing stdin or SIGTERM during `sign` closes the sheet.
 // Formats: docs/internals/device-approval.md.
@@ -16,7 +18,11 @@ import IOKit
 import LocalAuthentication
 import SystemConfiguration
 
-let signatureContext = Data("t3-elevation-v1".utf8) + Data([0])
+// Each kind of request signs under its own context, so neither verifier accepts the other's.
+let signatureContexts = [
+  "sudo": Data("t3-elevation-v1".utf8) + Data([0]),
+  "capability": Data("latch-capability-v1".utf8) + Data([0]),
+]
 
 // macOS writes "T3 Code is trying to <reason>."; the desktop picks one of these, never free text.
 let reasons = [
@@ -161,8 +167,11 @@ func create(_ path: String) {
   } catch { fail("failed", "create: \(error)") }
 }
 
-func sign(_ path: String, purpose: String) {
+func sign(_ path: String, purpose: String, kind: String) {
   guard let reason = reasons[purpose] else { fail("usage", "unknown purpose \(purpose)") }
+  guard let signatureContext = signatureContexts[kind] else {
+    fail("usage", "unknown context \(kind)")
+  }
   guard let key = readKey(path), let blob = Data(base64Encoded: key.blob) else {
     fail("no_key", "no key at \(path)")
   }
@@ -230,9 +239,10 @@ case "create":
   create(path)
 case "sign":
   guard let path = option("--key"), let purpose = option("--purpose") else {
-    fail("usage", "sign --key FILE --purpose approve|setup|remove")
+    fail("usage", "sign --key FILE [--context sudo|capability] --purpose approve|setup|remove")
   }
-  sign(path, purpose: purpose)
+  sign(path, purpose: purpose, kind: option("--context") ?? "sudo")
 default:
-  fail("usage", "status [--key FILE] | create --key FILE | sign --key FILE --purpose P")
+  fail(
+    "usage", "status [--key FILE] | create --key FILE | sign --key FILE [--context K] --purpose P")
 }

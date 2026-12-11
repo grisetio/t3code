@@ -54,7 +54,7 @@ export async function confirmPhoneKey(
   key: PhoneKey,
   prompt: { readonly title: string; readonly subtitle: string },
 ): Promise<void> {
-  await deviceApprovalSigner.sign(key.record.alias, key.challenge, prompt);
+  await deviceApprovalSigner.sign(key.record.alias, key.challenge, prompt, "sudo");
 }
 
 /** Removes a key that never reached the machine, or one a replacement made redundant. */

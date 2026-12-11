@@ -1,8 +1,9 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Device approval copy (fork) builds sentences from parts and stays English until it is rewritten for translation. */
 import {
-  ELEVATION_SIGNATURE_CONTEXT,
   decodeElevationBase64Url,
+  decodeElevationPayload,
   elevationPasskeyProvider,
+  elevationSignedMessage,
   elevationSyncedPasskeyRefusal,
   elevationWebauthnAaguid,
   elevationWebauthnRegistrationRefusal,
@@ -10,6 +11,7 @@ import {
   type ElevationKeyId,
   type EnvironmentId,
 } from "@t3tools/contracts";
+import * as Result from "effect/Result";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import { isElectron } from "../env";
@@ -187,9 +189,10 @@ function createBrowserElevationApproverSource(): ElevationApproverSource {
         if (stored === null) throw new Error("This browser isn't set up on this machine.");
         const credentialId = decodeElevationBase64Url(stored.credentialId);
         if (credentialId === null) throw new Error("This browser's passkey record is damaged.");
-        const message = new Uint8Array(ELEVATION_SIGNATURE_CONTEXT.length + payloadBytes.length);
-        message.set(new TextEncoder().encode(ELEVATION_SIGNATURE_CONTEXT));
-        message.set(payloadBytes, ELEVATION_SIGNATURE_CONTEXT.length);
+        // Each kind signs under its own context; bytes that don't decode are never signed.
+        const payload = decodeElevationPayload(payloadBytes);
+        if (Result.isFailure(payload)) throw new Error("This request can't be approved here.");
+        const message = elevationSignedMessage(payload.success.kind, payloadBytes);
         let credential: Credential | null;
         try {
           credential = await navigator.credentials.get({

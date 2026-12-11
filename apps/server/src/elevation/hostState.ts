@@ -9,14 +9,15 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import {
-  ELEVATION_SIGNATURE_CONTEXT,
   ElevationKeyId,
   ElevationSecurityLevel,
   ElevationWebauthnBinding,
   decodeElevationBase64Url,
+  elevationSignedMessage,
   elevationWebauthnSite,
   type ElevationCheck,
   type ElevationPayload,
+  type ElevationPayloadKind,
   type ElevationSignedResponse,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -216,9 +217,6 @@ const verifyDer = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8A
 const sha256 = (bytes: Uint8Array | string) =>
   NodeCrypto.createHash("sha256").update(bytes).digest();
 
-const signedMessage = (payloadBytes: Uint8Array) =>
-  Buffer.concat([Buffer.from(ELEVATION_SIGNATURE_CONTEXT, "latin1"), payloadBytes]);
-
 const FLAG_UP = 0x01;
 const FLAG_UV = 0x04;
 const FLAG_BE = 0x08;
@@ -244,6 +242,7 @@ export type WebauthnFailure =
  */
 export function checkWebauthnAssertion(input: {
   readonly key: EnrolledKey & { readonly webauthn: ElevationWebauthnBinding };
+  readonly kind: ElevationPayloadKind;
   readonly payloadBytes: Uint8Array;
   readonly authenticatorData: string;
   readonly clientDataJSON: string;
@@ -265,7 +264,8 @@ export function checkWebauthnAssertion(input: {
   }
   const fields = clientData as Record<string, unknown>;
   if (fields.type !== "webauthn.get") return "type";
-  if (fields.challenge !== sha256(signedMessage(input.payloadBytes)).toString("base64url")) {
+  const challenge = sha256(elevationSignedMessage(input.kind, input.payloadBytes));
+  if (fields.challenge !== challenge.toString("base64url")) {
     return "challenge";
   }
   if (fields.origin !== input.key.webauthn.origin) return "origin";
@@ -280,8 +280,9 @@ export function checkWebauthnAssertion(input: {
 }
 
 /**
- * The module's check minus the clock, which only the module's own clock decides. A key signs
- * only in its own format: a passkey's key counts only inside an assertion from its site.
+ * The module's (or latchd's) check minus the clock, which only the verifier's own clock decides,
+ * under the context of the payload's kind. A key signs only in its own format: a passkey's key
+ * counts only inside an assertion from its site.
  */
 export function checkSignature(input: {
   readonly payloadBytes: Uint8Array;
@@ -299,14 +300,14 @@ export function checkSignature(input: {
   const { webauthn } = key;
   if (alg === "es256-der") {
     if (webauthn !== undefined || input.response.webauthn !== undefined) return "bad_signature";
-    return verifyDer(key.publicKey, signedMessage(input.payloadBytes), signature)
-      ? "ok"
-      : "bad_signature";
+    const message = elevationSignedMessage(input.payload.kind, input.payloadBytes);
+    return verifyDer(key.publicKey, message, signature) ? "ok" : "bad_signature";
   }
   const assertion = input.response.webauthn;
   if (webauthn === undefined || assertion === undefined) return "bad_signature";
   const failure = checkWebauthnAssertion({
     key: { ...key, webauthn },
+    kind: input.payload.kind,
     payloadBytes: input.payloadBytes,
     authenticatorData: assertion.authenticatorData,
     clientDataJSON: assertion.clientDataJSON,

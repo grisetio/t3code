@@ -1,4 +1,4 @@
-import { escapeElevationDisplayText, type ElevationPayload } from "@t3tools/contracts";
+import { escapeElevationDisplayText, type ElevationSudoPayload } from "@t3tools/contracts";
 
 // The command line an approval card shows, from the signed payload only: with `session.command`,
 // the signed command string and the other sudos it covers; otherwise the signed argv.
@@ -467,8 +467,8 @@ function escapeLine(line: string): string {
  * decoded payload's raw values, not their escaped views.
  */
 export function elevationCommandDisplay(
-  payload: Pick<ElevationPayload, "session"> & {
-    readonly command: Pick<ElevationPayload["command"], "argv">;
+  payload: Pick<ElevationSudoPayload, "session"> & {
+    readonly command: Pick<ElevationSudoPayload["command"], "argv">;
   },
 ): ElevationCommandDisplay {
   const { session } = payload;

@@ -12,6 +12,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  ELEVATION_CAPABILITY_SIGNATURE_CONTEXT,
   ELEVATION_SIGNATURE_CONTEXT,
   EventId,
   MessageId,
@@ -42,6 +43,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import capabilityVectorsJson from "../../../../packages/contracts/test-vectors/capability-approval.json" with { type: "json" };
 import vectorsJson from "../../../../packages/contracts/test-vectors/device-approval.json" with { type: "json" };
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
@@ -101,12 +103,12 @@ const commandText = basic.decoded.argv.join(" ");
 const enrolledKeyId = vectorsJson.keys.enrolled.keyId as ElevationKeyId;
 
 /** Signs as an enrolled phone would. */
-const sign = (keyPkcs8: string, bytes: Uint8Array) =>
-  NodeCrypto.sign(
-    "sha256",
-    Buffer.concat([Buffer.from(ELEVATION_SIGNATURE_CONTEXT, "latin1"), bytes]),
-    { key: Buffer.from(decodeElevationBase64Url(keyPkcs8)!), format: "der", type: "pkcs8" },
-  ).toString("base64url");
+const sign = (keyPkcs8: string, bytes: Uint8Array, context = ELEVATION_SIGNATURE_CONTEXT) =>
+  NodeCrypto.sign("sha256", Buffer.concat([Buffer.from(context, "latin1"), bytes]), {
+    key: Buffer.from(decodeElevationBase64Url(keyPkcs8)!),
+    format: "der",
+    type: "pkcs8",
+  }).toString("base64url");
 
 const server = { pid: 4242, startTime: 1 };
 const chainEntry = (pid: number, argv: ReadonlyArray<string>, startTime = 7) => ({
@@ -851,6 +853,135 @@ describe("ElevationService", () => {
       const fake = yield* connectModule(fixture.socketPath);
       yield* fake.send(hello([chainEntry(600, ["/bin/zsh", "-lc", commandText]), serverEntry]));
       assert.isNull(yield* fake.receive);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+});
+
+/** latchd's payload for this fixture's user, asked from the running thread. */
+const capabilityPayload = (fields: object = {}) =>
+  Buffer.from(
+    JSON.stringify({
+      ...capabilityVectorsJson.payloads[0]!.decoded,
+      user: "me",
+      sessionId: threadId,
+      keyIds: [enrolledKeyId],
+      ...fields,
+    }),
+  ).toString("base64url");
+
+/** latchd runs as this user and opens with its request: it has no hello. */
+const openCapability = Effect.fn("test.openCapability")(function* (
+  fixture: Fixture,
+  payload = capabilityPayload(),
+) {
+  const latchd = yield* connectModule(fixture.socketPath);
+  yield* latchd.send({ type: "request", payload });
+  const [request] = yield* firstPending(fixture.service);
+  return { latchd, request: request!, bytes: decodeElevationBase64Url(payload)! };
+});
+
+const ownUid = NodeOS.userInfo().uid;
+
+describe("ElevationService capability relay", () => {
+  it.effect("relays latchd's request for the asking thread without recording it there", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+      const payload = capabilityPayload();
+      const { latchd, request, bytes } = yield* openCapability(fixture, payload);
+      assert.strictEqual(request.threadId, threadId);
+      assert.isNull(request.turnItemId);
+      assert.isNull(request.explanation);
+      assert.strictEqual(request.payload, payload);
+      assert.strictEqual(yield* Queue.size(fixture.commands), 0);
+
+      const signature = sign(
+        vectorsJson.keys.enrolled.pkcs8Der,
+        bytes,
+        ELEVATION_CAPABILITY_SIGNATURE_CONTEXT,
+      );
+      yield* fixture.service.respond(approval(request.requestId, signature));
+      assert.deepStrictEqual(yield* latchd.receive, {
+        type: "response",
+        decision: "approve",
+        keyId: enrolledKeyId,
+        alg: "es256-der",
+        signature,
+      });
+      yield* latchd.send({ type: "result", outcome: "approved" });
+      assert.isNull(yield* latchd.receive);
+      assert.deepStrictEqual(
+        (yield* Stream.runHead(fixture.service.pendingRequests)).pipe(Option.getOrThrow),
+        {
+          requests: [],
+          ended: [
+            {
+              requestId: request.requestId,
+              elevationStatus: "approved",
+              resolvedBy: { deviceLabel: "Pixel", keyId: enrolledKeyId },
+            },
+          ],
+        },
+      );
+      assert.strictEqual(yield* Queue.size(fixture.commands), 0);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("refuses a signature made for sudo before latchd hears anything", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+      const { latchd, request, bytes } = yield* openCapability(fixture);
+      // Nothing runs in the named thread, so the request is the machine's.
+      assert.isNull(request.threadId);
+      const error = yield* fixture.service
+        .respond(approval(request.requestId, sign(vectorsJson.keys.enrolled.pkcs8Der, bytes)))
+        .pipe(Effect.flip);
+      assert.strictEqual(error.reason, "invalid_signature");
+      yield* fixture.service.respond({ requestId: request.requestId, decision: "deny" });
+      assert.deepStrictEqual(yield* latchd.receive, { type: "response", decision: "deny" });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("cancels the request when the asking run is interrupted", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+      const { latchd, request } = yield* openCapability(fixture);
+      yield* fixture.service.cancelRun(runId);
+      assert.deepStrictEqual(yield* latchd.receive, { type: "cancel", reason: "interrupted" });
+      const late = yield* fixture.service
+        .respond({ requestId: request.requestId, decision: "deny" })
+        .pipe(Effect.flip);
+      assert.strictEqual(late.reason, "not_found");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("closes on a sudo payload without a hello, another user's, or a malformed one", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+      for (const payload of [
+        basic.payload,
+        capabilityPayload({ user: "someone-else" }),
+        capabilityPayload({ note: "unsigned extra" }),
+      ]) {
+        const latchd = yield* connectModule(fixture.socketPath);
+        yield* latchd.send({ type: "request", payload });
+        assert.isNull(yield* latchd.receive);
+      }
+      const pending = (yield* Stream.runHead(fixture.service.pendingRequests)).pipe(
+        Option.getOrThrow,
+      );
+      assert.deepStrictEqual(pending.requests, []);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("never takes a sudo hello from this user's own processes", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+      const module = yield* connectModule(fixture.socketPath);
+      yield* module.send(hello(agentChain));
+      assert.isNull(yield* module.receive);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

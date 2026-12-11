@@ -9,7 +9,7 @@ import {
   elevationFailureMessage,
   elevationHeadline,
   elevationPasswordWords,
-  elevationRequestFacts,
+  elevationRequestDetails,
   elevationRequestSource,
   elevationSeriesLine,
   type DecodedElevationPayload,
@@ -17,10 +17,7 @@ import {
   type ElevationRequestFact,
   type ElevationWarningView,
 } from "@t3tools/client-runtime/elevation";
-import {
-  elevationCommandDisplay,
-  type ElevationCommandDisplay,
-} from "@t3tools/client-runtime/elevation-command";
+import type { ElevationCommandDisplay } from "@t3tools/client-runtime/elevation-command";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -267,12 +264,17 @@ export function ElevationRequestFacts(props: {
   );
 }
 
-/** The short command in up to two quiet rows; tap for the whole command and where it runs. */
+/**
+ * The short command, or a capability's methods and target, in up to two quiet rows; tap for all
+ * of it and the facts under it.
+ */
 function ElevationCommandLine(props: {
   readonly display: ElevationCommandDisplay;
   readonly facts: readonly ElevationRequestFact[];
   readonly warnings: readonly ElevationWarningView[];
+  readonly subject?: "Command" | "Access";
 }) {
+  const subject = props.subject ?? "Command";
   const [expanded, setExpanded] = useState(false);
   // Only a tap eases the line. A card mounting over the lock screen settles its frame after the
   // first commit, and the transition slid the command up from behind the buttons.
@@ -282,9 +284,13 @@ function ElevationCommandLine(props: {
     <Animated.View layout={toggled ? DISCLOSURE_LAYOUT : undefined}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Command, ${display.short}`}
+        accessibilityLabel={`${subject}, ${display.short}`}
         accessibilityState={{ expanded }}
-        accessibilityHint={expanded ? "Hides the full command" : "Shows the full command"}
+        accessibilityHint={
+          expanded
+            ? `Hides the full ${subject.toLowerCase()}`
+            : `Shows the full ${subject.toLowerCase()}`
+        }
         className="min-h-9 flex-row items-center gap-1.5 self-start"
         onPress={() => {
           setToggled(true);
@@ -409,6 +415,8 @@ export function ElevationApprovalCard(props: {
   );
   const signerPresent = deviceApprovalSigner.isPresent();
   const enroll = decoded?.view.enroll ?? null;
+  const details =
+    decoded === null ? null : elevationRequestDetails(decoded, { cwd: context.checkout });
   const headline = elevationHeadline({
     explanation: request.explanation,
     decoded: request.decoded,
@@ -447,6 +455,7 @@ export function ElevationApprovalCard(props: {
           signing.alias,
           signing.payloadB64url,
           signing.prompt,
+          signing.kind,
         );
         signed = true;
         // A plain `if`: the React Compiler cannot lower optional calls inside a try.
@@ -594,12 +603,13 @@ export function ElevationApprovalCard(props: {
         </Text>
       ) : enroll ? (
         <EnrollComparison publicKey={enroll.publicKey} />
-      ) : (
+      ) : details === null ? null : (
         <View>
           <ElevationCommandLine
-            display={elevationCommandDisplay(decoded.payload)}
-            facts={elevationRequestFacts(decoded.view, { cwd: context.checkout })}
+            display={details.command}
+            facts={details.facts}
             warnings={decoded.view.warnings}
+            subject={decoded.view.kind === "capability" ? "Access" : "Command"}
           />
           <ElevationChangesPointer
             environmentId={request.environmentId}

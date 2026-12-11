@@ -1,5 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Device approval copy (fork) builds sentences from parts and stays English until it is rewritten for translation. */
 import { useAtomValue } from "@effect/atom-react";
+import { elevationRequestListedApart } from "@t3tools/client-runtime/elevation";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -244,14 +245,14 @@ export function ElevationApprovalHost(props: { readonly pathname: string }) {
             candidate.environmentId === target.environmentId &&
             candidate.request.requestId === target.requestId,
         );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves an opened request to its thread's card, or to the threads list when no thread claims it
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves an opened request to its thread's card, or to the threads list when it has no card in a thread
   useEffect(() => {
     if (target === null) return;
     closeElevationApproval();
     // Answered elsewhere, or expired: the request left the pending list.
     if (entry === undefined) return;
     const { threadId } = entry.request;
-    if (threadId === null) {
+    if (threadId === null || elevationRequestListedApart(entry.request)) {
       appAtomRegistry.set(elevationListHighlightAtom, target);
       openThreadsList();
       return;

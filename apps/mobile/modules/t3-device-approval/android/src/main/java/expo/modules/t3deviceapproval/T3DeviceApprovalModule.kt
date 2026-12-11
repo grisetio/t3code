@@ -35,6 +35,9 @@ class SignPrompt : Record {
  */
 class PromptDeclinedException : CodedException("declined", "Device approval declined", null)
 
+/** The payload a prompt signs, and the context its kind is signed under. */
+private class PendingPayload(val bytes: ByteArray, val context: SigningContext)
+
 class T3DeviceApprovalModule : Module() {
   // Signing runs off the main thread: StrongBox operations can take hundreds of milliseconds.
   private val promptExecutor = Executors.newSingleThreadExecutor()
@@ -57,7 +60,14 @@ class T3DeviceApprovalModule : Module() {
       DeviceApprovalKeys.generate(context, alias, attestationChallenge)
     }
 
-    AsyncFunction("sign") { alias: String, payload: String, prompt: SignPrompt, promise: Promise ->
+    // `context` names the payload's kind; JS from before capabilities omits it for sudo.
+    AsyncFunction("sign") {
+        alias: String,
+        payload: String,
+        prompt: SignPrompt,
+        context: String?,
+        promise: Promise
+      ->
       val activity = appContext.currentActivity
       if (activity == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
         throw ApprovalException(ApprovalError.UNAVAILABLE)
@@ -65,9 +75,12 @@ class T3DeviceApprovalModule : Module() {
       val bytes =
         DeviceApprovalCodec.decodeBase64Url(payload)
           ?: throw ApprovalException(ApprovalError.FAILED)
+      val signingContext =
+        SigningContext.fromWire(context) ?: throw ApprovalException(ApprovalError.FAILED)
       if (prompt.title.isBlank()) throw ApprovalException(ApprovalError.FAILED)
       val signature = DeviceApprovalKeys.prepareSignature(alias)
-      activity.runOnUiThread { authenticate(activity, signature, bytes, prompt, promise) }
+      val pending = PendingPayload(bytes, signingContext)
+      activity.runOnUiThread { authenticate(activity, signature, pending, prompt, promise) }
     }
 
     AsyncFunction("deleteKey") { alias: String ->
@@ -87,7 +100,7 @@ class T3DeviceApprovalModule : Module() {
   private fun authenticate(
     activity: Activity,
     signature: Signature,
-    payload: ByteArray,
+    payload: PendingPayload,
     prompt: SignPrompt,
     promise: Promise
   ) {
@@ -117,7 +130,7 @@ class T3DeviceApprovalModule : Module() {
       // The prompt authorized this same Signature through its CryptoObject.
       override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
         try {
-          val signed = DeviceApprovalCodec.sign(signature, payload)
+          val signed = DeviceApprovalCodec.sign(signature, payload.bytes, payload.context)
           if (settled.compareAndSet(false, true)) {
             promise.resolve(mapOf("signature" to DeviceApprovalCodec.encodeBase64Url(signed)))
           }

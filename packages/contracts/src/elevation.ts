@@ -16,8 +16,13 @@ import { ProviderDriverKind } from "./providerInstance.ts";
 
 const ELEVATION_PAYLOAD_MAX_BYTES = 16384;
 
-/** Signatures cover the ASCII bytes of this context followed by the payload bytes. */
+/** Signatures over a `sudo` payload cover the ASCII bytes of this context, then the payload bytes. */
 export const ELEVATION_SIGNATURE_CONTEXT = "t3-elevation-v1\0";
+/**
+ * latchd's capability leases sign under their own context, so a signature for one verifier can
+ * never be replayed to the other.
+ */
+export const ELEVATION_CAPABILITY_SIGNATURE_CONTEXT = "latch-capability-v1\0";
 const ELEVATION_MAX_WINDOW_SECONDS = 300;
 
 const base64UrlOfLength = (length: number) =>
@@ -45,7 +50,13 @@ export const ElevationWarning = Schema.Struct({
 });
 export type ElevationWarning = typeof ElevationWarning.Type;
 
-export const ElevationPayload = Schema.Struct({
+const withinElevationWindow = Schema.makeFilter(
+  (payload: { readonly issuedAt: number; readonly expiresAt: number }) =>
+    payload.expiresAt > payload.issuedAt &&
+    payload.expiresAt - payload.issuedAt <= ELEVATION_MAX_WINDOW_SECONDS,
+);
+
+export const ElevationSudoPayload = Schema.Struct({
   v: Schema.Literal(1),
   kind: Schema.Literal("sudo"),
   nonce: Bytes32,
@@ -79,14 +90,68 @@ export const ElevationPayload = Schema.Struct({
       command: Schema.optionalKey(Schema.String),
     }),
   ),
-}).check(
-  Schema.makeFilter(
-    (payload) =>
-      payload.expiresAt > payload.issuedAt &&
-      payload.expiresAt - payload.issuedAt <= ELEVATION_MAX_WINDOW_SECONDS,
-  ),
-);
+}).check(withinElevationWindow);
+export type ElevationSudoPayload = typeof ElevationSudoPayload.Type;
+
+const NonEmptyString = Schema.String.check(Schema.isMinLength(1));
+
+/** What a signed capability lets the caller do, for how long and how often. */
+export const ElevationCapability = Schema.Struct({
+  /** latch's catalog name, such as `cloudflare.dns.write`. */
+  id: NonEmptyString,
+  /** How latchd exercises it, such as `http_proxy`. */
+  verb: NonEmptyString,
+  /** The exact URL pattern, host or command it reaches. */
+  target: NonEmptyString,
+  /** HTTP methods it allows; empty for verbs that have none. */
+  methods: Schema.Array(NonEmptyString),
+  leaseTtlSecs: PositiveInt,
+  maxUses: PositiveInt,
+});
+export type ElevationCapability = typeof ElevationCapability.Type;
+
+/**
+ * A lease latchd mints only with a signature over `latch-capability-v1\0 || payload`. latchd builds
+ * the bytes and keeps the nonce; T3 only relays them.
+ */
+export const ElevationCapabilityPayload = Schema.Struct({
+  v: Schema.Literal(1),
+  kind: Schema.Literal("capability"),
+  nonce: Bytes32,
+  issuedAt: NonNegativeInt,
+  expiresAt: NonNegativeInt,
+  host: Schema.Struct({ name: Schema.String, machineId: Bytes32 }),
+  /** latchd's own signing key, base64url of 16 bytes. */
+  brokerKeyId: base64UrlOfLength(22),
+  user: Schema.String,
+  /** The uid of the process that asked latchd, usually the agent's. */
+  callerUid: NonNegativeInt,
+  /** The T3 thread the agent runs in, as latchd learned it from the caller. */
+  sessionId: Schema.String,
+  capability: ElevationCapability,
+  keyIds: Schema.Array(ElevationKeyId),
+}).check(withinElevationWindow);
+export type ElevationCapabilityPayload = typeof ElevationCapabilityPayload.Type;
+
+export const ElevationPayload = Schema.Union([ElevationSudoPayload, ElevationCapabilityPayload]);
 export type ElevationPayload = typeof ElevationPayload.Type;
+export type ElevationPayloadKind = ElevationPayload["kind"];
+
+/** The context a signature over a payload of this kind covers first. */
+const elevationSignatureContext = (kind: ElevationPayloadKind): string =>
+  kind === "capability" ? ELEVATION_CAPABILITY_SIGNATURE_CONTEXT : ELEVATION_SIGNATURE_CONTEXT;
+
+/** `context || payload`: what an `es256-der` key signs and a passkey's challenge hashes. */
+export function elevationSignedMessage(
+  kind: ElevationPayloadKind,
+  payloadBytes: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  const context = new TextEncoder().encode(elevationSignatureContext(kind));
+  const message = new Uint8Array(context.length + payloadBytes.length);
+  message.set(context);
+  message.set(payloadBytes, context.length);
+  return message;
+}
 
 export type ElevationPayloadDecodeFailure =
   | "too_large"
@@ -95,10 +160,75 @@ export type ElevationPayloadDecodeFailure =
   | "unknown_kind"
   | "invalid";
 
-const decodePayloadFields = Schema.decodeUnknownResult(ElevationPayload, {
-  // An unknown field could carry meaning a client would sign without showing.
+// An unknown field could carry meaning a client would sign without showing.
+const decodeSudoFields = Schema.decodeUnknownResult(ElevationSudoPayload, {
   onExcessProperty: "error",
 });
+const decodeCapabilityFields = Schema.decodeUnknownResult(ElevationCapabilityPayload, {
+  onExcessProperty: "error",
+});
+
+/** Each object's keys in their signed order; arrays apply their entry to every element. */
+interface KeyOrder {
+  readonly [key: string]: KeyOrder | null;
+}
+
+const HOST_KEYS: KeyOrder = { name: null, machineId: null };
+const SUDO_KEYS: KeyOrder = {
+  v: null,
+  kind: null,
+  nonce: null,
+  issuedAt: null,
+  expiresAt: null,
+  host: HOST_KEYS,
+  user: null,
+  uid: null,
+  runAs: null,
+  runAsGroup: null,
+  argv: null,
+  command: { argv: null, resolvedPath: null, warnings: { code: null, arg: null } },
+  cwd: null,
+  service: null,
+  keyIds: null,
+  session: { id: null, leaderStart: null, maxUses: null, command: null },
+};
+const CAPABILITY_KEYS: KeyOrder = {
+  v: null,
+  kind: null,
+  nonce: null,
+  issuedAt: null,
+  expiresAt: null,
+  host: HOST_KEYS,
+  brokerKeyId: null,
+  user: null,
+  callerUid: null,
+  sessionId: null,
+  capability: {
+    id: null,
+    verb: null,
+    target: null,
+    methods: null,
+    leaseTtlSecs: null,
+    maxUses: null,
+  },
+  keyIds: null,
+};
+
+/** The schema already rejects missing and extra keys, so an in-order subsequence is exact. */
+function inKeyOrder(value: unknown, order: KeyOrder): boolean {
+  if (Array.isArray(value)) return value.every((item) => inKeyOrder(item, order));
+  if (typeof value !== "object" || value === null) return true;
+  const expected = Object.keys(order);
+  let position = 0;
+  for (const [key, child] of Object.entries(value)) {
+    const index = expected.indexOf(key, position);
+    if (index === -1) return false;
+    position = index + 1;
+    const nested = order[key];
+    if (nested !== null && nested !== undefined && !inKeyOrder(child, nested)) return false;
+  }
+  return true;
+}
 
 /** Decodes payload bytes for display. Clients that sign render only from the result. */
 export function decodeElevationPayload(
@@ -125,8 +255,15 @@ export function decodeElevationPayload(
     return Result.fail("invalid_json");
   }
   if (!("v" in json) || json.v !== 1) return Result.fail("unsupported_version");
-  if (!("kind" in json) || json.kind !== "sudo") return Result.fail("unknown_kind");
-  return Result.mapError(decodePayloadFields(json), () => "invalid" as const);
+  const kind = "kind" in json ? json.kind : undefined;
+  if (kind !== "sudo" && kind !== "capability") return Result.fail("unknown_kind");
+  const decoded: Result.Result<ElevationPayload, unknown> =
+    kind === "sudo" ? decodeSudoFields(json) : decodeCapabilityFields(json);
+  if (Result.isFailure(decoded)) return Result.fail("invalid");
+  if (!inKeyOrder(json, kind === "sudo" ? SUDO_KEYS : CAPABILITY_KEYS)) {
+    return Result.fail("invalid");
+  }
+  return Result.succeed(decoded.success);
 }
 
 const isElevationBase64Url = Schema.is(ElevationBase64Url);
@@ -244,7 +381,7 @@ export function elevationWebauthnSite(rpId: string, origin: string): ElevationWe
  * after approval could enroll any key, so it never gets the "Add device" screen.
  */
 export function parseElevationEnrollCommand(
-  payload: ElevationPayload,
+  payload: ElevationSudoPayload,
 ): ElevationEnrollCommand | null {
   const { resolvedPath, warnings } = payload.command;
   if (resolvedPath !== ELEVATION_HELPER_INSTALL_PATH) return null;

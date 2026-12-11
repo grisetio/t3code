@@ -1,6 +1,10 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Device approval copy (fork) builds sentences from parts and stays English until it is rewritten for translation. */
 import type { DecodedElevationPayload } from "@t3tools/client-runtime/elevation";
-import type { ElevationRequestId, ElevationRespondInput } from "@t3tools/contracts";
+import type {
+  ElevationPayloadKind,
+  ElevationRequestId,
+  ElevationRespondInput,
+} from "@t3tools/contracts";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import type { DeviceApprovalKeyRecord } from "./deviceApprovalKeys";
@@ -15,6 +19,8 @@ export interface ElevationSigningRequest {
   readonly alias: string;
   /** The decoded bytes, re-encoded: the signer signs exactly what was rendered. */
   readonly payloadB64url: string;
+  /** Picks the signing context, from the decoded payload. */
+  readonly kind: ElevationPayloadKind;
   readonly prompt: DeviceApprovalPrompt;
   readonly respond: (signature: string) => ElevationRespondInput;
 }
@@ -45,6 +51,7 @@ export function prepareElevationSigning(input: {
     signing: {
       alias: key.alias,
       payloadB64url: Base64Url.encode(decoded.bytes),
+      kind: decoded.payload.kind,
       // Backing out denies, so the button says so. Adding a device keeps a plain Cancel, like
       // setup. No command: the card in front of the prompt already showed it.
       prompt: view.enroll

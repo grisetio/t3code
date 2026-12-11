@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { elevationRequestListedApart } from "@t3tools/client-runtime/elevation";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Result from "effect/Result";
@@ -201,7 +202,8 @@ export function ThreadlessElevationRequests(props: {
     lockScreen !== null
       ? []
       : all.filter(
-          (entry) => entry.request.threadId === null && !isClaimedElevationRequest(claim, entry),
+          (entry) =>
+            elevationRequestListedApart(entry.request) && !isClaimedElevationRequest(claim, entry),
         );
   const currentKeys = new Set(current.map(keyOf));
 
@@ -321,7 +323,7 @@ export function ThreadlessElevationRequests(props: {
                       request={{
                         environmentId,
                         requestId: request.requestId,
-                        threadId: null,
+                        threadId: request.threadId,
                         decoded: entry.decoded,
                         explanation: request.explanation,
                         changes: request.changes,

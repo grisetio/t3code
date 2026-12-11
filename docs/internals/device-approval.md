@@ -4,8 +4,10 @@ When an agent that T3 started runs `sudo`, a phone approves that command with
 a hardware-backed key, and the approval can cover the other sudos written in
 the same agent command (see [Session grants](#session-grants)). Four components share the formats below: the root-owned
 PAM module and `t3-elevation` helper (Rust), the T3 server (TypeScript), the
-Android signer (Kotlin), and the clients. Every format here is versioned; a
-change that an older peer would misread needs a new version number.
+Android signer (Kotlin), and the clients. The same keys also approve latch
+capability leases ([Capability approvals](#capability-approvals)). Every format
+here is versioned; a change that an older peer would misread needs a new
+version number.
 
 ## Trust model
 
@@ -121,16 +123,19 @@ only when present):
 Decoding (clients, `decodeElevationPayload` in contracts) checks, in order, and
 returns the first failure: `too_large` (over 16384 bytes), `invalid_json`
 (invalid UTF-8, BOM, not a single JSON object), `unsupported_version`
-(`v` ≠ 1), `unknown_kind`, then `invalid` (missing or extra keys, wrong types,
-bad lengths, the time rule). Clients that sign must decode the bytes they sign
-and render only from the result.
+(`v` ≠ 1), `unknown_kind` (neither `sudo` nor `capability`), then `invalid`
+(missing or extra keys, keys out of the order above, wrong types, bad lengths,
+the time rule). Clients that sign must decode the bytes they sign, render only
+from the result, and sign under the context of its `kind`.
 
 Argv or cwd bytes that are not valid UTF-8 can't be shown faithfully, so the
 module fails the stack with `invalid_encoding` instead of building a payload.
 
 ### Signature
 
-- Context: the 16 ASCII bytes `t3-elevation-v1` followed by one `0x00`.
+- Context: the 16 ASCII bytes `t3-elevation-v1` followed by one `0x00`
+  (`kind: "capability"` uses its own, see
+  [Capability approvals](#capability-approvals)).
 - Signed message: `context || payload`.
 - Response object, identical on the RPC and on the socket:
   `{ keyId, alg, signature, webauthn? }`.
@@ -360,6 +365,60 @@ user-writable program when a system copy of the same name exists. The hints
 name the fix (`sudo env NAME=value`, `-c`, the system path). Declines apply
 only to sudo T3 claimed, so a person's own sudo behaves as before.
 
+## Capability approvals
+
+latchd, the user's credential broker, asks before it lends an agent a
+credential: a capability lease that allows `capability.verb` on
+`capability.target` for at most `leaseTtlSecs` seconds and `maxUses` uses.
+latchd builds the payload, keeps the nonce, verifies the signature and mints
+the lease. T3 relays the request exactly as it relays a sudo, and can neither
+approve nor mint.
+
+The payload follows the rules of [Signed payload (v1)](#signed-payload-v1)
+(16384 bytes, compact UTF-8, exact key order, no other keys, the same time
+rule) with these keys:
+
+| Field                   | Type                                                   | Meaning                                                                                    |
+| ----------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `v`, `kind`             | `1`, `"capability"`                                    |                                                                                            |
+| `nonce`                 | base64url, 32 bytes                                    | Fresh per request.                                                                         |
+| `issuedAt`, `expiresAt` | int                                                    | latchd's clock. `0 < expiresAt − issuedAt ≤ 300`.                                          |
+| `host`                  | `{ name, machineId }`                                  | As for sudo.                                                                               |
+| `brokerKeyId`           | base64url, 16 bytes                                    | latchd's own key.                                                                          |
+| `user`, `callerUid`     | string, int ≥ 0                                        | The user whose keys approve, and the uid of the process that asked latchd.                 |
+| `sessionId`             | string                                                 | The asking agent's `T3CODE_THREAD_ID`, unverified. May be empty.                           |
+| `capability`            | `{ id, verb, target, methods, leaseTtlSecs, maxUses }` | Non-empty strings, `methods` a list of non-empty strings (may be empty), the two ints ≥ 1. |
+| `keyIds`                | string[]                                               | keyIds enrolled for `user`, sorted.                                                        |
+
+- Context: the 20 ASCII bytes `latch-capability-v1` followed by one `0x00`;
+  the signed message is `context || payload`. The response object, algorithms
+  and WebAuthn checks are those of [Signature](#signature), so a signature over
+  a sudo can't approve a lease or the other way round.
+- Socket: latchd connects to `elevation.sock` as the user (the server accepts
+  its own uid as well as root) and sends `request` first, with no `hello`. The
+  rest is the sudo exchange: `response` or `cancel` from T3, then one `result`
+  from latchd. The server closes without answering when the payload doesn't
+  decode, isn't a capability, or names another `user`, and it ignores a `hello`
+  from any peer but root, so only the PAM module speaks for a sudo.
+- The server never records a capability request as a turn item: turn items
+  are persisted, and an older client would fail to read a new kind. A request
+  whose `sessionId` names a thread with a live run carries that `threadId` with
+  `turnItemId: null`; clients list every request without a turn item apart,
+  and use its thread only to name the agent and link to it.
+- Clients render the card only from the decoded payload: `capability.id` and
+  `verb`, `methods` and `target`, the lease (`leaseTtlSecs`, `maxUses`),
+  `callerUid` and `host.name`, all through
+  [display escaping](#display-escaping). The explanation is ignored.
+- Signers choose the context from the decoded `kind`: the browser approver and
+  desktop main decode before they sign, `t3-se-sign sign --context
+  sudo|capability` (default `sudo`), and the Android module's `sign` takes an
+  optional trailing `"capability"`. An older native signer rejects the extra
+  argument, so it fails closed instead of signing a lease as a sudo.
+
+Vectors:
+[`packages/contracts/test-vectors/capability-approval.json`](../../packages/contracts/test-vectors/capability-approval.json),
+signed with the test keys of `device-approval.json`.
+
 ## Session grants
 
 An agent command such as `sudo apt update && sudo apt install x` would
@@ -584,11 +643,12 @@ by interrupting the helper when another device answers.
   like `secret_request`. `resolve` fails unless the item is `pending`, so the
   first answer wins. A waiting item in a live run shows as the thread's
   `pendingRuntimeRequest` with kind `command`.
-- A request attributed to no thread has no turn item. Clients get every
-  pending request, with its payload, from the `elevationSubscribe` stream,
-  which also drives the cross-environment banner. Clients list requests with no
-  thread at the top of the threads list, under their machine, since there is
-  no thread to open.
+- A request attributed to no thread, and every capability request, has no
+  turn item. Clients get every pending request, with its payload, from the
+  `elevationSubscribe` stream, which also drives the cross-environment banner.
+  Clients list requests with no turn item (`turnItemId: null`) at the top of
+  the threads list, under their machine, since there is no thread card to
+  open.
 - Each provider runtime registers its process with its driver, so a request no
   thread claims still names its agent. Cursor runs agents inside the server
   process, so its requests can't be traced to a process and carry no driver.

@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  decodeElevationRequestPayload,
+  decodeElevationSudoRequestPayload,
   elevationCommandFinished,
   elevationDecodeFailureMessage,
   elevationEndedLine,
@@ -74,7 +74,7 @@ function itemView(item: ElevationRequestItem) {
   if (item.payload === null) {
     return { view: fallback, signed: unsigned, decoded: null };
   }
-  const decoded = decodeElevationRequestPayload(item.payload);
+  const decoded = decodeElevationSudoRequestPayload(item.payload);
   return Result.isSuccess(decoded)
     ? { view: decoded.success.view, signed: decoded.success.payload, decoded }
     : { view: fallback, signed: unsigned, decoded };

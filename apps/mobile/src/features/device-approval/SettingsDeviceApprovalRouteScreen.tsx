@@ -871,7 +871,9 @@ function approverRowDescription(device: ElevationDevice, status: ElevationStatus
 
 function isOwnRevokeRequest(entry: PendingElevationRequest, user: string, keyId: string) {
   if (entry.request.threadId !== null || !Result.isSuccess(entry.decoded)) return false;
-  const tail = entry.decoded.success.payload.command.argv.slice(-5);
+  const { payload } = entry.decoded.success;
+  if (payload.kind !== "sudo") return false;
+  const tail = payload.command.argv.slice(-5);
   return ["revoke", "--user", user, "--key-id", keyId].every((arg, index) => tail[index] === arg);
 }
 
@@ -930,6 +932,7 @@ function useRemoveThisPhone(props: {
             title: "Remove this phone",
             subtitle: machine,
           },
+          signing.kind,
         );
         await respond({ environmentId, input: signing.respond(signature) });
       } catch (cause) {

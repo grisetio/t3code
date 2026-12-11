@@ -1,4 +1,5 @@
 import {
+  decodeElevationBase64Url,
   ElevationError,
   ElevationKeyId,
   ElevationRequestId,
@@ -42,13 +43,16 @@ vi.mock(import("../../state/elevationApprover"), async (original) => {
   };
 });
 
+import vectorsJson from "../../../../../packages/contracts/test-vectors/device-approval.json" with { type: "json" };
+
 import { render } from "../../../test/render";
 import { enrollThisBrowser, virtualAuthenticator } from "../../../test/virtualPasskey";
 import { ElevationPendingCard, type ElevationSignable } from "./ElevationPendingCard";
 
 const environmentId = EnvironmentId.make("env-card");
 const requestId = ElevationRequestId.make("req-card");
-const bytes = new TextEncoder().encode('{"requestId":"req-card"}');
+// The approver signs only bytes that decode, as the card renders only from them.
+const bytes = decodeElevationBase64Url(vectorsJson.payloads[0]!.payload)!;
 const PHONE_KEY = ElevationKeyId.make("cGhvbmUta2V5LWlkLTAwMA");
 
 function setup() {

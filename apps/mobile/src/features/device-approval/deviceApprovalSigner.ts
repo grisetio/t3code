@@ -1,4 +1,5 @@
 import { ELEVATION_CANT_APPROVE_HERE } from "@t3tools/client-runtime/elevation";
+import type { ElevationPayloadKind } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { requireOptionalNativeModule } from "expo";
 import { Platform } from "react-native";
@@ -45,11 +46,16 @@ export interface DeviceApprovalPrompt {
 interface NativeDeviceApproval {
   getAvailability(): Promise<DeviceApprovalAvailability>;
   generateKey(alias: string, attestationChallengeB64url: string): Promise<DeviceApprovalKey>;
-  /** Signs `t3-elevation-v1\0 || payload` after a strong biometric. */
+  /**
+   * Signs `context || payload` after a strong biometric: `t3-elevation-v1\0` when `context` is
+   * omitted, `latch-capability-v1\0` for "capability". Builds from before capabilities reject a
+   * fourth argument, so they never sign a capability under the sudo context.
+   */
   sign(
     alias: string,
     payloadB64url: string,
     prompt: DeviceApprovalPrompt,
+    context?: "capability",
   ): Promise<{ readonly signature: string }>;
   deleteKey(alias: string): Promise<void>;
   hasKey(alias: string): Promise<boolean>;
@@ -92,8 +98,17 @@ export const deviceApprovalSigner = {
       : call((module) => module.getAvailability()),
   generateKey: (alias: string, attestationChallengeB64url: string) =>
     call((module) => module.generateKey(alias, attestationChallengeB64url)),
-  sign: (alias: string, payloadB64url: string, prompt: DeviceApprovalPrompt) =>
-    call((module) => module.sign(alias, payloadB64url, prompt)),
+  sign: (
+    alias: string,
+    payloadB64url: string,
+    prompt: DeviceApprovalPrompt,
+    kind: ElevationPayloadKind,
+  ) =>
+    call((module) =>
+      kind === "capability"
+        ? module.sign(alias, payloadB64url, prompt, "capability")
+        : module.sign(alias, payloadB64url, prompt),
+    ),
   deleteKey: (alias: string) => call((module) => module.deleteKey(alias)),
   hasKey: (alias: string) => call((module) => module.hasKey(alias)),
   /** Whether the key can sign from the lock screen; keys from earlier builds can't. */

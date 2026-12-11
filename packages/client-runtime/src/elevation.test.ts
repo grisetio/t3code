@@ -3,9 +3,15 @@ import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
 import * as Base64Url from "effect/encoding/Base64Url";
 
+import capabilityVectorsJson from "../../contracts/test-vectors/capability-approval.json" with { type: "json" };
+
 import {
   decodeElevationRequestPayload,
+  decodeElevationSudoRequestPayload,
   elevationAgent,
+  elevationCapabilityDisplay,
+  elevationCapabilityFacts,
+  elevationLeaseDuration,
   elevationCommandRows,
   elevationFailureMessage,
   elevationHeadline,
@@ -62,7 +68,7 @@ function encodePayload(command: {
 describe("decodeElevationRequestPayload", () => {
   it("shows every payload string escaped and warnings tied to the argument they name", () => {
     const decoded = Result.getOrThrow(
-      decodeElevationRequestPayload(
+      decodeElevationSudoRequestPayload(
         encodePayload({
           argv: ["python3", "x​.py"],
           resolvedPath: "/Users/kgriset/.local/bin/python3",
@@ -217,6 +223,72 @@ describe("decodeElevationRequestPayload", () => {
         Base64Url.encode(new TextEncoder().encode(JSON.stringify({ v: 1, kind: "ssh" }))),
       ),
     ).toEqual(Result.fail("unknown_kind"));
+  });
+});
+
+describe("capability requests", () => {
+  const [basic, hostile] = capabilityVectorsJson.payloads;
+
+  it("renders every field from the signed payload, escaped", () => {
+    const decoded = Result.getOrThrow(decodeElevationRequestPayload(hostile!.payload));
+    expect(decoded.view).toEqual({
+      kind: "capability",
+      host: "macbook-pro",
+      user: "kgriset",
+      callerUid: 502,
+      sessionId: "thread-\\u{202E}evil",
+      id: "github.app.token",
+      verb: "exec_env",
+      target: "gh\\nrepo",
+      methods: [],
+      leaseTtlSecs: 60,
+      maxUses: 1,
+      warnings: [],
+      expiresAt: 1793318500,
+      enroll: null,
+    });
+    expect(decoded.bytes).toEqual(Base64Url.decode(hostile!.payload).pipe(Result.getOrThrow));
+  });
+
+  it("leads with the signed capability, never the server's explanation", () => {
+    const decoded = decodeElevationRequestPayload(basic!.payload);
+    expect(elevationHeadline({ explanation: "Just reading", decoded, agentName: "Codex" })).toBe(
+      "Codex wants cloudflare.dns.write",
+    );
+    expect(elevationHeadline({ explanation: null, decoded, agentName: null })).toBe(
+      "An agent wants cloudflare.dns.write",
+    );
+  });
+
+  it("shows the methods and exact target, then the lease and who asked", () => {
+    const { view } = Result.getOrThrow(decodeElevationRequestPayload(basic!.payload));
+    if (view.kind !== "capability") throw new Error("Not a capability");
+    const line = "POST PUT PATCH https://api.cloudflare.com/client/v4/zones/*/dns_records*";
+    expect(elevationCapabilityDisplay(view)).toEqual({
+      lines: [line],
+      short: line,
+      programs: ["cloudflare.dns.write"],
+    });
+    expect(elevationCapabilityFacts(view)).toEqual([
+      { label: "Capability", value: "cloudflare.dns.write (http_proxy)", mono: true },
+      { label: "Lease", value: "15 min, up to 20 uses", mono: false },
+      { label: "Caller", value: "uid 502", mono: false },
+      { label: "Host", value: "macbook-pro", mono: false },
+    ]);
+    expect(elevationCapabilityFacts({ ...view, maxUses: 1 })[1]?.value).toBe("15 min, once");
+  });
+
+  it("names lease lengths plainly", () => {
+    expect(elevationLeaseDuration(45)).toBe("45 s");
+    expect(elevationLeaseDuration(900)).toBe("15 min");
+    expect(elevationLeaseDuration(930)).toBe("15 min 30 s");
+    expect(elevationLeaseDuration(3600)).toBe("1 h");
+    expect(elevationLeaseDuration(5400)).toBe("1 h 30 min");
+  });
+
+  it("refuses a capability where only a sudo can be, such as a thread item", () => {
+    const refused = decodeElevationSudoRequestPayload(basic!.payload);
+    expect(Result.isFailure(refused) ? refused.failure : "ok").toBe("unknown_kind");
   });
 });
 

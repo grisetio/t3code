@@ -1,10 +1,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Base64Url from "effect/encoding/Base64Url";
 
+import capabilityVectorsJson from "../test-vectors/capability-approval.json" with { type: "json" };
 import vectorsJson from "../test-vectors/device-approval.json" with { type: "json" };
 
 import {
+  ELEVATION_CAPABILITY_SIGNATURE_CONTEXT,
+  ELEVATION_SIGNATURE_CONTEXT,
   decodeElevationBase64Url,
   decodeElevationPayload,
   ElevationDevice,
@@ -14,6 +18,7 @@ import {
   elevationComparisonCode,
   elevationKeyIdFromSpkiSha256,
   elevationPasskeyProvider,
+  elevationSignedMessage,
   elevationWebauthnAaguid,
   elevationWebauthnRegistrationRefusal,
   elevationWebauthnSite,
@@ -45,6 +50,11 @@ const bytesOf = (base64Url: string) => {
 };
 const sha256 = async (bytes: Uint8Array<ArrayBuffer>) =>
   new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+const sudoPayload = (base64Url: string) => {
+  const payload = Result.getOrThrow(decodeElevationPayload(bytesOf(base64Url)));
+  if (payload.kind !== "sudo") throw new Error("Not a sudo payload");
+  return payload;
+};
 
 describe("elevation payload", () => {
   it.each(vectors.payloads)("decodes $name exactly as signed", ({ payload, decoded }) => {
@@ -62,6 +72,117 @@ describe("elevation payload", () => {
     expect(decodeElevationBase64Url("A+/A")).toBeNull();
     expect(decodeElevationBase64Url("AAAAA")).toBeNull();
   });
+});
+
+interface CapabilityVectors {
+  readonly contextBase64Url: string;
+  readonly payloads: ReadonlyArray<{ name: string; payload: string; decoded: unknown }>;
+  readonly parse: ReadonlyArray<{ name: string; payload: string; expected: string }>;
+  readonly verify: ReadonlyArray<{
+    name: string;
+    payload: string;
+    expected: string;
+    failure?: string | null;
+    response: {
+      keyId: string;
+      alg: string;
+      signature: string;
+      webauthn?: { authenticatorData: string; clientDataJSON: string };
+    };
+  }>;
+}
+
+const capabilityVectors: CapabilityVectors = capabilityVectorsJson;
+
+/** WebCrypto verifies IEEE P1363 `r || s`; the wire carries DER `SEQUENCE { r, s }`. */
+function derToP1363(der: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(64);
+  let offset = 2;
+  for (const half of [0, 1]) {
+    const length = der[offset + 1]!;
+    const integer = der.subarray(offset + 2, offset + 2 + length);
+    const trimmed = integer.subarray(Math.max(0, integer.length - 32));
+    out.set(trimmed, half * 32 + 32 - trimmed.length);
+    offset += 2 + length;
+  }
+  return out;
+}
+
+const verifyEs256 = async (spki: string, message: Uint8Array<ArrayBuffer>, der: string) => {
+  const key = await crypto.subtle.importKey(
+    "spki",
+    bytesOf(spki),
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+  return crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    derToP1363(bytesOf(der)),
+    message,
+  );
+};
+
+const spkiOf = (keyId: string) =>
+  Object.values(vectorsJson.keys).find(
+    (key): key is typeof vectorsJson.keys.enrolled =>
+      typeof key === "object" && key.keyId === keyId,
+  )!.spkiDer;
+
+describe("capability payload", () => {
+  it.each(capabilityVectors.payloads)("decodes $name exactly as signed", ({ payload, decoded }) => {
+    expect(Result.getOrThrow(decodeElevationPayload(bytesOf(payload)))).toEqual(decoded);
+  });
+
+  it.each(capabilityVectors.parse)("classifies $name as $expected", ({ payload, expected }) => {
+    const result = decodeElevationPayload(bytesOf(payload));
+    expect(Result.isSuccess(result) ? "ok" : result.failure).toBe(expected);
+  });
+
+  it("signs under its own context, never the sudo one", () => {
+    const payload = bytesOf(capabilityVectors.payloads[0]!.payload);
+    const context = new TextEncoder().encode(ELEVATION_CAPABILITY_SIGNATURE_CONTEXT);
+    expect(context).toEqual(bytesOf(capabilityVectors.contextBase64Url));
+    expect(elevationSignedMessage("capability", payload)).toEqual(
+      new Uint8Array([...context, ...payload]),
+    );
+    expect(elevationSignedMessage("sudo", payload)).toEqual(
+      new Uint8Array([...new TextEncoder().encode(ELEVATION_SIGNATURE_CONTEXT), ...payload]),
+    );
+  });
+
+  const es256 = capabilityVectors.verify.filter(
+    (vector) => vector.response.alg === "es256-der" && vector.expected !== "unknown_key",
+  );
+  it.each(es256)(
+    "verifies es256-der $name over latch-capability-v1 as $expected",
+    async ({ payload, response, expected }) => {
+      const message = elevationSignedMessage("capability", bytesOf(payload));
+      expect(await verifyEs256(spkiOf(response.keyId), message, response.signature)).toBe(
+        expected === "ok",
+      );
+    },
+  );
+
+  const webauthn = capabilityVectors.verify.filter(
+    (vector) => vector.response.alg === "webauthn-es256",
+  );
+  it.each(webauthn)(
+    "checks the webauthn-es256 $name challenge against latch-capability-v1",
+    async ({ payload, response, failure }) => {
+      const assertion = response.webauthn!;
+      const clientDataBytes = bytesOf(assertion.clientDataJSON);
+      const clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
+      const challenge = await sha256(elevationSignedMessage("capability", bytesOf(payload)));
+      expect(clientData.challenge === Base64Url.encode(challenge)).toBe(failure !== "challenge");
+      const signed = new Uint8Array([
+        ...bytesOf(assertion.authenticatorData),
+        ...(await sha256(clientDataBytes)),
+      ]);
+      expect(await verifyEs256(spkiOf(response.keyId), signed, response.signature)).toBe(true);
+    },
+  );
 });
 
 describe("elevation display", () => {
@@ -120,7 +241,7 @@ describe("elevation enrollment", () => {
 
   it.each(vectors.enrollParse)("parses the enroll command in $name", async ({ name, expected }) => {
     const vector = vectors.payloads.find((candidate) => candidate.name === name)!;
-    const payload = Result.getOrThrow(decodeElevationPayload(bytesOf(vector.payload)));
+    const payload = sudoPayload(vector.payload);
     const parsed = parseElevationEnrollCommand(payload);
     if (expected === null) {
       expect(parsed).toBeNull();
@@ -133,7 +254,7 @@ describe("elevation enrollment", () => {
 
   it("treats any deviation from the helper's grammar as a plain command", () => {
     const enroll = vectors.payloads.find((candidate) => candidate.name === "enroll")!;
-    const payload = Result.getOrThrow(decodeElevationPayload(bytesOf(enroll.payload)));
+    const payload = sudoPayload(enroll.payload);
     const withArgv = (argv: ReadonlyArray<string>) =>
       parseElevationEnrollCommand({ ...payload, command: { ...payload.command, argv } });
     const argv = payload.command.argv;
@@ -190,7 +311,7 @@ describe("elevation enrollment", () => {
   // Its owner could swap a user-writable copy after approval.
   it("treats a user-writable t3-elevation as a plain command", () => {
     const enroll = vectors.payloads.find((candidate) => candidate.name === "enroll")!;
-    const payload = Result.getOrThrow(decodeElevationPayload(bytesOf(enroll.payload)));
+    const payload = sudoPayload(enroll.payload);
     const helper = "/home/alice/.cache/t3/t3-elevation";
     const parsed = parseElevationEnrollCommand({
       ...payload,

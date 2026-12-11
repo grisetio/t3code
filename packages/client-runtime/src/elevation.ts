@@ -8,8 +8,9 @@ import {
   type ElevationApproverKind,
   type ElevationDevice,
   type ElevationEndedRequest,
-  type ElevationPayload,
+  type ElevationCapabilityPayload,
   type ElevationPayloadDecodeFailure,
+  type ElevationSudoPayload,
   type ElevationRequestSeries,
   type ElevationStatus,
   type ElevationWarning,
@@ -24,7 +25,7 @@ import {
 } from "@t3tools/contracts";
 import * as Result from "effect/Result";
 
-import type { ElevationCommandDisplay } from "./elevationCommand.ts";
+import { elevationCommandDisplay, type ElevationCommandDisplay } from "./elevationCommand.ts";
 import { resolveProviderInstanceDisplayName } from "./state/providerInstanceDisplay.ts";
 
 // Formats: docs/internals/device-approval.md. Every string a client shows from a
@@ -162,8 +163,9 @@ export interface ElevationEnrollView {
   readonly allowTestAttestation: boolean;
 }
 
-/** What a client shows for one request, all text escaped. */
-export interface ElevationRequestView {
+/** What a client shows for one sudo request, all text escaped. */
+export interface ElevationSudoRequestView {
+  readonly kind: "sudo";
   readonly host: string;
   readonly user: string;
   readonly runAs: string;
@@ -180,6 +182,32 @@ export interface ElevationRequestView {
   /** Set when the command is the helper's `enroll`: the prompt reads "Add device". */
   readonly enroll: ElevationEnrollView | null;
 }
+
+/** What a client shows for one latch capability request, all text escaped. */
+export interface ElevationCapabilityRequestView {
+  readonly kind: "capability";
+  readonly host: string;
+  readonly user: string;
+  /** The uid of the process that asked latchd. */
+  readonly callerUid: number;
+  /** The thread the agent named; unverified, so it only labels. */
+  readonly sessionId: string;
+  /** Catalog name, such as `cloudflare.dns.write`. */
+  readonly id: string;
+  readonly verb: string;
+  /** The exact URL pattern, host or command, never truncated. */
+  readonly target: string;
+  readonly methods: readonly string[];
+  readonly leaseTtlSecs: number;
+  readonly maxUses: number;
+  readonly warnings: readonly ElevationWarningView[];
+  /** Unix seconds, latchd's clock. */
+  readonly expiresAt: number;
+  readonly enroll: null;
+}
+
+/** Every field comes from the signed payload; `kind` says which one was signed. */
+export type ElevationRequestView = ElevationSudoRequestView | ElevationCapabilityRequestView;
 
 const ELEVATION_DECODE_FAILURE_MESSAGES: Record<ElevationPayloadDecodeFailure, string> = {
   too_large: "Too long to approve on a device; use the terminal.",
@@ -225,7 +253,29 @@ function warningMessage(warning: ElevationWarning, argv: readonly string[]): str
   }
 }
 
-function elevationRequestViewFromPayload(payload: ElevationPayload): ElevationRequestView {
+function capabilityViewFromPayload(
+  payload: ElevationCapabilityPayload,
+): ElevationCapabilityRequestView {
+  const { capability } = payload;
+  return {
+    kind: "capability",
+    host: escapeElevationDisplayText(payload.host.name),
+    user: escapeElevationDisplayText(payload.user),
+    callerUid: payload.callerUid,
+    sessionId: escapeElevationDisplayText(payload.sessionId),
+    id: escapeElevationDisplayText(capability.id),
+    verb: escapeElevationDisplayText(capability.verb),
+    target: escapeElevationDisplayText(capability.target),
+    methods: capability.methods.map(escapeElevationDisplayText),
+    leaseTtlSecs: capability.leaseTtlSecs,
+    maxUses: capability.maxUses,
+    warnings: [],
+    expiresAt: payload.expiresAt,
+    enroll: null,
+  };
+}
+
+function elevationRequestViewFromPayload(payload: ElevationSudoPayload): ElevationSudoRequestView {
   const enroll = parseElevationEnrollCommand(payload);
   const publicKey = enroll === null ? null : decodeElevationBase64Url(enroll.publicKey);
   // Flagged even when the module doesn't warn, as the enroll grammar requires.
@@ -240,6 +290,7 @@ function elevationRequestViewFromPayload(payload: ElevationPayload): ElevationRe
       ? [{ code: attestationCode }, ...payload.command.warnings]
       : payload.command.warnings;
   return {
+    kind: "sudo",
     host: escapeElevationDisplayText(payload.host.name),
     user: escapeElevationDisplayText(payload.user),
     runAs: escapeElevationDisplayText(payload.runAs),
@@ -268,12 +319,28 @@ function elevationRequestViewFromPayload(payload: ElevationPayload): ElevationRe
   };
 }
 
-export interface DecodedElevationPayload {
+export interface DecodedElevationSudoPayload {
   /** The exact bytes to sign. */
   readonly bytes: Uint8Array;
-  readonly payload: ElevationPayload;
-  readonly view: ElevationRequestView;
+  readonly payload: ElevationSudoPayload;
+  readonly view: ElevationSudoRequestView;
 }
+
+export interface DecodedElevationCapabilityPayload {
+  /** The exact bytes to sign. */
+  readonly bytes: Uint8Array;
+  readonly payload: ElevationCapabilityPayload;
+  readonly view: ElevationCapabilityRequestView;
+}
+
+/** The exact bytes to sign, what they decoded to, and the view rendered from that alone. */
+export type DecodedElevationPayload =
+  | DecodedElevationSudoPayload
+  | DecodedElevationCapabilityPayload;
+
+const isDecodedElevationSudo = (
+  decoded: DecodedElevationPayload,
+): decoded is DecodedElevationSudoPayload => decoded.payload.kind === "sudo";
 
 /** Decodes base64url payload bytes; renders only from what decoded. */
 export function decodeElevationRequestPayload(
@@ -281,11 +348,60 @@ export function decodeElevationRequestPayload(
 ): Result.Result<DecodedElevationPayload, ElevationPayloadDecodeFailure> {
   const bytes = decodeElevationBase64Url(payloadBase64Url);
   if (bytes === null) return Result.fail("invalid_json");
-  return Result.map(decodeElevationPayload(bytes), (payload) => ({
-    bytes,
-    payload,
-    view: elevationRequestViewFromPayload(payload),
-  }));
+  return Result.map(decodeElevationPayload(bytes), (payload): DecodedElevationPayload =>
+    payload.kind === "sudo"
+      ? { bytes, payload, view: elevationRequestViewFromPayload(payload) }
+      : { bytes, payload, view: capabilityViewFromPayload(payload) },
+  );
+}
+
+/** A thread item only ever holds a sudo request; any other kind there reads as one to refuse. */
+export function decodeElevationSudoRequestPayload(
+  payloadBase64Url: string,
+): Result.Result<DecodedElevationSudoPayload, ElevationPayloadDecodeFailure> {
+  const decoded = decodeElevationRequestPayload(payloadBase64Url);
+  if (Result.isFailure(decoded)) return Result.fail(decoded.failure);
+  return isDecodedElevationSudo(decoded.success)
+    ? Result.succeed(decoded.success)
+    : Result.fail("unknown_kind");
+}
+
+/** "15 min", "1 h 30 min", "45 s": a lease's length from its signed seconds. */
+export function elevationLeaseDuration(seconds: number): string {
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  if (minutes < 60) return rest === 0 ? `${minutes} min` : `${minutes} min ${rest} s`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  return restMinutes === 0 ? `${hours} h` : `${hours} h ${restMinutes} min`;
+}
+
+/**
+ * What a capability card's command line shows: the methods it allows and its exact target.
+ * Shaped like a sudo command's display, so cards lay both out the same way.
+ */
+export function elevationCapabilityDisplay(
+  view: Pick<ElevationCapabilityRequestView, "id" | "methods" | "target">,
+): ElevationCommandDisplay {
+  const line = view.methods.length === 0 ? view.target : `${view.methods.join(" ")} ${view.target}`;
+  return { lines: [line], short: line, programs: [view.id] };
+}
+
+/** Everything else the signed capability says, under its command line. */
+export function elevationCapabilityFacts(
+  view: Pick<
+    ElevationCapabilityRequestView,
+    "id" | "verb" | "leaseTtlSecs" | "maxUses" | "callerUid" | "host"
+  >,
+): readonly ElevationRequestFact[] {
+  const uses = view.maxUses === 1 ? "once" : `up to ${view.maxUses} uses`;
+  return [
+    { label: "Capability", value: `${view.id} (${view.verb})`, mono: true },
+    { label: "Lease", value: `${elevationLeaseDuration(view.leaseTtlSecs)}, ${uses}`, mono: false },
+    { label: "Caller", value: `uid ${view.callerUid}`, mono: false },
+    { label: "Host", value: view.host, mono: false },
+  ];
 }
 
 /** The agent's reason, trimmed and escaped, or null when it gave none. */
@@ -307,9 +423,12 @@ export function elevationHeadline(input: {
 }): string {
   const decoded = Result.isSuccess(input.decoded) ? input.decoded.success : null;
   if (decoded?.view.enroll) return `Add device ${decoded.view.enroll.label}`;
+  const agent = input.agentName === null ? "An agent" : escapeElevationDisplayText(input.agentName);
+  // Only the signed capability names what a capability request is for.
+  if (decoded?.view.kind === "capability") return `${agent} wants ${decoded.view.id}`;
   const reason = elevationReason(input.explanation);
   if (reason !== null) return `“${reason}”`;
-  return `${input.agentName === null ? "An agent" : escapeElevationDisplayText(input.agentName)} wants admin access`;
+  return `${agent} wants admin access`;
 }
 
 /**
@@ -325,7 +444,7 @@ export function elevationResolvedSummary(
 }
 
 export interface ElevationRequestFact {
-  readonly label: "Runs as" | "Directory";
+  readonly label: "Runs as" | "Directory" | "Capability" | "Lease" | "Caller" | "Host";
   readonly value: string;
   readonly mono: boolean;
 }
@@ -335,8 +454,8 @@ export interface ElevationRequestFact {
  * thread's own checkout. With no checkout to compare to, the directory is always shown.
  */
 export function elevationRequestFacts(
-  view: Pick<ElevationRequestView, "runAs" | "cwd"> &
-    Partial<Pick<ElevationRequestView, "runAsGroup">>,
+  view: Pick<ElevationSudoRequestView, "runAs" | "cwd"> &
+    Partial<Pick<ElevationSudoRequestView, "runAsGroup">>,
   defaults: { readonly cwd: string | null },
 ): readonly ElevationRequestFact[] {
   const facts: ElevationRequestFact[] = [];
@@ -354,6 +473,30 @@ export function elevationRequestFacts(
   }
   return facts;
 }
+
+/** A card's command line and the facts under it, for whichever kind was signed. */
+export function elevationRequestDetails(
+  decoded: DecodedElevationPayload,
+  defaults: { readonly cwd: string | null },
+): { readonly command: ElevationCommandDisplay; readonly facts: readonly ElevationRequestFact[] } {
+  return isDecodedElevationSudo(decoded)
+    ? {
+        command: elevationCommandDisplay(decoded.payload),
+        facts: elevationRequestFacts(decoded.view, defaults),
+      }
+    : {
+        command: elevationCapabilityDisplay(decoded.view),
+        facts: elevationCapabilityFacts(decoded.view),
+      };
+}
+
+/**
+ * Whether a request has no card in a thread, so it is listed at the top of the threads list:
+ * T3's own, ones no thread claimed, and capability requests, which are never thread items.
+ */
+export const elevationRequestListedApart = (request: {
+  readonly turnItemId: string | null;
+}): boolean => request.turnItemId === null;
 
 export interface ElevationAgent {
   readonly driver: ServerProvider["driver"];
@@ -677,7 +820,7 @@ export function elevationEndedLine(
 /** The display fields the server mirrored, for items that have no payload to decode. */
 export function elevationRequestFallbackView(
   item: Pick<ElevationRequestItem, "argv" | "runAs" | "cwd" | "host" | "warnings">,
-): Pick<ElevationRequestView, "host" | "runAs" | "commandArgv" | "cwd" | "warnings"> {
+): Pick<ElevationSudoRequestView, "host" | "runAs" | "commandArgv" | "cwd" | "warnings"> {
   return {
     host: escapeElevationDisplayText(item.host),
     runAs: escapeElevationDisplayText(item.runAs ?? "root"),

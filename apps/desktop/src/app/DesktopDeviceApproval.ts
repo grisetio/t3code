@@ -5,6 +5,7 @@ import {
   type DesktopDeviceApprovalState,
   type DesktopTouchIdUnavailable,
   type ElevationPayload,
+  type ElevationPayloadKind,
   type ElevationSignedResponse,
   type EnvironmentId,
 } from "@t3tools/contracts";
@@ -28,8 +29,9 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as DesktopAppIdentity from "./DesktopAppIdentity.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 
-// This Mac approves sudo with a Secure Enclave key behind Touch ID, through the bundled Swift
-// helper (native/t3-se-sign). The key file stays here; the renderer only names an environment.
+// This Mac approves sudo and latch capabilities with a Secure Enclave key behind Touch ID, through
+// the bundled Swift helper (native/t3-se-sign). The key file stays here; the renderer only names
+// an environment.
 
 export class DesktopDeviceApprovalError extends Schema.TaggedError<DesktopDeviceApprovalError>()(
   "DesktopDeviceApprovalError",
@@ -147,6 +149,7 @@ export function touchIdUnavailable(
 
 /** The sheet's reason: removing this Mac is its own revoke; anything else approves a request. */
 export function signingPurpose(payload: ElevationPayload, keyId: string): "approve" | "remove" {
+  if (payload.kind !== "sudo") return "approve";
   const [program, subcommand, ...rest] = payload.command.argv;
   const keyIndex = rest.indexOf("--key-id");
   return program?.split("/").at(-1) === "t3-elevation" &&
@@ -271,13 +274,18 @@ export const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => ({ supported: false }) as const),
   );
 
+  /** The helper signs `context || message`; the context follows the payload's kind. */
   const confirm = Effect.fn("DesktopDeviceApproval.confirm")(function* (
     file: string,
     message: Uint8Array,
     purpose: "approve" | "setup" | "remove",
+    kind: ElevationPayloadKind = "sudo",
   ) {
     const result = yield* decodeSign(
-      yield* run(["sign", "--key", file, "--purpose", purpose], Base64Url.encode(message)),
+      yield* run(
+        ["sign", "--key", file, "--context", kind, "--purpose", purpose],
+        Base64Url.encode(message),
+      ),
     ).pipe(Effect.mapError(() => fail("Touch ID answered in a way T3 Code doesn't understand.")));
     return result.ok ? result.signature : yield* helperFailure(result.error);
   });
@@ -335,7 +343,12 @@ export const make = Effect.gen(function* () {
           if (!decoded.success.keyIds.includes(keyId)) {
             return yield* fail("This Mac's key isn't enrolled on that machine anymore.");
           }
-          const signature = yield* confirm(file, bytes, signingPurpose(decoded.success, keyId));
+          const signature = yield* confirm(
+            file,
+            bytes,
+            signingPurpose(decoded.success, keyId),
+            decoded.success.kind,
+          );
           return signature === null
             ? null
             : ({ keyId, alg: "es256-der", signature } satisfies ElevationSignedResponse);

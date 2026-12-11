@@ -1,6 +1,10 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Device approval copy (fork) builds sentences from parts and stays English until it is rewritten for translation. */
 import { useAtomValue } from "@effect/atom-react";
-import { elevationHeadline, elevationNoticeText } from "@t3tools/client-runtime/elevation";
+import {
+  elevationHeadline,
+  elevationNoticeText,
+  elevationRequestListedApart,
+} from "@t3tools/client-runtime/elevation";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
 import * as Result from "effect/Result";
 import { useEffect, useState, type ReactNode } from "react";
@@ -82,7 +86,7 @@ export function ElevationPendingBanner(props: {
     (entry) =>
       !dismissed.has(entry.request.requestId) &&
       !isClaimedElevationRequest(claim, entry) &&
-      (entry.request.threadId === null
+      (entry.request.threadId === null || elevationRequestListedApart(entry.request)
         ? !listOnScreen
         : encodeThreadDeepLink({
             environmentId: entry.environmentId,

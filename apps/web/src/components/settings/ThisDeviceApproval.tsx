@@ -96,7 +96,9 @@ function isOwnEnrollRequest(entry: PendingElevationRequest, publicKey: Uint8Arra
 /** The sudo the helper runs to revoke this device's own key, which this device answers itself. */
 function isOwnRevokeRequest(entry: PendingElevationRequest, user: string, keyId: string) {
   if (entry.request.threadId !== null || !Result.isSuccess(entry.decoded)) return false;
-  const tail = entry.decoded.success.payload.command.argv.slice(-5);
+  const { payload } = entry.decoded.success;
+  if (payload.kind !== "sudo") return false;
+  const tail = payload.command.argv.slice(-5);
   return ["revoke", "--user", user, "--key-id", keyId].every((arg, index) => tail[index] === arg);
 }
 

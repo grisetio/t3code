@@ -1,8 +1,8 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A root-only Unix socket and 0600 key files, which Effect's platform APIs don't cover.
 /**
- * Device approval for agent `sudo` (docs/internals/device-approval.md). Owns
- * the PAM module's Unix socket, the request's thread, the pending set, and
- * the root helper for setup.
+ * Device approval for agent `sudo` and latch capabilities (docs/internals/device-approval.md).
+ * Owns the approval socket the PAM module and latchd connect to, the request's thread, the
+ * pending set, and the root helper for setup.
  */
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -35,6 +35,7 @@ import {
   type ElevationInstallInput,
   type ElevationInstallResult,
   type ElevationPayload,
+  type ElevationSudoPayload,
   type ElevationPendingRequest,
   type ElevationPendingRequests,
   type ElevationRequestSeries,
@@ -63,6 +64,7 @@ import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -151,6 +153,7 @@ export interface ElevationOptions {
   readonly processStartTime?: (pid: number) => number | null;
   /** The PAM module runs inside setuid sudo, so its connection comes from root. */
   readonly trustedPeerUid: number;
+  /** The connecting uid: root for the PAM module, this user for latchd; null when unknown. */
   readonly peerUid: (socket: NodeNet.Socket) => number | null;
   readonly peerCredentialsSupported: () => boolean;
   /** The weaker check used when peer credentials can't be read. */
@@ -180,6 +183,18 @@ interface PendingEntry {
   readonly payloadBytes: Uint8Array;
   readonly send: (message: ServerMessage) => void;
   answer: Answer | null;
+}
+
+/** One socket connection: the peer's lines, null once it closed, and a writer. */
+interface Connection {
+  readonly lines: Queue.Queue<string | null>;
+  readonly send: (message: ServerMessage) => void;
+}
+
+/** The thread item a sudo request was recorded as. */
+interface RelayedItem {
+  readonly run: LiveRun;
+  readonly turnItemId: TurnItemId;
 }
 
 /** A sudo this server spawned, with what became of it for the live test. */
@@ -406,7 +421,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       readonly runAs: string | null;
       readonly cwd: string;
       readonly host: string;
-      readonly warnings: ElevationPayload["command"]["warnings"];
+      readonly warnings: ElevationSudoPayload["command"]["warnings"];
       readonly explanation: string | null;
       readonly agentCommand: string | undefined;
       readonly commandItemId: TurnItemId | undefined;
@@ -526,8 +541,149 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
         Effect.ignore,
       );
 
+  /**
+   * Publishes one request, forwards the first verified answer, and waits for the verifier's
+   * result. The verifier holds the nonce and checks the signature itself; this only relays.
+   */
+  const relay = Effect.fn("ElevationService.relay")(function* (input: {
+    readonly request: ElevationPendingRequest;
+    readonly series: PendingEntry["series"];
+    readonly runId: RunId | null;
+    readonly item: RelayedItem | null;
+    readonly payload: ElevationPayload;
+    readonly payloadBytes: Uint8Array;
+    readonly connection: Connection;
+    readonly finish: (outcome: string) => void;
+  }) {
+    const { request, item, finish } = input;
+    const { requestId } = request;
+    const { lines, send } = input.connection;
+    const entry: PendingEntry = {
+      request,
+      series: input.series,
+      runId: input.runId,
+      interrupted: yield* Deferred.make<void>(),
+      payload: input.payload,
+      payloadBytes: input.payloadBytes,
+      send,
+      answer: null,
+    };
+    const waitForResult = Effect.gen(function* () {
+      const line = yield* Queue.take(lines);
+      const parsed = line === null ? null : parseModuleLine(line);
+      if (parsed?.message.type !== "result") return { elevationStatus: "cancelled" } as Outcome;
+      finish(parsed.message.outcome);
+      switch (parsed.message.outcome) {
+        case "approved":
+        case "denied":
+        case "expired":
+          return { elevationStatus: parsed.message.outcome } as Outcome;
+        default:
+          return { elevationStatus: "cancelled", failure: parsed.message.outcome } as Outcome;
+      }
+    });
+    const expire = Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      yield* Effect.sleep(
+        Math.max(0, (input.payload.expiresAt + EXPIRY_GRACE_SECONDS) * 1000 - now),
+      );
+      finish("expired");
+      return { elevationStatus: "expired" } as Outcome;
+    });
+
+    pending.set(requestId, entry);
+    yield* publish;
+    const interrupted = Deferred.await(entry.interrupted).pipe(
+      Effect.as<Outcome>({ elevationStatus: "cancelled" }),
+    );
+    let endedStatus: Outcome["elevationStatus"] = "cancelled";
+    const outcome = yield* Effect.raceAllFirst([waitForResult, expire, interrupted]).pipe(
+      Effect.tap((ended) =>
+        Effect.gen(function* () {
+          endedStatus = ended.elevationStatus;
+          if (entry.series?.ordinal !== 1) return;
+          entry.series.of.first = {
+            elevationStatus: ended.elevationStatus,
+            resolvedAt: yield* DateTime.now,
+          };
+        }),
+      ),
+      Effect.onInterrupt(() =>
+        Effect.sync(() => send({ type: "cancel", reason: "shutdown" })).pipe(
+          Effect.andThen(
+            item === null
+              ? Effect.void
+              : resolveItem(
+                  item.run.threadId,
+                  item.turnItemId,
+                  { elevationStatus: "cancelled" },
+                  null,
+                ),
+          ),
+        ),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          pending.delete(requestId);
+          recordEnded({ requestId, elevationStatus: endedStatus, resolvedBy: null });
+        }).pipe(Effect.andThen(publish)),
+      ),
+    );
+    if (item !== null) {
+      const resolvedBy =
+        outcome.elevationStatus === "approved" || outcome.elevationStatus === "denied"
+          ? (entry.answer?.resolvedBy ?? null)
+          : null;
+      yield* resolveItem(item.run.threadId, item.turnItemId, outcome, resolvedBy);
+    }
+  });
+
+  /**
+   * latchd's request: no hello, no attribution by process chain, nothing recorded on a thread.
+   * Agents carry their thread in `T3CODE_THREAD_ID`, which latch passes on as `sessionId`
+   * unverified, so it only names the thread whose live run asked.
+   */
+  const relayCapability = Effect.fn("ElevationService.relayCapability")(function* (
+    encoded: string,
+    connection: Connection,
+  ) {
+    const payloadBytes = decodeElevationBase64Url(encoded);
+    const decoded = payloadBytes === null ? null : decodeElevationPayload(payloadBytes);
+    if (payloadBytes === null || decoded === null || Result.isFailure(decoded)) return;
+    const payload = decoded.success;
+    // A sudo payload only follows the module's hello, and keys here are enrolled for one user.
+    if (payload.kind !== "capability" || payload.user !== options.user) return;
+    const runs = yield* liveRuns;
+    const run = runs.find((candidate) => candidate.threadId === payload.sessionId) ?? null;
+    const requestId = ElevationRequestId.make(NodeCrypto.randomUUID());
+    const createdAt = yield* DateTime.now;
+    yield* relay({
+      request: {
+        requestId,
+        threadId: run?.threadId ?? null,
+        turnItemId: null,
+        payload: encoded,
+        explanation: null,
+        createdAt,
+      },
+      series: joinSeries(
+        run === null ? { machineId: payload.host.machineId } : { runId: run.runId },
+        DateTime.toEpochMillis(createdAt),
+        new Set(runs.map((candidate) => candidate.runId)),
+      ),
+      runId: run?.runId ?? null,
+      item: null,
+      payload,
+      payloadBytes,
+      connection,
+      finish: () => {},
+    });
+  });
+
+  /** `peer` is the connecting uid, null where peer credentials can't be read. */
   const handleConnection = Effect.fn("ElevationService.handleConnection")(function* (
     socket: NodeNet.Socket,
+    peer: number | null,
   ) {
     const lines = yield* Queue.unbounded<string | null>();
     const split = makeLineSplitter();
@@ -544,6 +700,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     const send = (message: ServerMessage) => {
       if (!socket.destroyed) socket.write(encodeServerMessage(message));
     };
+    const connection: Connection = { lines, send };
     // Any protocol violation ends in null; the module fails closed on a close.
     const next = (timeout: Duration.Input) =>
       Queue.take(lines).pipe(
@@ -555,7 +712,12 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       );
 
     const hello = yield* next(HELLO_TIMEOUT);
+    if (hello?.message.type === "request") {
+      return yield* relayCapability(hello.message.payload, connection);
+    }
     if (hello?.message.type !== "hello") return;
+    // Only the PAM module, inside setuid sudo, speaks for a sudo.
+    if (peer !== null && peer !== options.trustedPeerUid) return;
     const helloJson = hello.json as { readonly v?: unknown };
     const decoded = helloJson.v === 1 ? decodeHello(hello.json) : Option.none();
     if (Option.isNone(decoded)) {
@@ -658,19 +820,21 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     const payloadBytes = decodeElevationBase64Url(message.payload);
     const payload = payloadBytes === null ? null : decodeElevationPayload(payloadBytes);
     if (payloadBytes === null || payload === null || payload._tag === "Failure") return;
+    if (payload.success.kind !== "sudo") return;
+    const sudo = payload.success;
 
     const requestId = ElevationRequestId.make(NodeCrypto.randomUUID());
     const requestChanges = yield* changes;
-    let item: { readonly run: LiveRun; readonly turnItemId: TurnItemId } | null = null;
+    let item: RelayedItem | null = null;
     if (attribution.run !== null) {
       const turnItemId = TurnItemId.make(`elevation:${requestId}`);
       const recorded = yield* record(attribution.run, turnItemId, {
         requestId,
-        argv: payload.success.argv,
-        runAs: payload.success.runAs,
-        cwd: payload.success.cwd,
-        host: payload.success.host.name,
-        warnings: payload.success.command.warnings,
+        argv: sudo.argv,
+        runAs: sudo.runAs,
+        cwd: sudo.cwd,
+        host: sudo.host.name,
+        warnings: sudo.command.warnings,
         explanation: attribution.explanation,
         agentCommand: attribution.command,
         commandItemId: attribution.commandItemId,
@@ -685,7 +849,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       if (Option.isSome(recorded)) item = { run: attribution.run, turnItemId };
     }
     const createdAt = yield* DateTime.now;
-    const entry: PendingEntry = {
+    yield* relay({
       request: {
         requestId,
         threadId: item?.run.threadId ?? null,
@@ -705,87 +869,18 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
           ? null
           : joinSeries(
               attribution.run === null
-                ? { machineId: payload.success.host.machineId }
+                ? { machineId: sudo.host.machineId }
                 : { runId: attribution.run.runId },
               DateTime.toEpochMillis(createdAt),
               new Set(runs.map((run) => run.runId)),
             ),
       runId: attribution.run?.runId ?? null,
-      interrupted: yield* Deferred.make<void>(),
-      payload: payload.success,
+      item,
+      payload: sudo,
       payloadBytes,
-      send,
-      answer: null,
-    };
-
-    const waitForResult = Effect.gen(function* () {
-      const line = yield* Queue.take(lines);
-      const parsed = line === null ? null : parseModuleLine(line);
-      if (parsed?.message.type !== "result") return { elevationStatus: "cancelled" } as Outcome;
-      finish(parsed.message.outcome);
-      switch (parsed.message.outcome) {
-        case "approved":
-        case "denied":
-        case "expired":
-          return { elevationStatus: parsed.message.outcome } as Outcome;
-        default:
-          return { elevationStatus: "cancelled", failure: parsed.message.outcome } as Outcome;
-      }
+      connection,
+      finish,
     });
-    const expire = Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      yield* Effect.sleep(
-        Math.max(0, (payload.success.expiresAt + EXPIRY_GRACE_SECONDS) * 1000 - now),
-      );
-      finish("expired");
-      return { elevationStatus: "expired" } as Outcome;
-    });
-
-    pending.set(requestId, entry);
-    yield* publish;
-    const interrupted = Deferred.await(entry.interrupted).pipe(
-      Effect.as<Outcome>({ elevationStatus: "cancelled" }),
-    );
-    let endedStatus: Outcome["elevationStatus"] = "cancelled";
-    const outcome = yield* Effect.raceAllFirst([waitForResult, expire, interrupted]).pipe(
-      Effect.tap((ended) =>
-        Effect.gen(function* () {
-          endedStatus = ended.elevationStatus;
-          if (entry.series?.ordinal !== 1) return;
-          entry.series.of.first = {
-            elevationStatus: ended.elevationStatus,
-            resolvedAt: yield* DateTime.now,
-          };
-        }),
-      ),
-      Effect.onInterrupt(() =>
-        Effect.sync(() => send({ type: "cancel", reason: "shutdown" })).pipe(
-          Effect.andThen(
-            item === null
-              ? Effect.void
-              : resolveItem(
-                  item.run.threadId,
-                  item.turnItemId,
-                  { elevationStatus: "cancelled" },
-                  null,
-                ),
-          ),
-        ),
-      ),
-      Effect.ensuring(
-        Effect.sync(() => {
-          pending.delete(requestId);
-          recordEnded({ requestId, elevationStatus: endedStatus, resolvedBy: null });
-        }).pipe(Effect.andThen(publish)),
-      ),
-    );
-    if (item !== null) {
-      const resolvedBy =
-        outcome.elevationStatus === "approved" || outcome.elevationStatus === "denied"
-          ? (entry.answer?.resolvedBy ?? null)
-          : null;
-      yield* resolveItem(item.run.threadId, item.turnItemId, outcome, resolvedBy);
-    }
   });
 
   const startListener = Effect.fn("ElevationService.startListener")(function* (scope: Scope.Scope) {
@@ -810,10 +905,12 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     let open = 0;
     const server = NodeNet.createServer((socket) => {
       socket.on("error", () => {});
-      // Without peer credentials, the hello gets the weaker plausibility check instead.
+      // Without peer credentials, the hello gets the weaker plausibility check instead. latchd
+      // runs as this user, so its connections come from this uid rather than root.
+      const peer = options.peerCredentialsSupported() ? options.peerUid(socket) : null;
       if (
         open >= MAX_CONNECTIONS ||
-        (options.peerCredentialsSupported() && options.peerUid(socket) !== options.trustedPeerUid)
+        (options.peerCredentialsSupported() && peer !== options.trustedPeerUid && peer !== uid)
       ) {
         socket.destroy();
         return;
@@ -821,7 +918,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       open++;
       socket.once("close", () => open--);
       runConnection(
-        handleConnection(socket).pipe(
+        handleConnection(socket, peer).pipe(
           Effect.ignoreCause,
           Effect.ensuring(Effect.sync(() => socket.end())),
         ),

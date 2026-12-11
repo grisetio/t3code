@@ -25,6 +25,8 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36], manifest = Config.NONE)
 class DeviceApprovalCodecTest {
   private val vectors = JSONObject(File(System.getProperty("deviceApprovalVectors")!!).readText())
+  private val capabilityVectors =
+    JSONObject(File(System.getProperty("capabilityApprovalVectors")!!).readText())
 
   private fun bytes(text: String) = DeviceApprovalCodec.decodeBase64Url(text)!!
 
@@ -108,6 +110,45 @@ class DeviceApprovalCodecTest {
       val signature =
         DeviceApprovalCodec.decodeBase64Url(response.getString("signature")) ?: ByteArray(0)
       assertEquals(case.getString("name"), expected == "ok", verifies(spki, message, signature))
+    }
+  }
+
+  @Test
+  fun signsCapabilitiesUnderLatchContext() {
+    val context = bytes(capabilityVectors.getString("contextBase64Url"))
+    assertArrayEquals("latch-capability-v1\u0000".toByteArray(), context)
+    assertArrayEquals(context, SigningContext.CAPABILITY.bytes)
+    assertEquals(SigningContext.SUDO, SigningContext.fromWire(null))
+    assertEquals(SigningContext.CAPABILITY, SigningContext.fromWire("capability"))
+    assertNull(SigningContext.fromWire("root"))
+
+    val key = vectors.getJSONObject("keys").getJSONObject("enrolled")
+    val capabilityPayloads = capabilityVectors.getJSONArray("payloads")
+    val payload = bytes(capabilityPayloads.getJSONObject(0).getString("payload"))
+    val signer = Signature.getInstance("SHA256withECDSA").apply {
+      initSign(privateKey(key.getString("pkcs8Der")))
+    }
+    val signature = DeviceApprovalCodec.sign(signer, payload, SigningContext.CAPABILITY)
+    assertTrue(verifies(key.getString("spkiDer"), context + payload, signature))
+    assertFalse(verifies(key.getString("spkiDer"), signedMessage(payload), signature))
+
+    // latchd's own vectors: the es256-der answers verify over the same message.
+    val verify = capabilityVectors.getJSONArray("verify")
+    for (i in 0 until verify.length()) {
+      val case = verify.getJSONObject(i)
+      val response = case.getJSONObject("response")
+      if (response.getString("alg") != "es256-der" || case.getString("expected") == "unknown_key") {
+        continue
+      }
+      assertEquals(
+        case.getString("name"),
+        case.getString("expected") == "ok",
+        verifies(
+          key.getString("spkiDer"),
+          context + bytes(case.getString("payload")),
+          bytes(response.getString("signature"))
+        )
+      )
     }
   }
 

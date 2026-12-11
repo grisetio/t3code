@@ -18,6 +18,7 @@ import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
+import vectorsJson from "../../../../../packages/contracts/test-vectors/device-approval.json" with { type: "json" };
 import type { ElevationApprover } from "../../state/elevationApprover";
 
 const testState = vi.hoisted(() => ({
@@ -174,9 +175,11 @@ function pendingRequest(
     environmentId,
     request: { requestId: ElevationRequestId.make(requestId), threadId: null } as never,
     decoded: Result.succeed({
-      bytes: new TextEncoder().encode(requestId),
-      payload: { command: { argv: payload.argv ?? [] } },
+      // The approver signs only bytes that decode; these stand in for the helper's sudo.
+      bytes: decodeElevationBase64Url(vectorsJson.payloads[0]!.payload)!,
+      payload: { kind: "sudo", command: { argv: payload.argv ?? [] } },
       view: {
+        kind: "sudo",
         enroll:
           payload.enrollKey === undefined
             ? null

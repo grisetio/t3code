@@ -10,6 +10,7 @@ import {
   type ElevationKeyId,
   type ElevationSignedResponse,
 } from "@t3tools/contracts";
+import capabilityVectorsJson from "../../../../packages/contracts/test-vectors/capability-approval.json" with { type: "json" };
 import vectorsJson from "../../../../packages/contracts/test-vectors/device-approval.json" with { type: "json" };
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -88,6 +89,7 @@ describe("checkSignature with a passkey", () => {
     expect(
       checkWebauthnAssertion({
         key: passkey,
+        kind: "sudo",
         payloadBytes,
         ...response.webauthn,
         signature: bytesOf(response.signature),
@@ -112,6 +114,55 @@ describe("checkSignature with a passkey", () => {
         allowSynced: true,
       }),
     ).toBe("ok");
+  });
+});
+
+// latchd verifies these itself; the server checks the same before forwarding an approval.
+describe("checkSignature with a capability payload", () => {
+  it.each(capabilityVectorsJson.verify)("classifies $name as $expected", (vector) => {
+    const payloadBytes = bytesOf(vector.payload);
+    const payload = Result.getOrThrow(decodeElevationPayload(payloadBytes));
+    expect(payload.kind).toBe("capability");
+    const response = vector.response as ElevationSignedResponse;
+    expect(
+      checkSignature({
+        payloadBytes,
+        payload,
+        response,
+        keys: [enrolled, passkey],
+        allowSynced: false,
+      }),
+    ).toBe(vector.expected);
+    if (vector.failure === undefined || vector.failure === null) return;
+    expect(
+      checkWebauthnAssertion({
+        key: passkey,
+        kind: "capability",
+        payloadBytes,
+        ...response.webauthn!,
+        signature: bytesOf(response.signature),
+        allowSynced: false,
+      }),
+    ).toBe(vector.failure);
+  });
+
+  it("never accepts a sudo signature for a capability, nor the reverse", () => {
+    const sudo = vectorsJson.verify.find((vector) => vector.name === "ok")!;
+    const capability = capabilityVectorsJson.verify.find((vector) => vector.name === "ok")!;
+    const check = (payloadText: string, response: unknown) => {
+      const payloadBytes = bytesOf(payloadText);
+      return checkSignature({
+        payloadBytes,
+        payload: Result.getOrThrow(decodeElevationPayload(payloadBytes)),
+        response: response as ElevationSignedResponse,
+        keys: [enrolled],
+        allowSynced: false,
+      });
+    };
+    expect(check(sudo.payload, sudo.response)).toBe("ok");
+    expect(check(capability.payload, capability.response)).toBe("ok");
+    expect(check(sudo.payload, capability.response)).toBe("bad_signature");
+    expect(check(capability.payload, sudo.response)).toBe("bad_signature");
   });
 });
 

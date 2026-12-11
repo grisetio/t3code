@@ -17,9 +17,25 @@ enum class ApprovalError(val code: String) {
   FAILED("failed")
 }
 
+/**
+ * What a signature covers before the payload. Each kind of request has its own, so a sudo
+ * approval can never be replayed to latchd as a capability, nor the reverse.
+ */
+enum class SigningContext(val wire: String, context: String) {
+  SUDO("sudo", "t3-elevation-v1\u0000"),
+  CAPABILITY("capability", "latch-capability-v1\u0000");
+
+  val bytes: ByteArray = context.toByteArray(Charsets.US_ASCII)
+
+  companion object {
+    /** Absent means sudo, as callers from before capabilities sent nothing; unknown is `null`. */
+    fun fromWire(wire: String?): SigningContext? =
+      if (wire == null) SUDO else entries.firstOrNull { it.wire == wire }
+  }
+}
+
 /** Formats from docs/internals/device-approval.md, kept free of Keystore so JVM tests cover them. */
 object DeviceApprovalCodec {
-  private val CONTEXT = "t3-elevation-v1\u0000".toByteArray(Charsets.US_ASCII)
   private const val KEY_ID_BYTES = 16
   const val ATTESTATION_CHALLENGE_BYTES = 32
   private const val MAX_ALIAS_LENGTH = 512
@@ -50,8 +66,12 @@ object DeviceApprovalCodec {
     encodeBase64Url(MessageDigest.getInstance("SHA-256").digest(spkiDer).copyOf(KEY_ID_BYTES))
 
   /** Signs `context || payload` with an initialized `SHA256withECDSA`, giving a DER signature. */
-  fun sign(signature: Signature, payload: ByteArray): ByteArray {
-    signature.update(CONTEXT)
+  fun sign(
+    signature: Signature,
+    payload: ByteArray,
+    context: SigningContext = SigningContext.SUDO
+  ): ByteArray {
+    signature.update(context.bytes)
     signature.update(payload)
     return signature.sign()
   }

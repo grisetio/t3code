@@ -1,6 +1,7 @@
 import {
-  ELEVATION_SIGNATURE_CONTEXT,
   decodeElevationBase64Url,
+  decodeElevationPayload,
+  elevationSignedMessage,
   type ElevationSignedResponse,
   type EnvironmentId,
 } from "@t3tools/contracts";
@@ -61,9 +62,10 @@ function derToRaw(der: Uint8Array): Uint8Array<ArrayBuffer> {
 }
 
 /**
- * What the PAM module checks of a browser's approval: the client data names this origin and a
- * challenge of SHA-256(context ‖ payload), the authenticator verified the user, and the key
- * signed authenticatorData ‖ SHA-256(clientDataJSON).
+ * What the PAM module (or latchd, for a capability) checks of a browser's approval: the client
+ * data names this origin and a challenge of SHA-256(context ‖ payload) under the payload kind's
+ * context, the authenticator verified the user, and the key signed
+ * authenticatorData ‖ SHA-256(clientDataJSON).
  */
 export async function verifyBrowserApproval(input: {
   readonly publicKey: string;
@@ -79,10 +81,9 @@ export async function verifyBrowserApproval(input: {
     challenge: string;
     origin: string;
   };
-  const message = new Uint8Array([
-    ...new TextEncoder().encode(ELEVATION_SIGNATURE_CONTEXT),
-    ...input.payload,
-  ]);
+  const decoded = decodeElevationPayload(input.payload);
+  if (decoded._tag === "Failure") throw new Error(`Not a payload: ${decoded.failure}`);
+  const message = elevationSignedMessage(decoded.success.kind, input.payload);
   const challenge = Base64Url.encode(
     new Uint8Array(await crypto.subtle.digest("SHA-256", message)),
   );

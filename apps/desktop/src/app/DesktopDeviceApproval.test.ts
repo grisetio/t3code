@@ -4,7 +4,9 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   elevationKeyIdFromSpkiSha256,
+  type ElevationCapabilityPayload,
   type ElevationPayload,
+  type ElevationSudoPayload,
 } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
@@ -47,7 +49,7 @@ const facts = (
 const payloadFor = (
   keyIds: ReadonlyArray<string>,
   argv: ReadonlyArray<string>,
-): ElevationPayload => ({
+): ElevationSudoPayload => ({
   v: 1,
   kind: "sudo",
   nonce: NONCE,
@@ -62,6 +64,28 @@ const payloadFor = (
   command: { argv, resolvedPath: argv[0] ?? null, warnings: [] },
   cwd: "/Users/alice",
   service: "sudo",
+  keyIds,
+});
+
+const capabilityFor = (keyIds: ReadonlyArray<string>): ElevationCapabilityPayload => ({
+  v: 1,
+  kind: "capability",
+  nonce: NONCE,
+  issuedAt: 1_793_318_400,
+  expiresAt: 1_793_318_500,
+  host: { name: "mac", machineId: NONCE },
+  brokerKeyId: "B".repeat(22),
+  user: "alice",
+  callerUid: 502,
+  sessionId: "thread-1",
+  capability: {
+    id: "cloudflare.dns.write",
+    verb: "http_proxy",
+    target: "https://api.cloudflare.com/client/v4/zones/*/dns_records*",
+    methods: ["POST"],
+    leaseTtlSecs: 900,
+    maxUses: 20,
+  },
   keyIds,
 });
 
@@ -323,6 +347,31 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("DesktopDeviceApp
         ["approve", `${ls}\n`],
         ["remove", `${remove}\n`],
       ]);
+      // Setup's own check, then both approvals, all under the sudo context.
+      expect(helper.calls.slice(1).map((call) => call.args.slice(3, 5))).toEqual([
+        ["--context", "sudo"],
+        ["--context", "sudo"],
+        ["--context", "sudo"],
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("signs a capability under latch's context, as an approval", () =>
+    Effect.gen(function* () {
+      const helper = fakeHelper((call) =>
+        call.args[0] === "create"
+          ? writeKey(call).pipe(Effect.andThen(signature(call)))
+          : signature(call),
+      );
+      const { service, keyId } = yield* approvalIn(helper);
+      yield* service.createKey({ environmentId: ENVIRONMENT, operationId: "setup" });
+      const capability = encodePayload(capabilityFor([keyId]));
+      expect(
+        yield* service.sign({ environmentId: ENVIRONMENT, operationId: "a", payload: capability }),
+      ).toEqual({ keyId, alg: "es256-der", signature: "MEUCIQ" });
+      const last = helper.calls.at(-1)!;
+      expect(last.args.slice(3)).toEqual(["--context", "capability", "--purpose", "approve"]);
+      expect(last.stdin).toBe(`${capability}\n`);
     }).pipe(Effect.scoped),
   );
 
@@ -341,7 +390,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("DesktopDeviceApp
       const unknownField = encodePayload({
         ...payloadFor([], ["/bin/ls"]),
         extra: true,
-      } as ElevationPayload);
+      } as unknown as ElevationPayload);
       expect((yield* sign(unknownField)).message).toContain("can't be shown");
       const otherKey = encodePayload(payloadFor(["o".repeat(22)], ["/bin/ls"]));
       expect((yield* sign(otherKey)).message).toContain("isn't enrolled");

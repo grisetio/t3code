@@ -6,6 +6,9 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import { commands } from "vite-plus/test/browser";
 
+import capabilityVectorsJson from "../../../../packages/contracts/test-vectors/capability-approval.json" with { type: "json" };
+import vectorsJson from "../../../../packages/contracts/test-vectors/device-approval.json" with { type: "json" };
+
 import {
   enrollThisBrowser,
   verifyBrowserApproval,
@@ -18,7 +21,8 @@ import {
 } from "./browserElevationApprover";
 
 const environmentId = EnvironmentId.make("env-passkey");
-const payload = new TextEncoder().encode('{"requestId":"req-1"}');
+const payload = decodeElevationBase64Url(vectorsJson.payloads[0]!.payload)!;
+const capabilityPayload = decodeElevationBase64Url(capabilityVectorsJson.payloads[0]!.payload)!;
 const CHROME_MAC =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 const SAFARI_MAC =
@@ -62,6 +66,22 @@ describe("browserElevationApproverSource", () => {
       backupEligible: false,
       signatureValid: true,
     });
+  });
+
+  it("signs a capability under latch's context, and nothing it can't decode", async () => {
+    await using _authenticator = await virtualAuthenticator(environmentId);
+    const created = await enrollThisBrowser(environmentId);
+    const approver = browserElevationApproverSource.get(environmentId);
+    const signed = await approver?.sign(capabilityPayload, new AbortController().signal);
+    const verified = await verifyBrowserApproval({
+      publicKey: created.publicKey,
+      payload: capabilityPayload,
+      signed: signed ?? expect.fail("no signature"),
+    });
+    expect(verified).toMatchObject({ challengeMatches: true, signatureValid: true });
+    await expect(
+      approver?.sign(new TextEncoder().encode('{"v":1}'), new AbortController().signal),
+    ).rejects.toThrow("can't be approved here");
   });
 
   it("refuses a passkey that can sync, and keeps no binding for it", async () => {

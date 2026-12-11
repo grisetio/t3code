@@ -1,6 +1,10 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Device approval copy (fork) builds sentences from parts and stays English until it is rewritten for translation. */
 import { useAtomValue } from "@effect/atom-react";
-import { elevationHeadline, elevationNoticeText } from "@t3tools/client-runtime/elevation";
+import {
+  elevationHeadline,
+  elevationNoticeText,
+  elevationRequestListedApart,
+} from "@t3tools/client-runtime/elevation";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
 import { useNavigate, useParams } from "@tanstack/react-router";
@@ -21,9 +25,9 @@ function requestKey(entry: PendingElevationRequest) {
 }
 
 /**
- * One persistent notice per pending sudo request on any connected environment. It closes when
- * the request resolves anywhere, and stays away while the request's own thread is open, or, for
- * a request no thread claims, while the sidebar that lists those is open.
+ * One persistent notice per pending request on any connected environment. It closes when the
+ * request resolves anywhere, and stays away while the thread showing its card is open, or, for a
+ * request with no card in a thread, while the sidebar that lists those is open.
  */
 export function ElevationPendingNotices() {
   const pending = useAtomValue(elevation.pendingAcrossEnvironmentsAtom);
@@ -41,7 +45,7 @@ export function ElevationPendingNotices() {
   useEffect(() => {
     const shownElsewhere = (entry: PendingElevationRequest) =>
       claimed?.(entry) === true ||
-      (entry.request.threadId === null
+      (elevationRequestListedApart(entry.request)
         ? listOnScreen
         : entry.environmentId === openEnvironmentId && entry.request.threadId === openThreadId);
     const live = new Set(pending.filter((entry) => !shownElsewhere(entry)).map(requestKey));
@@ -57,6 +61,7 @@ export function ElevationPendingNotices() {
       const key = requestKey(entry);
       if (shown.current.has(key) || !live.has(key)) continue;
       const { threadId } = entry.request;
+      const cardThreadId = elevationRequestListedApart(entry.request) ? null : threadId;
       const id: ToastId = toastManager.add({
         type: "info",
         title: <NoticeTitle entry={entry} />,
@@ -65,7 +70,7 @@ export function ElevationPendingNotices() {
         onClose: () => {
           if (shown.current.get(key) === id) shown.current.set(key, null);
         },
-        ...(threadId === null
+        ...(cardThreadId === null
           ? {
               actionProps: {
                 children: "Show",
@@ -82,7 +87,7 @@ export function ElevationPendingNotices() {
                 onClick: () =>
                   void navigate({
                     to: "/$environmentId/$threadId",
-                    params: { environmentId: entry.environmentId, threadId },
+                    params: { environmentId: entry.environmentId, threadId: cardThreadId },
                   }),
               },
             }),

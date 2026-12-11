@@ -3,9 +3,9 @@ import {
   elevationDecodeFailureMessage,
   elevationEndedLine,
   elevationHeadline,
-  elevationRequestFacts,
+  elevationRequestDetails,
+  elevationRequestListedApart,
 } from "@t3tools/client-runtime/elevation";
-import { elevationCommandDisplay } from "@t3tools/client-runtime/elevation-command";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
 import type { ElevationEndedRequest, EnvironmentId } from "@t3tools/contracts";
 import * as Result from "effect/Result";
@@ -78,14 +78,14 @@ function Leaving(props: {
 }
 
 /**
- * Requests no thread claims, at the top of the thread list under their machine's name. Every
- * agent runs in a thread, so these are T3's own or ones it couldn't place. While this is in
- * view, their notices stay away.
+ * Requests with no card in a thread, at the top of the thread list under their machine's name:
+ * T3's own, ones it couldn't place, and latch capability requests, which are never thread items.
+ * While this is in view, their notices stay away.
  */
 export function ThreadlessElevationRequests(props: { readonly onScreen: boolean }) {
   const claimed = useElevationSidebarStore((state) => state.claimed);
   const pending = useAtomValue(elevation.pendingAcrossEnvironmentsAtom).filter(
-    (entry) => entry.request.threadId === null && claimed?.(entry) !== true,
+    (entry) => elevationRequestListedApart(entry.request) && claimed?.(entry) !== true,
   );
   const endedByEnvironment = useAtomValue(elevation.endedAcrossEnvironmentsAtom);
   const currentKeys = new Set(pending.map(keyOf));
@@ -210,8 +210,9 @@ function ThreadlessRequestCard(props: {
   readonly highlightable: boolean;
 }) {
   const { environmentId, request, decoded } = props.entry;
-  const agent = useElevationAgent(environmentId, null, request.driver);
+  const agent = useElevationAgent(environmentId, request.threadId, request.driver);
   const success = Result.isSuccess(decoded) ? decoded.success : null;
+  const details = success === null ? null : elevationRequestDetails(success, { cwd: null });
   const here = useElevationApproverHere(environmentId);
   const highlight = useElevationSidebarStore((state) => state.highlight);
   const clearHighlight = useElevationSidebarStore((state) => state.clearHighlight);
@@ -233,7 +234,7 @@ function ThreadlessRequestCard(props: {
       <ElevationPendingCard
         environmentId={environmentId}
         requestId={request.requestId}
-        threadId={null}
+        threadId={request.threadId}
         explanation={request.explanation}
         agent={agent}
         headline={elevationHeadline({
@@ -242,8 +243,8 @@ function ThreadlessRequestCard(props: {
           agentName: agent?.name ?? null,
         })}
         enrollKey={success?.view.enroll?.publicKey ?? null}
-        command={success === null ? null : elevationCommandDisplay(success.payload)}
-        facts={success === null ? [] : elevationRequestFacts(success.view, { cwd: null })}
+        command={details?.command ?? null}
+        facts={details?.facts ?? []}
         warnings={success?.view.warnings ?? []}
         decodeFailure={
           Result.isFailure(decoded) ? elevationDecodeFailureMessage(decoded.failure) : null

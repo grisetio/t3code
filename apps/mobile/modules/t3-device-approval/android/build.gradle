@@ -26,4 +26,6 @@ tasks.withType(Test).configureEach {
   }
   systemProperty 'deviceApprovalVectors',
     file('../../../../../packages/contracts/test-vectors/device-approval.json').absolutePath
+  systemProperty 'capabilityApprovalVectors',
+    file('../../../../../packages/contracts/test-vectors/capability-approval.json').absolutePath
 }
