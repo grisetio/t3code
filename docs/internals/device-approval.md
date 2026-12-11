@@ -274,8 +274,9 @@ vectors). `install --key -` reads the object without the marker.
 
 ## Socket protocol
 
-- Unix stream socket at `<T3 stateDir>/elevation.sock`, mode 0600, path at most
-  100 bytes. One connection per sudo invocation.
+- Unix stream socket at `<T3 stateDir>/elevation.sock`, mode 0600 (0660 when
+  latchd runs under another uid, see [Capability approvals](#capability-approvals)),
+  path at most 100 bytes. One connection per sudo invocation.
 - NDJSON: one UTF-8 JSON object per `\n`-terminated line, at most 262144 bytes
   per line. Every message has a `type`. Unknown fields are ignored. An unknown
   `type`, an over-long line, or invalid JSON ends the connection.
@@ -394,12 +395,23 @@ rule) with these keys:
   the signed message is `context || payload`. The response object, algorithms
   and WebAuthn checks are those of [Signature](#signature), so a signature over
   a sudo can't approve a lease or the other way round.
-- Socket: latchd connects to `elevation.sock` as the user (the server accepts
-  its own uid as well as root) and sends `request` first, with no `hello`. The
-  rest is the sudo exchange: `response` or `cancel` from T3, then one `result`
-  from latchd. The server closes without answering when the payload doesn't
-  decode, isn't a capability, or names another `user`, and it ignores a `hello`
-  from any peer but root, so only the PAM module speaks for a sudo.
+- Socket: latchd connects to `elevation.sock` and sends `request` first, with
+  no `hello`. The rest is the sudo exchange: `response` or `cancel` from T3,
+  then one `result` from latchd. The server closes without answering when the
+  payload doesn't decode, isn't a capability, or names another `user`, and it
+  ignores a `hello` from any peer but root, so only the PAM module speaks for a
+  sudo.
+- Peers: besides root, the server accepts only latchd's uid. By default that is
+  the server's own uid and the socket stays 0600. When latchd runs as another
+  account, `T3_ELEVATION_CAPABILITY_PEER_UIDS` lists its uids (comma-separated);
+  the socket becomes 0660, and the server's own uid is then refused, so agents
+  that share it can't raise prompts. A set value with no valid uid admits only
+  root. The deployment gives the socket a group latchd belongs to and lets
+  that group search the state directory.
+- Key owner: `user` above, the `/etc/t3-elevation/users/<user>.toml` config and
+  the keys under `/etc/t3-elevation/keys/<user>/` belong to
+  `T3_ELEVATION_KEY_USER`, else the server's own user. Set it when the server
+  runs under a service account (`User=agent`) for a person's keys.
 - The server never records a capability request as a turn item: turn items
   are persisted, and an older client would fail to read a new kind. A request
   whose `sessionId` names a thread with a live run carries that `threadId` with
@@ -415,14 +427,22 @@ rule) with these keys:
   optional trailing `"capability"`. An older native signer rejects the extra
   argument, so it fails closed instead of signing a lease as a sudo.
 - When a thread settles, is archived or is deleted, the server asks latchd to
-  revoke its leases with one unsigned line on latch's admin socket,
-  `{"v":1,"id","op":"revoke_thread","thread_id"}`, and reads one reply,
-  `{"v":1,"id","ok":true}` on success (`LatchRevocation.ts`). Only a signature
-  can widen a lease and anyone may narrow one, so this is best effort: it
-  never holds the thread up, and a missing latchd or a refusal only logs. The
-  socket is `LATCH_ADMIN_SOCKET`, else `~/Library/Caches/latch/admin.sock` on
-  macOS or `$XDG_RUNTIME_DIR/latch/admin.sock` on Linux; a default path is used
-  only when it is a socket owned by the server's uid.
+  revoke its leases with one unsigned line,
+  `{"v":1,"id","op":"revoke_thread","thread_id"}`, and reads one reply of at
+  most 65536 bytes, `{"v":1,"id","ok":true,...}` with the same `id` on success
+  (`LatchRevocation.ts`). latchd takes it on `agent.sock`, which agents and a
+  server running as `User=agent` may reach, and on `admin.sock`. Only a
+  signature can widen a lease and anyone may narrow one, so this is best
+  effort: it never holds the thread up, and a missing latchd or a refusal only
+  logs.
+- The revocation socket is the first set of `LATCH_REVOKE_SOCKET`,
+  `LATCH_AGENT_SOCKET` and `LATCH_ADMIN_SOCKET`. Without one, the server tries
+  `~/Library/Caches/latch/agent.sock` on macOS, and on Linux
+  `/run/latch/agent.sock`, then `$XDG_RUNTIME_DIR/latch/agent.sock`. It uses
+  the first path that is a socket itself, not a symlink, and not
+  world-writable. A per-user default, which another user could bind first,
+  must also be owned by the server's uid; a configured path or the shared
+  `/run/latch/agent.sock` may belong to latchd's own account.
 
 Vectors:
 [`packages/contracts/test-vectors/capability-approval.json`](../../packages/contracts/test-vectors/capability-approval.json),

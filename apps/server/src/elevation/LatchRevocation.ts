@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- latchd's admin socket is a Unix socket, which Effect's platform APIs don't cover.
+// @effect-diagnostics nodeBuiltinImport:off -- latchd's agent socket is a Unix socket, which Effect's platform APIs don't cover.
 /**
  * Narrows latch when a thread stops: settling, archiving or deleting a thread asks latchd to
  * revoke every capability lease approved for it (docs/internals/device-approval.md, "Capability
@@ -24,31 +24,76 @@ import { forkParked } from "../serverActivation.ts";
 const REVOKE_TIMEOUT = "2 seconds";
 const MAX_REPLY_BYTES = 65536;
 
-export interface LatchAdminSocket {
+export interface LatchRevokeSocket {
   readonly path: string;
-  /** Named by `LATCH_ADMIN_SOCKET`; a default path must also be this user's own socket. */
-  readonly configured: boolean;
+  /**
+   * A per-user default that someone else could bind first, so it must be this uid's own. A
+   * configured path or the system socket under root's `/run` may belong to latchd's own user.
+   */
+  readonly ownedBySelf: boolean;
 }
 
-/** `LATCH_ADMIN_SOCKET`, else latch's default beside `betake.sock`; null where latch has none. */
-export function latchAdminSocket(input: {
+const SOCKET_VARIABLES = ["LATCH_REVOKE_SOCKET", "LATCH_AGENT_SOCKET", "LATCH_ADMIN_SOCKET"];
+
+/**
+ * Where to send `revoke_thread`, in the order tried: the first set of `SOCKET_VARIABLES`, else
+ * latch's `agent.sock` defaults. Empty where latch has none.
+ */
+export function latchRevokeSockets(input: {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly platform: NodeJS.Platform;
   readonly home: string;
-}): LatchAdminSocket | null {
-  const configured = input.env.LATCH_ADMIN_SOCKET?.trim();
-  if (configured) return { path: configured, configured: true };
-  if (input.platform === "darwin") {
-    return {
-      path: NodePath.join(input.home, "Library", "Caches", "latch", "admin.sock"),
-      configured: false,
-    };
+}): ReadonlyArray<LatchRevokeSocket> {
+  for (const name of SOCKET_VARIABLES) {
+    const configured = input.env[name]?.trim();
+    if (configured) return [{ path: configured, ownedBySelf: false }];
   }
+  if (input.platform === "darwin") {
+    return [
+      {
+        path: NodePath.join(input.home, "Library", "Caches", "latch", "agent.sock"),
+        ownedBySelf: true,
+      },
+    ];
+  }
+  if (input.platform !== "linux") return [];
   const runtimeDir = input.env.XDG_RUNTIME_DIR?.trim();
-  return input.platform === "linux" && runtimeDir
-    ? { path: NodePath.join(runtimeDir, "latch", "admin.sock"), configured: false }
-    : null;
+  return [
+    { path: "/run/latch/agent.sock", ownedBySelf: false },
+    ...(runtimeDir
+      ? [{ path: NodePath.join(runtimeDir, "latch", "agent.sock"), ownedBySelf: true }]
+      : []),
+  ];
 }
+
+/** A socket itself rather than a link to one, not open to every user, and ours where it must be. */
+const usable = (socket: LatchRevokeSocket, uid: number | undefined) =>
+  NodeFSP.lstat(socket.path).then(
+    (stat) =>
+      stat.isSocket() && (stat.mode & 0o002) === 0 && (!socket.ownedBySelf || stat.uid === uid),
+    () => false,
+  );
+
+/**
+ * Collects latchd's reply as bytes, so a character split across chunks decodes whole: the first
+ * line once it arrives, null once it runs past `max` bytes, undefined until either.
+ */
+export const replyLineReader = (max: number = MAX_REPLY_BYTES) => {
+  const chunks: Array<Buffer> = [];
+  let size = 0;
+  return (chunk: Buffer): string | null | undefined => {
+    const end = chunk.indexOf(0x0a);
+    const length = size + (end === -1 ? chunk.length : end);
+    if (length > max) return null;
+    if (end === -1) {
+      chunks.push(chunk);
+      size = length;
+      return undefined;
+    }
+    chunks.push(chunk.subarray(0, end));
+    return Buffer.concat(chunks, length).toString("utf8");
+  };
+};
 
 /** The thread stopped, so nothing it was approved for should outlive it. */
 export const revokesLeases = (event: Pick<OrchestrationV2DomainEvent, "type">): boolean =>
@@ -65,7 +110,7 @@ export type RevokeOutcome = "revoked" | "refused" | "unreachable";
 const exchange = (path: string, line: string) =>
   Effect.callback<string | null>((resume) => {
     let settled = false;
-    let reply = "";
+    const read = replyLineReader();
     const socket = NodeNet.createConnection(path);
     const finish = (value: string | null) => {
       if (settled) return;
@@ -75,10 +120,8 @@ const exchange = (path: string, line: string) =>
     };
     socket.once("connect", () => socket.write(line));
     socket.on("data", (chunk: Buffer) => {
-      reply += chunk.toString("utf8");
-      const end = reply.indexOf("\n");
-      if (end !== -1) finish(reply.slice(0, end));
-      else if (reply.length > MAX_REPLY_BYTES) finish(null);
+      const reply = read(chunk);
+      if (reply !== undefined) finish(reply);
     });
     socket.once("error", () => finish(null));
     socket.once("close", () => finish(null));
@@ -94,6 +137,8 @@ const replyOk = (reply: string, id: string): boolean => {
     return (
       typeof parsed === "object" &&
       parsed !== null &&
+      "v" in parsed &&
+      parsed.v === 1 &&
       "id" in parsed &&
       parsed.id === id &&
       "ok" in parsed &&
@@ -104,19 +149,22 @@ const replyOk = (reply: string, id: string): boolean => {
   }
 };
 
-/** Asks latchd to drop every lease minted for the thread. */
+/** Asks latchd, on the first usable socket, to drop every lease minted for the thread. */
 export const revokeThread = Effect.fn("LatchRevocation.revokeThread")(function* (
-  socket: LatchAdminSocket,
+  sockets: ReadonlyArray<LatchRevokeSocket>,
   threadId: ThreadId,
   uid: number | undefined,
 ) {
-  // Anyone can bind a socket path, so an unconfigured default must be this user's own.
-  if (!socket.configured) {
-    const stat = yield* Effect.promise(() => NodeFSP.lstat(socket.path).catch(() => null));
-    if (stat === null || !stat.isSocket() || stat.uid !== uid) return "unreachable" as const;
+  let path: string | null = null;
+  for (const socket of sockets) {
+    if (yield* Effect.promise(() => usable(socket, uid))) {
+      path = socket.path;
+      break;
+    }
   }
+  if (path === null) return "unreachable" as const;
   const id = NodeCrypto.randomUUID();
-  const reply = yield* exchange(socket.path, revokeThreadLine(id, threadId));
+  const reply = yield* exchange(path, revokeThreadLine(id, threadId));
   const outcome: RevokeOutcome =
     reply === null ? "unreachable" : replyOk(reply, id) ? "revoked" : "refused";
   if (outcome === "refused") {
@@ -127,7 +175,7 @@ export const revokeThread = Effect.fn("LatchRevocation.revokeThread")(function* 
 
 export const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
-  const socket = latchAdminSocket({
+  const sockets = latchRevokeSockets({
     env: yield* HostProcess.Environment,
     platform: yield* HostProcess.Platform,
     home: NodeOS.homedir(),
@@ -135,12 +183,12 @@ export const make = Effect.gen(function* () {
   const uid = yield* HostProcess.UserId;
 
   const start = Effect.fn("LatchRevocation.start")(function* () {
-    if (socket === null) return;
+    if (sockets.length === 0) return;
     const revocations = yield* FiberSet.make<RevokeOutcome>();
     yield* forkParked(
       Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
         revokesLeases(event)
-          ? FiberSet.run(revocations, revokeThread(socket, event.threadId, uid))
+          ? FiberSet.run(revocations, revokeThread(sockets, event.threadId, uid))
           : Effect.void,
       ).pipe(
         Effect.catchCause((cause) => Effect.logWarning("latch revocation stream failed", cause)),

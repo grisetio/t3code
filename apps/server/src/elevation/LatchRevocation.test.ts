@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Plays latchd's admin socket over a real Unix socket.
+// @effect-diagnostics nodeBuiltinImport:off -- Plays latchd's agent socket over a real Unix socket.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -14,9 +14,9 @@ import * as Stream from "effect/Stream";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as LatchRevocation from "./LatchRevocation.ts";
 
-/** latchd's admin socket: records each request line and answers with `reply`. */
+/** latchd's agent socket: records each request line and answers with `reply`, raw if a string. */
 const fakeLatchd = Effect.fn("test.fakeLatchd")(function* (
-  reply: (request: { readonly id: string }) => object | null = (request) => ({
+  reply: (request: { readonly id: string }) => object | string | null = (request) => ({
     v: 1,
     id: request.id,
     ok: true,
@@ -27,7 +27,7 @@ const fakeLatchd = Effect.fn("test.fakeLatchd")(function* (
     Effect.promise(() => NodeFSP.mkdtemp("/tmp/t3-latch-")),
     (directory) => Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
   );
-  const path = NodePath.join(dir, "admin.sock");
+  const path = NodePath.join(dir, "agent.sock");
   const received = yield* Queue.unbounded<Record<string, unknown>>();
   const server = NodeNet.createServer((socket) => {
     let buffer = "";
@@ -39,6 +39,7 @@ const fakeLatchd = Effect.fn("test.fakeLatchd")(function* (
       Queue.offerUnsafe(received, request);
       const answer = reply(request);
       if (answer === null) socket.end();
+      else if (typeof answer === "string") socket.write(answer);
       else socket.write(`${JSON.stringify(answer)}\n`);
     });
   });
@@ -53,34 +54,61 @@ const fakeLatchd = Effect.fn("test.fakeLatchd")(function* (
 
 const threadId = ThreadId.make("thread:latch");
 
-describe("latchAdminSocket", () => {
-  it("prefers LATCH_ADMIN_SOCKET, then latch's default per platform", () => {
-    const home = "/Users/me";
-    assert.deepStrictEqual(
-      LatchRevocation.latchAdminSocket({
-        env: { LATCH_ADMIN_SOCKET: "/run/latch/admin.sock" },
-        platform: "darwin",
-        home,
-      }),
-      { path: "/run/latch/admin.sock", configured: true },
-    );
-    assert.deepStrictEqual(
-      LatchRevocation.latchAdminSocket({ env: {}, platform: "darwin", home }),
-      {
-        path: "/Users/me/Library/Caches/latch/admin.sock",
-        configured: false,
-      },
-    );
-    assert.deepStrictEqual(
-      LatchRevocation.latchAdminSocket({
-        env: { XDG_RUNTIME_DIR: "/run/user/1000" },
-        platform: "linux",
-        home,
-      }),
-      { path: "/run/user/1000/latch/admin.sock", configured: false },
-    );
-    assert.isNull(LatchRevocation.latchAdminSocket({ env: {}, platform: "linux", home }));
-    assert.isNull(LatchRevocation.latchAdminSocket({ env: {}, platform: "win32", home }));
+describe("latchRevokeSockets", () => {
+  const home = "/Users/me";
+  const sockets = (
+    env: Readonly<Record<string, string>>,
+    platform: NodeJS.Platform,
+  ): ReadonlyArray<LatchRevocation.LatchRevokeSocket> =>
+    LatchRevocation.latchRevokeSockets({ env, platform, home });
+
+  it("takes the revoke, then the agent, then the admin socket from the environment", () => {
+    const all = {
+      LATCH_REVOKE_SOCKET: "/run/revoke.sock",
+      LATCH_AGENT_SOCKET: "/run/latch/agent.sock",
+      LATCH_ADMIN_SOCKET: "/run/latch/admin.sock",
+    };
+    assert.deepStrictEqual(sockets(all, "darwin"), [
+      { path: "/run/revoke.sock", ownedBySelf: false },
+    ]);
+    assert.deepStrictEqual(sockets({ ...all, LATCH_REVOKE_SOCKET: " " }, "linux"), [
+      { path: "/run/latch/agent.sock", ownedBySelf: false },
+    ]);
+    assert.deepStrictEqual(sockets({ LATCH_ADMIN_SOCKET: "/run/latch/admin.sock" }, "win32"), [
+      { path: "/run/latch/admin.sock", ownedBySelf: false },
+    ]);
+  });
+
+  it("falls back to latch's agent socket per platform", () => {
+    assert.deepStrictEqual(sockets({}, "darwin"), [
+      { path: "/Users/me/Library/Caches/latch/agent.sock", ownedBySelf: true },
+    ]);
+    assert.deepStrictEqual(sockets({ XDG_RUNTIME_DIR: "/run/user/1000" }, "linux"), [
+      { path: "/run/latch/agent.sock", ownedBySelf: false },
+      { path: "/run/user/1000/latch/agent.sock", ownedBySelf: true },
+    ]);
+    assert.deepStrictEqual(sockets({}, "linux"), [
+      { path: "/run/latch/agent.sock", ownedBySelf: false },
+    ]);
+    assert.deepStrictEqual(sockets({}, "win32"), []);
+  });
+});
+
+describe("replyLineReader", () => {
+  it("decodes a character split across chunks whole", () => {
+    const line = Buffer.from(`{"v":1,"note":"é"}\n`);
+    const split = line.indexOf(0xc3) + 1;
+    const read = LatchRevocation.replyLineReader();
+    assert.isUndefined(read(line.subarray(0, split)));
+    assert.strictEqual(read(line.subarray(split)), `{"v":1,"note":"é"}`);
+  });
+
+  it("gives up on a line longer than the cap, counted in bytes", () => {
+    assert.strictEqual(LatchRevocation.replyLineReader(4)(Buffer.from("éé\n")), "éé");
+    assert.isNull(LatchRevocation.replyLineReader(4)(Buffer.from("ééé\n")));
+    const read = LatchRevocation.replyLineReader(4);
+    assert.isUndefined(read(Buffer.from("ab")));
+    assert.isNull(read(Buffer.from("cde")));
   });
 });
 
@@ -99,7 +127,7 @@ describe("revokeThread", () => {
   it.effect("sends one unsigned revoke_thread line and reads latchd's answer", () =>
     Effect.gen(function* () {
       const latchd = yield* fakeLatchd();
-      const socket = { path: latchd.path, configured: true };
+      const socket = [{ path: latchd.path, ownedBySelf: false }];
       assert.strictEqual(
         yield* LatchRevocation.revokeThread(socket, threadId, undefined),
         "revoked",
@@ -117,17 +145,25 @@ describe("revokeThread", () => {
     Effect.gen(function* () {
       const refusing = yield* fakeLatchd((request) => ({ v: 1, id: request.id, ok: false }));
       assert.strictEqual(
-        yield* LatchRevocation.revokeThread({ path: refusing.path, configured: true }, threadId, 0),
+        yield* LatchRevocation.revokeThread(
+          [{ path: refusing.path, ownedBySelf: false }],
+          threadId,
+          0,
+        ),
         "refused",
       );
       const closing = yield* fakeLatchd(() => null);
       assert.strictEqual(
-        yield* LatchRevocation.revokeThread({ path: closing.path, configured: true }, threadId, 0),
+        yield* LatchRevocation.revokeThread(
+          [{ path: closing.path, ownedBySelf: false }],
+          threadId,
+          0,
+        ),
         "unreachable",
       );
       assert.strictEqual(
         yield* LatchRevocation.revokeThread(
-          { path: NodePath.join(closing.dir, "missing.sock"), configured: true },
+          [{ path: NodePath.join(closing.dir, "missing.sock"), ownedBySelf: false }],
           threadId,
           0,
         ),
@@ -136,10 +172,76 @@ describe("revokeThread", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("uses a default path only when it is this user's own socket", () =>
+  it.effect("gives up on a reply longer than the cap", () =>
+    Effect.gen(function* () {
+      const latchd = yield* fakeLatchd(() => `${"x".repeat(65537)}\n`);
+      assert.strictEqual(
+        yield* LatchRevocation.revokeThread(
+          [{ path: latchd.path, ownedBySelf: false }],
+          threadId,
+          0,
+        ),
+        "unreachable",
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("uses a configured or shared socket another uid owns", () =>
     Effect.gen(function* () {
       const latchd = yield* fakeLatchd();
-      const socket = { path: latchd.path, configured: false };
+      const uid = NodeOS.userInfo().uid;
+      assert.strictEqual(
+        yield* LatchRevocation.revokeThread(
+          [{ path: latchd.path, ownedBySelf: false }],
+          threadId,
+          uid + 1,
+        ),
+        "revoked",
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("skips a link to a socket and a socket every user can write", () =>
+    Effect.gen(function* () {
+      const latchd = yield* fakeLatchd();
+      const link = NodePath.join(latchd.dir, "link.sock");
+      yield* Effect.promise(() => NodeFSP.symlink(latchd.path, link));
+      assert.strictEqual(
+        yield* LatchRevocation.revokeThread([{ path: link, ownedBySelf: false }], threadId, 0),
+        "unreachable",
+      );
+      yield* Effect.promise(() => NodeFSP.chmod(latchd.path, 0o777));
+      assert.strictEqual(
+        yield* LatchRevocation.revokeThread(
+          [{ path: latchd.path, ownedBySelf: false }],
+          threadId,
+          0,
+        ),
+        "unreachable",
+      );
+      assert.strictEqual(yield* Queue.size(latchd.received), 0);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("tries each socket in order and uses the first usable one", () =>
+    Effect.gen(function* () {
+      const latchd = yield* fakeLatchd();
+      const missing = { path: NodePath.join(latchd.dir, "missing.sock"), ownedBySelf: false };
+      assert.strictEqual(
+        yield* LatchRevocation.revokeThread(
+          [missing, { path: latchd.path, ownedBySelf: false }],
+          threadId,
+          0,
+        ),
+        "revoked",
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("uses a per-user default only when it is this user's own socket", () =>
+    Effect.gen(function* () {
+      const latchd = yield* fakeLatchd();
+      const socket = [{ path: latchd.path, ownedBySelf: true }];
       const uid = NodeOS.userInfo().uid;
       assert.strictEqual(
         yield* LatchRevocation.revokeThread(socket, threadId, uid + 1),
@@ -175,7 +277,7 @@ describe("LatchRevocation", () => {
       } as unknown as Orchestrator.OrchestratorV2["Service"];
       const service = yield* LatchRevocation.make.pipe(
         Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
-        Effect.provideService(HostProcess.Environment, { LATCH_ADMIN_SOCKET: latchd.path }),
+        Effect.provideService(HostProcess.Environment, { LATCH_AGENT_SOCKET: latchd.path }),
       );
       yield* service.start();
       const revoked = new Set<unknown>();

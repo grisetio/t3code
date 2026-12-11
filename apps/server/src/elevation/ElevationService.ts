@@ -136,6 +136,7 @@ const MACHINE_SERIES_WINDOW_MS = 5 * 60_000;
 const NO_HELPER_MESSAGE = "This build of T3 Code doesn't include the device approval helper.";
 
 export interface ElevationOptions {
+  /** The user whose enrolled keys approve: `T3_ELEVATION_KEY_USER`, else the server's own user. */
   readonly user: string;
   readonly socketPath: string;
   readonly hostPaths: HostPaths;
@@ -153,7 +154,12 @@ export interface ElevationOptions {
   readonly processStartTime?: (pid: number) => number | null;
   /** The PAM module runs inside setuid sudo, so its connection comes from root. */
   readonly trustedPeerUid: number;
-  /** The connecting uid: root for the PAM module, this user for latchd; null when unknown. */
+  /**
+   * `T3_ELEVATION_CAPABILITY_PEER_UIDS`: the uids latchd runs as, when they aren't the server's.
+   * Null means latchd shares the server's uid; once set, the server's own uid can't ask.
+   */
+  readonly capabilityPeerUids: ReadonlyArray<number> | null;
+  /** The connecting uid: root for the PAM module, latchd's for a capability; null when unknown. */
   readonly peerUid: (socket: NodeNet.Socket) => number | null;
   readonly peerCredentialsSupported: () => boolean;
   /** The weaker check used when peer credentials can't be read. */
@@ -883,6 +889,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     });
   });
 
+  const capabilityPeers = options.capabilityPeerUids ?? [uid];
   const startListener = Effect.fn("ElevationService.startListener")(function* (scope: Scope.Scope) {
     const directory = NodePath.dirname(options.socketPath);
     const io = <A>(f: () => Promise<A>) =>
@@ -905,12 +912,14 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     let open = 0;
     const server = NodeNet.createServer((socket) => {
       socket.on("error", () => {});
-      // Without peer credentials, the hello gets the weaker plausibility check instead. latchd
-      // runs as this user, so its connections come from this uid rather than root.
+      // Without peer credentials, the hello gets the weaker plausibility check instead. Besides
+      // root, only latchd's uid may connect, and handleConnection takes a hello only from root.
       const peer = options.peerCredentialsSupported() ? options.peerUid(socket) : null;
       if (
         open >= MAX_CONNECTIONS ||
-        (options.peerCredentialsSupported() && peer !== options.trustedPeerUid && peer !== uid)
+        (options.peerCredentialsSupported() &&
+          peer !== options.trustedPeerUid &&
+          (peer === null || !capabilityPeers.includes(peer)))
       ) {
         socket.destroy();
         return;
@@ -940,7 +949,9 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       server.listen(options.socketPath, () => resume(Effect.void));
       return Effect.sync(() => server.off("error", onError));
     });
-    yield* io(() => NodeFSP.chmod(options.socketPath, 0o600));
+    // A latchd under another uid reaches the socket through its group.
+    const crossUid = capabilityPeers.some((peer) => peer !== uid);
+    yield* io(() => NodeFSP.chmod(options.socketPath, crossUid ? 0o660 : 0o600));
   });
 
   // The listener runs only while the installed config points at this server,
@@ -1525,6 +1536,31 @@ export function elevationSudoPath(
   return "/usr/bin/sudo";
 }
 
+/** `T3_ELEVATION_KEY_USER`, for a server running under another account than the keys' owner. */
+export function elevationKeyUser(input: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly username: string;
+}): string {
+  return input.env.T3_ELEVATION_KEY_USER?.trim() || input.username;
+}
+
+/**
+ * `T3_ELEVATION_CAPABILITY_PEER_UIDS`, comma-separated. Null when unset; a set value with no valid
+ * uid admits only root, so a typo can't fall back to trusting the server's own uid.
+ */
+export function elevationCapabilityPeerUids(
+  env: Readonly<Record<string, string | undefined>>,
+): ReadonlyArray<number> | null {
+  const value = env.T3_ELEVATION_CAPABILITY_PEER_UIDS?.trim();
+  if (!value) return null;
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => /^\d+$/.test(entry))
+    .map(Number)
+    .filter(Number.isSafeInteger);
+}
+
 export const layer = Layer.effect(
   ElevationService,
   Effect.gen(function* () {
@@ -1534,7 +1570,7 @@ export const layer = Layer.effect(
     const packaged = typeof __T3CODE_BUILD_CHANNEL__ !== "undefined";
     const env = yield* HostProcess.Environment;
     return yield* make({
-      user: NodeOS.userInfo().username,
+      user: elevationKeyUser({ env, username: NodeOS.userInfo().username }),
       socketPath: NodePath.join(config.stateDir, "elevation.sock"),
       hostPaths: {
         etcDir: "/etc/t3-elevation",
@@ -1556,6 +1592,7 @@ export const layer = Layer.effect(
       server: () => ({ pid: process.pid, startTime: processStartTime(host, process.pid) }),
       processStartTime: (pid) => processStartTime(host, pid),
       trustedPeerUid: 0,
+      capabilityPeerUids: elevationCapabilityPeerUids(env),
       peerUid: (socket) => socketPeerUid(host, socket),
       peerCredentialsSupported: () => peerCredentialsSupported(host),
       plausiblePeer: (hello) =>

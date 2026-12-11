@@ -224,6 +224,7 @@ const writeScript = (path: string, text: string) =>
 
 const makeFixture = Effect.fn("test.makeFixture")(function* (options?: {
   readonly peerUid?: number;
+  readonly capabilityPeerUids?: ReadonlyArray<number>;
   readonly providerProcesses?: ReadonlyArray<ProviderProcess>;
   /** Set to run without peer credentials, as under Electron's Node. */
   readonly plausiblePeer?: (hello: { readonly chain: ReadonlyArray<{ pid: number }> }) => boolean;
@@ -335,6 +336,7 @@ esac
     devicesStatePath: NodePath.join(dir, "elevation-devices.json"),
     server: () => server,
     trustedPeerUid: 0,
+    capabilityPeerUids: options?.capabilityPeerUids ?? null,
     peerUid: () => (options?.plausiblePeer === undefined ? (options?.peerUid ?? 0) : null),
     peerCredentialsSupported: () => options?.plausiblePeer === undefined,
     plausiblePeer: options?.plausiblePeer ?? (() => true),
@@ -984,6 +986,51 @@ describe("ElevationService capability relay", () => {
       assert.isNull(yield* module.receive);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+
+  it.effect("keeps the socket to this user while latchd shares its uid", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({ peerUid: ownUid });
+      const stat = yield* Effect.promise(() => NodeFSP.stat(fixture.socketPath));
+      assert.strictEqual(stat.mode & 0o777, 0o600);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  const brokerUid = ownUid + 1000;
+
+  it.effect("relays a capability from latchd's configured uid through a group socket", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: brokerUid, capabilityPeerUids: [brokerUid] });
+      const stat = yield* Effect.promise(() => NodeFSP.stat(fixture.socketPath));
+      assert.strictEqual(stat.mode & 0o777, 0o660);
+      const { request } = yield* openCapability(fixture);
+      assert.strictEqual(request.threadId, threadId);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("drops the server's own uid once latchd's uid is configured", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: ownUid, capabilityPeerUids: [brokerUid] });
+      const agent = yield* connectModule(fixture.socketPath);
+      yield* agent.send({ type: "request", payload: capabilityPayload() });
+      assert.isNull(yield* agent.receive);
+      const pending = (yield* Stream.runHead(fixture.service.pendingRequests)).pipe(
+        Option.getOrThrow,
+      );
+      assert.deepStrictEqual(pending.requests, []);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("never takes a sudo hello from latchd's configured uid", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const fixture = yield* makeFixture({ peerUid: brokerUid, capabilityPeerUids: [brokerUid] });
+      const module = yield* connectModule(fixture.socketPath);
+      yield* module.send(hello(agentChain));
+      assert.isNull(yield* module.receive);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
 });
 
 describe("ElevationService helper", () => {
@@ -1592,6 +1639,44 @@ describe("elevationAttestation", () => {
         packaged: true,
       }),
       "dev",
+    );
+  });
+});
+
+describe("elevationKeyUser", () => {
+  it("names the enrolled keys' owner from the environment, else the server's user", () => {
+    assert.strictEqual(
+      ElevationService.elevationKeyUser({
+        env: { T3_ELEVATION_KEY_USER: " kgriset " },
+        username: "agent",
+      }),
+      "kgriset",
+    );
+    assert.strictEqual(
+      ElevationService.elevationKeyUser({ env: { T3_ELEVATION_KEY_USER: " " }, username: "agent" }),
+      "agent",
+    );
+    assert.strictEqual(ElevationService.elevationKeyUser({ env: {}, username: "agent" }), "agent");
+  });
+});
+
+describe("elevationCapabilityPeerUids", () => {
+  it("reads latchd's uids, and admits only root when none of them parse", () => {
+    assert.isNull(ElevationService.elevationCapabilityPeerUids({}));
+    assert.isNull(
+      ElevationService.elevationCapabilityPeerUids({ T3_ELEVATION_CAPABILITY_PEER_UIDS: " " }),
+    );
+    assert.deepStrictEqual(
+      ElevationService.elevationCapabilityPeerUids({
+        T3_ELEVATION_CAPABILITY_PEER_UIDS: "990, 991",
+      }),
+      [990, 991],
+    );
+    assert.deepStrictEqual(
+      ElevationService.elevationCapabilityPeerUids({
+        T3_ELEVATION_CAPABILITY_PEER_UIDS: "latch,-1",
+      }),
+      [],
     );
   });
 });
