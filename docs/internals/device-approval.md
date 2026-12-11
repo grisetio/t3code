@@ -414,6 +414,15 @@ rule) with these keys:
   sudo|capability` (default `sudo`), and the Android module's `sign` takes an
   optional trailing `"capability"`. An older native signer rejects the extra
   argument, so it fails closed instead of signing a lease as a sudo.
+- When a thread settles, is archived or is deleted, the server asks latchd to
+  revoke its leases with one unsigned line on latch's admin socket,
+  `{"v":1,"id","op":"revoke_thread","thread_id"}`, and reads one reply,
+  `{"v":1,"id","ok":true}` on success (`LatchRevocation.ts`). Only a signature
+  can widen a lease and anyone may narrow one, so this is best effort: it
+  never holds the thread up, and a missing latchd or a refusal only logs. The
+  socket is `LATCH_ADMIN_SOCKET`, else `~/Library/Caches/latch/admin.sock` on
+  macOS or `$XDG_RUNTIME_DIR/latch/admin.sock` on Linux; a default path is used
+  only when it is a socket owned by the server's uid.
 
 Vectors:
 [`packages/contracts/test-vectors/capability-approval.json`](../../packages/contracts/test-vectors/capability-approval.json),
