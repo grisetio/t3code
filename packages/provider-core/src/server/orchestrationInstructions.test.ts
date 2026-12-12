@@ -179,4 +179,15 @@ describe("T3 orchestration instructions with device approval", () => {
       "Install it.",
     );
   });
+
+  it("tell subagents only the top-level thread is user-facing and keep sections under 4,000 bytes", () => {
+    const sections = t3CodeOrchestrationSections(true, true);
+    assert.include(
+      sections[0],
+      "Only the top-level thread is user-facing: never call `html_render` (return file paths or data to your parent).",
+    );
+    for (const section of sections) {
+      assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+    }
+  });
 });
