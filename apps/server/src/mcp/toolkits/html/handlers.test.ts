@@ -1,5 +1,5 @@
 import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import { McpSchema } from "effect/ai";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -45,8 +45,12 @@ describe("HtmlRenderToolkit subagent guard", () => {
       assert.isDefined(renderEnabled);
       assert.isDefined(previewEnabled);
 
-      const check = (fn: () => boolean, scope: McpInvocationContext.McpInvocationScope) =>
-        Effect.sync(fn).pipe(
+      const client = { protocolVersion: "2025-06-18", capabilities: {} };
+      const check = (
+        fn: (profile: typeof client) => boolean,
+        scope: McpInvocationContext.McpInvocationScope,
+      ) =>
+        Effect.sync(() => fn(client)).pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         );
 
@@ -72,33 +76,35 @@ describe("HtmlRenderToolkit subagent guard", () => {
             }),
         });
         const baseLayer = Layer.mergeAll(liveThreadsLayer, htmlRenderLayer);
-        const toolkit = yield* HtmlRenderToolkit.pipe(
-          Effect.provide(
-            McpToolAccess.HandlersLayer.layer(HtmlHandlers.layerRender).pipe(
-              Layer.provide(baseLayer),
-            ),
-          ),
-        );
-        const runRender = (scope: McpInvocationContext.McpInvocationScope) =>
-          toolkit.handle("html_render", { html: "<p>hi</p>", title: "Chart", height: 320 }).pipe(
-            Stream.unwrap,
-            Stream.runCollect,
-            Effect.map((results) => results.at(-1)!),
-            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        yield* Effect.gen(function* () {
+          const toolkit = yield* HtmlRenderToolkit.pipe(
+            Effect.provide(McpToolAccess.HandlersLayer.layer(HtmlHandlers.layerRender)),
           );
+          const runRender = (scope: McpInvocationContext.McpInvocationScope) =>
+            toolkit.handle("html_render", { html: "<p>hi</p>", title: "Chart", height: 320 }).pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((results) => results.at(-1)!),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            );
 
-        const childResult = yield* runRender(makeScope(threadCaller(true)));
-        assert.isTrue(childResult.isFailure);
-        assert.equal(childResult.result.code, "invalid_request");
-        assert.include(childResult.result.message, "not user-facing");
-        assert.equal(published, 0);
+          const childResult = yield* runRender(makeScope(threadCaller(true)));
+          expect(childResult).toMatchObject({
+            isFailure: true,
+            result: {
+              code: "invalid_request",
+              message: expect.stringContaining("not user-facing"),
+            },
+          });
+          assert.equal(published, 0);
 
-        const topResult = yield* runRender(makeScope(threadCaller(false)));
-        assert.isFalse(topResult.isFailure);
-        if (!topResult.isFailure) {
-          assert.equal(topResult.result.htmlRender.attachmentId, "att:1");
-        }
-        assert.equal(published, 1);
+          const topResult = yield* runRender(makeScope(threadCaller(false)));
+          expect(topResult).toMatchObject({
+            isFailure: false,
+            result: { htmlRender: { attachmentId: "att:1" } },
+          });
+          assert.equal(published, 1);
+        }).pipe(Effect.provide(baseLayer));
       }),
   );
 });
