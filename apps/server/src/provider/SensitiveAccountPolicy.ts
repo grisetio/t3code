@@ -5,6 +5,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -95,42 +96,78 @@ export const make = Effect.fn("SensitiveAccountPolicy.make")(function* (
   // passes its lock to the forks and delegated tasks started from it, which carry its context.
   // A turn the user sends from a client on another instance hands the thread off and releases
   // it until it runs on a sensitive instance again.
-  const lockedThreads = (ids: ReadonlyArray<string>) => sql`
-    WITH RECURSIVE used AS (
-      SELECT thread_id, provider_instance_id AS instance_id, 0 AS ordinal
-      FROM orchestration_v2_projection_threads
-      WHERE ${sql.in("provider_instance_id", ids)}
-      UNION
-      SELECT thread_id, provider_instance_id AS instance_id, ordinal
-      FROM orchestration_v2_projection_runs
-      WHERE ${sql.in("provider_instance_id", ids)}
-    ),
-    handoff AS (
-      SELECT run.thread_id, MAX(run.ordinal) AS ordinal
-      FROM orchestration_v2_projection_runs run
-      JOIN orchestration_v2_projection_messages message
-        ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
-      WHERE run.provider_instance_id IS NOT NULL
-        AND NOT ${sql.in("run.provider_instance_id", ids)}
-        AND json_extract(message.payload_json, '$.createdBy') = 'user'
-        AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
-      GROUP BY run.thread_id
-    ),
-    locked AS (
-      SELECT used.thread_id, used.instance_id FROM used
+  const locksForThreads = (
+    ids: ReadonlyArray<string>,
+    candidateThreadIds: ReadonlyArray<string>,
+  ) => {
+    if (ids.length === 0 || candidateThreadIds.length === 0) {
+      return Effect.succeed(EMPTY_LOCK);
+    }
+    const candidateIdsJson = JSON.stringify(candidateThreadIds);
+    return sql<{ readonly instanceId: string }>`
+      WITH RECURSIVE lineage(thread_id) AS (
+        SELECT value AS thread_id
+        FROM json_each(${candidateIdsJson})
+        UNION
+        SELECT json_extract(t.payload_json, '$.lineage.parentThreadId')
+        FROM lineage
+        JOIN orchestration_v2_projection_threads t
+          ON t.thread_id = lineage.thread_id
+        WHERE json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+      ),
+      used AS (
+        SELECT thread_id, provider_instance_id AS instance_id, 0 AS ordinal
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id IN (SELECT thread_id FROM lineage)
+          AND ${sql.in("provider_instance_id", ids)}
+        UNION
+        SELECT thread_id, provider_instance_id AS instance_id, ordinal
+        FROM orchestration_v2_projection_runs
+        WHERE thread_id IN (SELECT thread_id FROM lineage)
+          AND ${sql.in("provider_instance_id", ids)}
+      ),
+      handoff AS (
+        SELECT run.thread_id, MAX(run.ordinal) AS ordinal
+        FROM orchestration_v2_projection_runs run
+        JOIN orchestration_v2_projection_messages message
+          ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+        WHERE run.thread_id IN (SELECT thread_id FROM lineage)
+          AND run.provider_instance_id IS NOT NULL
+          AND NOT ${sql.in("run.provider_instance_id", ids)}
+          AND json_extract(message.payload_json, '$.createdBy') = 'user'
+          AND json_extract(message.payload_json, '$.creationSource') IN ('web', 'mobile')
+        GROUP BY run.thread_id
+      ),
+      active_lineage(thread_id) AS (
+        SELECT value AS thread_id
+        FROM json_each(${candidateIdsJson})
+        UNION
+        SELECT json_extract(t.payload_json, '$.lineage.parentThreadId')
+        FROM active_lineage child
+        JOIN orchestration_v2_projection_threads t
+          ON t.thread_id = child.thread_id
+        WHERE child.thread_id NOT IN (SELECT thread_id FROM handoff)
+          AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+      )
+      SELECT DISTINCT used.instance_id AS "instanceId"
+      FROM used
+      JOIN active_lineage ON active_lineage.thread_id = used.thread_id
       LEFT JOIN handoff ON handoff.thread_id = used.thread_id
       WHERE handoff.ordinal IS NULL OR used.ordinal > handoff.ordinal
-      UNION
-      SELECT child.thread_id, locked.instance_id
-      FROM orchestration_v2_projection_threads child
-      JOIN locked ON json_extract(child.payload_json, '$.lineage.parentThreadId') = locked.thread_id
-      WHERE child.thread_id NOT IN (SELECT thread_id FROM handoff)
-    )
-  `;
+    `.pipe(
+      Effect.map(
+        (rows) =>
+          new Set(rows.map((row) => row.instanceId as ProviderInstanceId)) as SensitiveAccountLock,
+      ),
+    );
+  };
 
   const isInside = (child: string, parent: string) => {
     const relative = path.relative(parent, child);
-    return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+    return (
+      relative === "" ||
+      (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`))
+    );
   };
 
   // A multi-repository thread's `worktreePath` is only the project folder inside its task folder;
@@ -149,43 +186,58 @@ export const make = Effect.fn("SensitiveAccountPolicy.make")(function* (
   const isInsideAny = (targets: ReadonlyArray<string>, worktreePath: string) =>
     targets.some((target) => isInside(target, path.resolve(worktreePath)));
 
+  const candidateThreadsForTargets = (targets: ReadonlyArray<string>) =>
+    sql<{
+      readonly threadId: string;
+      readonly instanceId: string | null;
+      readonly path: string | null;
+    }>`
+      SELECT thread_id AS "threadId",
+        provider_instance_id AS "instanceId",
+        json_extract(payload_json, '$.worktreePath') AS "path"
+      FROM orchestration_v2_projection_threads
+      WHERE json_extract(payload_json, '$.worktreePath') IS NOT NULL
+    `.pipe(
+      Effect.map((rows) =>
+        rows.filter(
+          (row) => row.path !== null && row.path !== "" && isInsideAny(targets, row.path),
+        ),
+      ),
+    );
+
   const lockForThread = Effect.fn("SensitiveAccountPolicy.lockForThread")(function* (
     threadId: ThreadId,
   ) {
     const ids = [...sensitiveInstanceIds];
     if (ids.length === 0) return EMPTY_LOCK;
-    const rows = yield* sql<{ readonly instanceId: string }>`
-      ${lockedThreads(ids)}
-      SELECT DISTINCT instance_id AS "instanceId" FROM locked WHERE thread_id = ${threadId}
-    `.pipe(
+    return yield* locksForThreads(ids, [threadId]).pipe(
+      NodeSqliteClient.readOnly,
       Effect.mapError(
         (cause) => new SensitiveAccountPolicyError({ operation: `thread ${threadId}`, cause }),
       ),
     );
-    return new Set(rows.map((row) => row.instanceId as ProviderInstanceId)) as SensitiveAccountLock;
   });
 
   const lockForPath = Effect.fn("SensitiveAccountPolicy.lockForPath")(function* (cwd: string) {
     const ids = [...sensitiveInstanceIds];
     if (ids.length === 0) return EMPTY_LOCK;
-    const rows = yield* sql<{ readonly instanceId: string; readonly path: string | null }>`
-      ${lockedThreads(ids)}
-      SELECT DISTINCT locked.instance_id AS "instanceId",
-        json_extract(t.payload_json, '$.worktreePath') AS "path"
-      FROM locked JOIN orchestration_v2_projection_threads t ON t.thread_id = locked.thread_id
-    `.pipe(
-      Effect.mapError(
-        (cause) => new SensitiveAccountPolicyError({ operation: `path ${cwd}`, cause }),
-      ),
-    );
     const targets = yield* pathTargets(cwd);
-    const lock = new Set<ProviderInstanceId>();
-    for (const row of rows) {
-      if (row.path !== null && row.path !== "" && isInsideAny(targets, row.path)) {
-        lock.add(row.instanceId as ProviderInstanceId);
-      }
-    }
-    return lock as SensitiveAccountLock;
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const candidates = yield* candidateThreadsForTargets(targets);
+          return yield* locksForThreads(
+            ids,
+            candidates.map((row) => row.threadId),
+          );
+        }),
+      )
+      .pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          (cause) => new SensitiveAccountPolicyError({ operation: `path ${cwd}`, cause }),
+        ),
+      );
   });
 
   const textGenerationForThread = Effect.fn("SensitiveAccountPolicy.textGenerationForThread")(
@@ -195,6 +247,7 @@ export const make = Effect.fn("SensitiveAccountPolicy.make")(function* (
         SELECT provider_instance_id AS "instanceId"
         FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
       `.pipe(
+        NodeSqliteClient.readOnly,
         Effect.mapError(
           (cause) => new SensitiveAccountPolicyError({ operation: `thread ${threadId}`, cause }),
         ),
@@ -209,19 +262,12 @@ export const make = Effect.fn("SensitiveAccountPolicy.make")(function* (
   const textGenerationForPath = Effect.fn("SensitiveAccountPolicy.textGenerationForPath")(
     function* (cwd: string) {
       if (selfTextGenerationInstanceIds.size === 0) return EMPTY_LOCK;
-      const rows = yield* sql<{ readonly instanceId: string | null; readonly path: string | null }>`
-        SELECT provider_instance_id AS "instanceId",
-          json_extract(payload_json, '$.worktreePath') AS "path"
-        FROM orchestration_v2_projection_threads
-        WHERE json_extract(payload_json, '$.worktreePath') IS NOT NULL
-      `.pipe(
+      const targets = yield* pathTargets(cwd);
+      const owners = yield* candidateThreadsForTargets(targets).pipe(
+        NodeSqliteClient.readOnly,
         Effect.mapError(
           (cause) => new SensitiveAccountPolicyError({ operation: `path ${cwd}`, cause }),
         ),
-      );
-      const targets = yield* pathTargets(cwd);
-      const owners = rows.filter(
-        (row) => row.path !== null && row.path !== "" && isInsideAny(targets, row.path),
       );
       // A worktree shared with a thread on another instance keeps the configured model.
       if (

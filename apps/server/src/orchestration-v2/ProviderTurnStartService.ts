@@ -1495,15 +1495,14 @@ export const layer: Layer.Layer<
         sourceOrdinalWithinScope,
       });
       const brokenNativeThread = providerThread.status === "error";
-      // Opened without the broken native id, a session that was not live starts fresh.
-      const opensFreshSession =
-        brokenNativeThread &&
-        providerThread.nativeThreadRef !== null &&
-        !(yield* providerSessions.isLive(providerSessionId));
+      // Holds the session busy for this run's turn until the start's scope closes, so idle
+      // release cannot take it during resume, handoffs, the baseline or the turn's acceptance.
       const sessionResult = yield* Effect.result(
-        providerSessions.open({
+        providerSessions.openForTurnStart({
           threadId: projection.thread.id,
           providerSessionId,
+          providerThreadId: providerThread.id,
+          runOrdinal: run.ordinal,
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
           expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
@@ -1539,7 +1538,12 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const session = sessionResult.success;
+      const session = sessionResult.success.runtime;
+      // Opened without the broken native id, a session this start opened begins fresh.
+      const opensFreshSession =
+        brokenNativeThread &&
+        providerThread.nativeThreadRef !== null &&
+        sessionResult.success.openedFresh;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
@@ -3258,14 +3262,7 @@ export const layer: Layer.Layer<
         providerThread: runningProviderThread,
         attempt: runningAttempt,
         attemptId: attempt.id,
-        baseline: providerSessions.holdForTurnStart(
-          {
-            providerSessionId,
-            providerThreadId: runningProviderThread.id,
-            runOrdinal: runningRun.ordinal,
-          },
-          baseline,
-        ),
+        baseline,
         recoverLostNativeSession,
         loadInheritedBackgroundTurnItems: runControls.loadInheritedBackgroundTurnItems,
         relatedThreadIds: routableSubagents.flatMap((subagent) =>
@@ -3371,6 +3368,9 @@ export const layer: Layer.Layer<
             );
           }
         }).pipe(
+          // Closes the turn's session hold once its run execution ends, after the provider
+          // accepted the turn or the start gave up.
+          Effect.scoped,
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>

@@ -23,9 +23,11 @@ const insertProject = (projectId: string, workspaceRoot: string) =>
 const insertThread = (input: {
   readonly threadId: string;
   readonly projectId: string;
-  readonly instanceId: string;
+  readonly instanceId: string | null;
   readonly worktreePath?: string;
   readonly parentThreadId?: string;
+  readonly deletedAt?: string;
+  readonly archivedAt?: string;
   readonly runInstanceIds?: ReadonlyArray<
     | string
     | { readonly instanceId: string; readonly createdBy: string; readonly creationSource: string }
@@ -42,10 +44,11 @@ const insertThread = (input: {
     yield* sql`
       INSERT INTO orchestration_v2_projection_threads (
         thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-        created_at, updated_at, payload_json, provider_instance_id
+        created_at, updated_at, archived_at, deleted_at, payload_json, provider_instance_id
       ) VALUES (
         ${input.threadId}, ${input.projectId}, 'thread', 'claudeAgent', 'full-access', 'default',
-        '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', ${payload}, ${input.instanceId}
+        '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', ${input.archivedAt ?? null},
+        ${input.deletedAt ?? null}, ${payload}, ${input.instanceId}
       )
     `;
     for (const [index, run] of (input.runInstanceIds ?? []).entries()) {
@@ -320,6 +323,348 @@ it.layer(layerTest)("SensitiveAccountPolicy", (it) => {
         );
         assert.deepStrictEqual([...(yield* policy.textGenerationForPath(sharedTree))], []);
         assert.deepStrictEqual([...(yield* policy.textGenerationForPath(root))], []);
+      }),
+  );
+
+  it.effect(
+    "propagates multi-hop ancestry, deleted ancestors, and multiple sensitive instances independently",
+    () =>
+      Effect.gen(function* () {
+        yield* insertProject("ancestry-project", "/ancestry-project");
+        yield* insertThread({
+          threadId: "deleted-grandparent",
+          projectId: "ancestry-project",
+          instanceId: "claudeAgent",
+          deletedAt: "2026-01-01T00:00:00Z",
+          archivedAt: "2026-01-01T00:00:00Z",
+          runInstanceIds: ["claudeWorkA"],
+        });
+        yield* insertThread({
+          threadId: "multi-parent",
+          projectId: "ancestry-project",
+          instanceId: "claudeAgent",
+          parentThreadId: "deleted-grandparent",
+          runInstanceIds: ["claudeWorkB"],
+        });
+        yield* insertThread({
+          threadId: "multi-child",
+          projectId: "ancestry-project",
+          instanceId: "claudeAgent",
+          parentThreadId: "multi-parent",
+        });
+        yield* insertThread({
+          threadId: "plain-parent",
+          projectId: "ancestry-project",
+          instanceId: "claudeAgent",
+          parentThreadId: "deleted-grandparent",
+        });
+        yield* insertThread({
+          threadId: "grandchild-of-deleted",
+          projectId: "ancestry-project",
+          instanceId: "claudeAgent",
+          parentThreadId: "plain-parent",
+        });
+
+        const policy = yield* SensitiveAccountPolicy.make(new Set(["claudeWorkA", "claudeWorkB"]));
+        const sortedLock = (threadId: string) =>
+          policy
+            .lockForThread(ThreadId.make(threadId))
+            .pipe(Effect.map((lock) => [...lock].toSorted()));
+
+        assert.deepStrictEqual(yield* sortedLock("deleted-grandparent"), ["claudeWorkA"]);
+        assert.deepStrictEqual(yield* sortedLock("multi-parent"), ["claudeWorkA", "claudeWorkB"]);
+        assert.deepStrictEqual(yield* sortedLock("multi-child"), ["claudeWorkA", "claudeWorkB"]);
+        assert.deepStrictEqual(yield* sortedLock("grandchild-of-deleted"), ["claudeWorkA"]);
+      }),
+  );
+
+  it.effect("terminates cleanly on cyclic parentThreadId references", () =>
+    Effect.gen(function* () {
+      yield* insertProject("cycle-project", "/cycle-project");
+      yield* insertThread({
+        threadId: "cycle-a",
+        projectId: "cycle-project",
+        instanceId: "claudeAgent",
+        parentThreadId: "cycle-b",
+      });
+      yield* insertThread({
+        threadId: "cycle-b",
+        projectId: "cycle-project",
+        instanceId: "claudeAgent",
+        parentThreadId: "cycle-a",
+        runInstanceIds: ["claudeWork"],
+      });
+      yield* insertThread({
+        threadId: "self-cycle",
+        projectId: "cycle-project",
+        instanceId: "claudeAgent",
+        parentThreadId: "self-cycle",
+      });
+
+      const policy = yield* SensitiveAccountPolicy.make(new Set(["claudeWork"]));
+      assert.deepStrictEqual(
+        [...(yield* policy.lockForThread(ThreadId.make("cycle-a")))],
+        ["claudeWork"],
+      );
+      assert.deepStrictEqual(
+        [...(yield* policy.lockForThread(ThreadId.make("cycle-b")))],
+        ["claudeWork"],
+      );
+      assert.deepStrictEqual([...(yield* policy.lockForThread(ThreadId.make("self-cycle")))], []);
+    }),
+  );
+
+  it.effect(
+    "inherits lock from a missing parent thread row whose run used a sensitive instance",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* insertProject("missing-parent-project", "/missing-parent-project");
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_runs (
+          run_id, thread_id, ordinal, provider, status, requested_at, payload_json, provider_instance_id
+        ) VALUES (
+          'missing-parent-run-1', 'missing-parent', 1, 'claudeAgent', 'completed',
+          '1970-01-01T00:00:00Z', '{}', 'claudeWork'
+        )
+      `;
+        yield* insertThread({
+          threadId: "orphan-child",
+          projectId: "missing-parent-project",
+          instanceId: "claudeAgent",
+          parentThreadId: "missing-parent",
+        });
+        yield* insertThread({
+          threadId: "orphan-child-handed-off",
+          projectId: "missing-parent-project",
+          instanceId: "claudeAgent",
+          parentThreadId: "missing-parent",
+          runInstanceIds: [fromApp("claudeAgent")],
+        });
+
+        const policy = yield* SensitiveAccountPolicy.make(new Set(["claudeWork"]));
+        assert.deepStrictEqual(
+          [...(yield* policy.lockForThread(ThreadId.make("orphan-child")))],
+          ["claudeWork"],
+        );
+        assert.deepStrictEqual(
+          [...(yield* policy.lockForThread(ThreadId.make("orphan-child-handed-off")))],
+          [],
+        );
+      }),
+  );
+
+  it.effect(
+    "suppresses parent lock after a child handoff while re-locking on a subsequent sensitive run",
+    () =>
+      Effect.gen(function* () {
+        yield* insertProject("relock-project", "/relock-project");
+        yield* insertThread({
+          threadId: "relock-parent",
+          projectId: "relock-project",
+          instanceId: "claudeWorkA",
+          runInstanceIds: ["claudeWorkA"],
+        });
+        yield* insertThread({
+          threadId: "relock-child",
+          projectId: "relock-project",
+          instanceId: "claudeWorkB",
+          parentThreadId: "relock-parent",
+          runInstanceIds: [
+            { instanceId: "claudeAgent", createdBy: "user", creationSource: "web" },
+            "claudeWorkB",
+          ],
+        });
+        yield* insertThread({
+          threadId: "relock-grandchild",
+          projectId: "relock-project",
+          instanceId: "claudeAgent",
+          parentThreadId: "relock-child",
+        });
+
+        const policy = yield* SensitiveAccountPolicy.make(new Set(["claudeWorkA", "claudeWorkB"]));
+        assert.deepStrictEqual(
+          [...(yield* policy.lockForThread(ThreadId.make("relock-parent")))],
+          ["claudeWorkA"],
+        );
+        assert.deepStrictEqual(
+          [...(yield* policy.lockForThread(ThreadId.make("relock-child")))],
+          ["claudeWorkB"],
+        );
+        assert.deepStrictEqual(
+          [...(yield* policy.lockForThread(ThreadId.make("relock-grandchild")))],
+          ["claudeWorkB"],
+        );
+      }),
+  );
+
+  it.effect(
+    "resolves lockForPath across multiple threads in a worktree or task folder and inside ..cache directories",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const sql = yield* SqlClient.SqlClient;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const worktree = path.join(root, "worktrees", "shared-work");
+        const dotDotCache = path.join(worktree, "..cache", "nested");
+        const siblingOutside = path.join(root, "worktrees", "shared-work-other");
+        const taskRoot = path.join(root, "worktrees", "multi-task");
+        const taskProject = path.join(taskRoot, "app");
+        const taskSibling = path.join(taskRoot, "lib");
+        for (const dir of [dotDotCache, siblingOutside, taskProject, taskSibling]) {
+          yield* fs.makeDirectory(dir, { recursive: true });
+        }
+        yield* (yield* TaskFolderStore.TaskFolderStore).put({
+          root: taskRoot,
+          projectId: ProjectId.make("path-multi-project"),
+          projectRoot: path.join(root, "projects", "app"),
+          anchor: path.join(root, "projects"),
+          projectPath: taskProject,
+          projectIsWorktree: true,
+          repositories: [
+            {
+              repositoryPath: path.join(root, "projects", "lib"),
+              worktreePath: taskSibling,
+              name: "lib",
+            },
+          ],
+        });
+
+        yield* insertProject("path-multi-project", path.join(root, "projects", "app"));
+        yield* insertThread({
+          threadId: "wt-ancestor-a",
+          projectId: "path-multi-project",
+          instanceId: "claudeWorkA",
+          runInstanceIds: ["claudeWorkA"],
+        });
+        yield* insertThread({
+          threadId: "wt-thread-a",
+          projectId: "path-multi-project",
+          instanceId: "claudeAgent",
+          worktreePath: worktree,
+          parentThreadId: "wt-ancestor-a",
+        });
+        yield* insertThread({
+          threadId: "wt-thread-b",
+          projectId: "path-multi-project",
+          instanceId: "claudeAgent",
+          worktreePath: worktree,
+          runInstanceIds: ["claudeWorkB"],
+        });
+        yield* insertThread({
+          threadId: "wt-thread-released",
+          projectId: "path-multi-project",
+          instanceId: "claudeAgent",
+          worktreePath: worktree,
+          runInstanceIds: ["claudeWorkA", fromApp("claudeAgent")],
+        });
+        yield* insertThread({
+          threadId: "task-thread-a",
+          projectId: "path-multi-project",
+          instanceId: "claudeWorkA",
+          worktreePath: taskProject,
+        });
+        yield* insertThread({
+          threadId: "task-thread-b",
+          projectId: "path-multi-project",
+          instanceId: "claudeWorkB",
+          worktreePath: taskProject,
+        });
+
+        const policy = yield* SensitiveAccountPolicy.make(new Set(["claudeWorkA", "claudeWorkB"]));
+        const sortedPathLock = (cwd: string) =>
+          policy.lockForPath(cwd).pipe(Effect.map((lock) => [...lock].toSorted()));
+
+        assert.deepStrictEqual(yield* sortedPathLock(worktree), ["claudeWorkA", "claudeWorkB"]);
+        assert.deepStrictEqual(yield* sortedPathLock(path.join(worktree, "..cache")), [
+          "claudeWorkA",
+          "claudeWorkB",
+        ]);
+        assert.deepStrictEqual(yield* sortedPathLock(dotDotCache), ["claudeWorkA", "claudeWorkB"]);
+        assert.deepStrictEqual(yield* sortedPathLock(path.dirname(worktree)), []);
+        assert.deepStrictEqual(yield* sortedPathLock(siblingOutside), []);
+        assert.deepStrictEqual(yield* sortedPathLock(taskSibling), ["claudeWorkA", "claudeWorkB"]);
+
+        // Calling lockForPath inside an outer write transaction sees uncommitted rows.
+        const innerLock = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* insertThread({
+              threadId: "tx-thread",
+              projectId: "path-multi-project",
+              instanceId: "claudeWorkA",
+              worktreePath: siblingOutside,
+            });
+            return yield* sortedPathLock(siblingOutside);
+          }),
+        );
+        assert.deepStrictEqual(innerLock, ["claudeWorkA"]);
+      }),
+  );
+
+  it.effect(
+    "returns empty from textGenerationForPath when a worktree is shared with a null-instance or non-self thread",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const sharedWithNull = path.join(root, "worktrees", "shared-null");
+        const sharedWithNonSelf = path.join(root, "worktrees", "shared-non-self");
+        const allSelf = path.join(root, "worktrees", "all-self");
+        const allSelfDotDotCache = path.join(allSelf, "..cache");
+        for (const dir of [sharedWithNull, sharedWithNonSelf, allSelfDotDotCache]) {
+          yield* fs.makeDirectory(dir, { recursive: true });
+        }
+
+        yield* insertProject("tg-path-project", path.join(root, "tg-path-project"));
+        yield* insertThread({
+          threadId: "tg-self-1",
+          projectId: "tg-path-project",
+          instanceId: "claudeLocalA",
+          worktreePath: sharedWithNull,
+        });
+        yield* insertThread({
+          threadId: "tg-null-1",
+          projectId: "tg-path-project",
+          instanceId: null,
+          worktreePath: sharedWithNull,
+        });
+        yield* insertThread({
+          threadId: "tg-self-2",
+          projectId: "tg-path-project",
+          instanceId: "claudeLocalA",
+          worktreePath: sharedWithNonSelf,
+        });
+        yield* insertThread({
+          threadId: "tg-non-self-2",
+          projectId: "tg-path-project",
+          instanceId: "claudeAgent",
+          worktreePath: sharedWithNonSelf,
+        });
+        yield* insertThread({
+          threadId: "tg-self-a",
+          projectId: "tg-path-project",
+          instanceId: "claudeLocalA",
+          worktreePath: allSelf,
+        });
+        yield* insertThread({
+          threadId: "tg-self-b",
+          projectId: "tg-path-project",
+          instanceId: "claudeLocalB",
+          worktreePath: allSelf,
+        });
+
+        const policy = yield* SensitiveAccountPolicy.make(
+          new Set(),
+          new Set(["claudeLocalA", "claudeLocalB"]),
+        );
+        assert.deepStrictEqual([...(yield* policy.textGenerationForPath(sharedWithNull))], []);
+        assert.deepStrictEqual([...(yield* policy.textGenerationForPath(sharedWithNonSelf))], []);
+        assert.deepStrictEqual(
+          [...(yield* policy.textGenerationForPath(allSelfDotDotCache))].toSorted(),
+          ["claudeLocalA", "claudeLocalB"],
+        );
       }),
   );
 });
