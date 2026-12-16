@@ -166,6 +166,19 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       label: "environment-data:peer-links:pair-link",
       tag: WS_METHODS.peerLinksPairLink,
     }),
+    /**
+     * Has a linked environment link back here with a code this environment mints. The new link
+     * lives on the linked environment, so its own list is the one refreshed.
+     */
+    linkBack: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:peer-links:link-back",
+      tag: WS_METHODS.peerLinksLinkBack,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input.environmentId]),
+      },
+      onSuccess: ({ input }, registry) => refreshLinks(registry, input.environmentId),
+    }),
     // An agent's link card. One answer per card at a time.
     answerRequest: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:answer-request",

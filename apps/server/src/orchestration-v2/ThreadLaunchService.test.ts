@@ -48,6 +48,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -292,6 +293,7 @@ function makeHarness(options: HarnessOptions = {}) {
         layerOrchestrator,
         layerExternalServices,
         layerLaunchThreads,
+        layerDatabase,
         layerReceipts,
         ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
         NodeServices.layer,
@@ -2784,7 +2786,7 @@ it.effect(
         const launched = yield* launches.launch({
           ...launchInput({
             command: `launch:${name}`,
-            thread: `thread:${name}`,
+            thread: `mcp:delegated:${name}`,
             message: "Start",
             workspace: { type: "worktree", baseRef: "main", branch: `feature/${name}` },
           }),
@@ -2805,6 +2807,12 @@ it.effect(
       assert.equal(yield* launch("limited-link", "full-access", "auto-accept-edits"), "skipped");
       assert.equal(harness.runSetup.mock.calls.length, 0);
 
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO delegated_ephemeral_checkouts
+      (id,caller_session_id,launch_key,project_id,repo_root,worktree_path,thread_id,mode,status,created_at,updated_at)
+      VALUES ('checkout','laptop','request','project','/repo','/worktrees/delegated','mcp:delegated:shipped','head','launching',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`;
+      assert.equal(yield* launch("shipped", "full-access", "full-access"), "skipped");
+      assert.equal(harness.runSetup.mock.calls.length, 0);
       yield* launch("full", "full-access", "full-access");
       assert.equal(harness.runSetup.mock.calls.length, 1);
     }).pipe(Effect.provide(harness.layer));

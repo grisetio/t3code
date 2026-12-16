@@ -25,12 +25,13 @@ import {
   type AuthMcpClientAccess,
   type EnvironmentId,
   type OrchestrationV2ProjectedTurnItem,
+  type PeerLinkRequestAnswerInput,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, LinkIcon, MinusIcon, XIcon } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import {
   useEnvironmentScope,
@@ -38,10 +39,18 @@ import {
   usePreparedConnection,
 } from "../../state/session";
 import { mintPairingCodeOn } from "../../state/peerPairingCode";
-import { peerLinkEnvironment, useLinkableMachines } from "../../state/peerLinks";
+import {
+  type LinkBackRequest,
+  peerLinkEnvironment,
+  useDirectLinkBack,
+  useLinkableMachines,
+  useOptionalLinkBack,
+} from "../../state/peerLinks";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+import { reportLinkBack } from "../settings/LinkedEnvironmentsSettings";
+import { AlsoLinkBack } from "../settings/LinkSeveralEnvironments";
 import { LinkAccessPicker } from "../settings/LinkAccessPicker";
 import {
   LinkAddressWarning,
@@ -59,6 +68,62 @@ import { WorkLogRow } from "./WorkLog";
 const picksMachine = (item: LinkRequestItem) =>
   item.environmentId === undefined && item.url === undefined;
 
+function useLinkRequestAnswer(environmentId: EnvironmentId, item: LinkRequestItem) {
+  const answer = useAtomCommand(peerLinkEnvironment.answerRequest, {
+    label: "answer link request",
+    // The failure cause holds the request, and with it the code.
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const createBack = useDirectLinkBack();
+  const pending = useRef<{
+    readonly request: LinkBackRequest;
+    readonly itemId: LinkRequestItem["id"];
+    readonly threadId: LinkRequestItem["threadId"];
+    readonly accepted: Promise<boolean>;
+  } | null>(null);
+
+  // The card can update before the RPC settles. A successful RPC can also record a failed link.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only the server's terminal card confirms which machine linked
+  useEffect(() => {
+    const attempt = pending.current;
+    if (attempt === null) return;
+    const { request } = attempt;
+    if (
+      attempt.itemId !== item.id ||
+      attempt.threadId !== item.threadId ||
+      request.source.environmentId !== environmentId
+    ) {
+      pending.current = null;
+      return;
+    }
+    if (item.linkStatus === "pending") return;
+    pending.current = null;
+    if (item.linkStatus !== "linked" || item.linkedEnvironmentId !== request.targetId) return;
+    void attempt.accepted.then(async (accepted) => {
+      if (!accepted) return;
+      const result = await createBack(request);
+      reportLinkBack(result, request.source.label, item.linkedLabel ?? request.targetId);
+    });
+  }, [environmentId, item, createBack]);
+
+  return (input: PeerLinkRequestAnswerInput, request: LinkBackRequest | null) => {
+    const result = answer({ environmentId, input });
+    pending.current =
+      request === null
+        ? null
+        : {
+            request,
+            itemId: item.id,
+            threadId: item.threadId,
+            accepted: result.then((response) => response._tag === "Success"),
+          };
+    return result;
+  };
+}
+
+type AnswerRequest = ReturnType<typeof useLinkRequestAnswer>;
+
 /**
  * Inline card for a link an agent asked the user to make. The user picks the
  * access in a dialog; the pairing code lives only in that dialog's state and
@@ -71,6 +136,7 @@ export function LinkRequestCard(props: {
 }) {
   const { item } = props;
   const messages = useMessages();
+  const answer = useLinkRequestAnswer(props.environmentId, item);
   const display = linkRequestDisplay(
     item,
     props.visibility,
@@ -94,10 +160,11 @@ export function LinkRequestCard(props: {
       />
     );
   }
-  return <PendingLinkRequest environmentId={props.environmentId} item={item} />;
+  return <PendingLinkRequest environmentId={props.environmentId} item={item} answer={answer} />;
 }
 
 function PendingLinkRequest(props: {
+  readonly answer: AnswerRequest;
   readonly environmentId: EnvironmentId;
   readonly item: LinkRequestItem;
 }) {
@@ -107,11 +174,6 @@ function PendingLinkRequest(props: {
   const [open, setOpen] = useState(false);
   const [declining, setDeclining] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const answer = useAtomCommand(peerLinkEnvironment.answerRequest, {
-    label: "decline link request",
-    reportFailure: false,
-    reportDefect: false,
-  });
   const canAnswer = useAtomValue(
     peerLinkEnvironment.answerRequest.permissionAtom(props.environmentId),
   );
@@ -122,9 +184,8 @@ function PendingLinkRequest(props: {
     if (input === null) return;
     setDeclining(true);
     setError(null);
-    const result = await answer({ environmentId: props.environmentId, input }).finally(() =>
-      setDeclining(false),
-    );
+    const result = await props.answer(input, null);
+    setDeclining(false);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       pipe(
         squashAtomCommandFailure(result),
@@ -173,6 +234,7 @@ function PendingLinkRequest(props: {
         </p>
       )}
       <LinkRequestDialog
+        answer={props.answer}
         environmentId={props.environmentId}
         item={item}
         open={open}
@@ -186,6 +248,7 @@ function PendingLinkRequest(props: {
 type LinkStep = "machine" | "access";
 
 function LinkRequestDialog(props: {
+  readonly answer: AnswerRequest;
   readonly environmentId: EnvironmentId;
   readonly item: LinkRequestItem;
   readonly open: boolean;
@@ -213,12 +276,6 @@ function LinkRequestDialog(props: {
   const [mintFailed, setMintFailed] = useState<ReadonlySet<EnvironmentId>>(new Set());
   // Enter then a click can both run before a re-render; this guard is synchronous.
   const inFlight = useRef(false);
-  const answer = useAtomCommand(peerLinkEnvironment.answerRequest, {
-    label: "answer link request",
-    // The failure cause holds the request, and with it the code; keep it out of the console.
-    reportFailure: false,
-    reportDefect: false,
-  });
   const selected = choice ?? linkRequestInitialMachine(item, machines);
   const target = linkRequestTarget(item, machines, selected, messages);
   const targetName =
@@ -268,9 +325,17 @@ function LinkRequestDialog(props: {
   const current: LinkStep = steps.includes(step) ? step : "access";
   const machineReady =
     target.kind !== "none" && (useExisting || !needsAddress || address.trim().length > 0);
-  const ready = machineReady && (useExisting || canMint || pairingCode.trim().length > 0);
+  const back = useOptionalLinkBack(
+    props.environmentId,
+    machine?.connected ? machine.environmentId : null,
+    access,
+    props.open && (current === "access" || useExisting),
+  );
+  const ready =
+    back.ready && machineReady && (useExisting || canMint || pairingCode.trim().length > 0);
 
   const reset = () => {
+    back.reset();
     setChoice(null);
     setAddress(item.url ?? "");
     setAccess(linkRequestDefaultAccess(item));
@@ -315,13 +380,12 @@ function LinkRequestDialog(props: {
   };
 
   const submit = async () => {
-    if (inFlight.current || target.kind === "none") return;
+    if (inFlight.current || !ready) return;
     inFlight.current = true;
     setBusy(true);
     setError(null);
     const input = await prepareAnswer();
-    const result =
-      input === null ? null : await answer({ environmentId: props.environmentId, input });
+    const result = input === null ? null : await props.answer(input, back.request);
     inFlight.current = false;
     setBusy(false);
     if (result === null) return;
@@ -391,6 +455,7 @@ function LinkRequestDialog(props: {
                     value={selected}
                     disabled={busy}
                     onChange={(next) => {
+                      if (next !== selected) back.reset();
                       setChoice(next);
                       setError(null);
                     }}
@@ -496,6 +561,16 @@ function LinkRequestDialog(props: {
                   that link as it is; change its access in Settings → Environments.
                 </T>
               </p>
+            ) : null}
+            {finishesHere && machine && back.source && back.offer.kind === "offered" ? (
+              <AlsoLinkBack
+                source={back.source.label}
+                target={machine.label}
+                checked={back.checked}
+                onCheckedChange={back.onCheckedChange}
+                picker={back.picker}
+                disabled={busy}
+              />
             ) : null}
             {error !== null ? (
               <p role="alert" className="text-xs text-destructive">

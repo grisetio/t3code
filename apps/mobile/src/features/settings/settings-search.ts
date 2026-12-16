@@ -22,6 +22,9 @@ const SETTINGS_SEARCH_TERMS = {
     msg({ context: "settings search keyword" })`remote`,
     msg({ context: "settings search keyword" })`linked environments`,
     msg({ context: "settings search keyword" })`link machine`,
+    msg({ context: "settings search keyword" })`link back`,
+    msg({ context: "settings search keyword" })`tags`,
+    msg({ context: "settings search keyword" })`host capabilities`,
     "tailscale",
   ],
   SettingsDeviceApproval: [

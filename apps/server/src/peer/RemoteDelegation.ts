@@ -1,6 +1,9 @@
 import {
   CommandId,
+  type DelegatedCheckoutLaunchInput,
+  type DelegatedCheckoutSyncMode,
   type EnvironmentId,
+  type OrchestrationV2AppThread,
   NodeId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
@@ -19,12 +22,18 @@ import {
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
+import {
+  repositorySubdirectory,
+  withoutRemoteUrlCredentials,
+  isSafeAutoCloneUrl,
+} from "@t3tools/shared/cloneUrl";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
@@ -34,7 +43,8 @@ import * as Tool from "effect/ai/Tool";
 import { withExecutedModelNote } from "@t3tools/provider-core/server/subagentProjection";
 
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { makeAccountCheck } from "../mcp/threadAccess.ts";
+import { makeAccountCheck, unavailable } from "../mcp/threadAccess.ts";
+import { AttachmentToolkit } from "../mcp/toolkits/attachment/tools.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
   providerOptionDescriptors,
@@ -51,6 +61,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as HandoffGit from "./handoff/HandoffGit.ts";
+import { makeBundleUpload } from "./handoff/ThreadHandoff.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
@@ -157,7 +169,24 @@ const isFinal = (error: OrchestratorMcpFailure) =>
   error.code === "thread_not_found" ||
   error.code === "run_not_found";
 
+export const validateCheckoutRequest = (
+  input: OrchestratorMcpDelegateTaskInput,
+  remote: EnvironmentId | undefined,
+) =>
+  input.syncCheckout !== undefined && (remote === undefined || input.isolation !== "worktree")
+    ? Effect.fail(
+        new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            'syncCheckout requires target.environmentId on another linked machine and isolation: "worktree".',
+        }),
+      )
+    : Effect.void;
+
 const make = Effect.gen(function* () {
+  const git = yield* HandoffGit.HandoffGit;
+  const upload = yield* makeBundleUpload;
+  const fileSystem = yield* FileSystem.FileSystem;
   const followRetry = yield* FollowRetrySchedule;
   const assertAccountAllowed = yield* makeAccountCheck;
   const forwarding = yield* PeerForwarding.PeerForwarding;
@@ -269,8 +298,99 @@ const make = Effect.gen(function* () {
     return chosen.providerInstanceId;
   });
 
+  const shipCheckout = Effect.fn("RemoteDelegation.shipCheckout")(function* (
+    scope: ThreadScope,
+    thread: OrchestrationV2AppThread,
+    environmentId: EnvironmentId,
+    mode: DelegatedCheckoutSyncMode,
+    request: Omit<DelegatedCheckoutLaunchInput, "checkout" | "sourceRepository">,
+  ) {
+    const peer = yield* links
+      .resolve(environmentId)
+      .pipe(
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
+        ),
+      );
+    if (peer.capabilities.remoteDelegatedCheckout !== true) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message:
+          "This linked environment does not support syncCheckout. Update it before sending a checkout.",
+      });
+    }
+    const project = yield* projects.getById(thread.projectId).pipe(Effect.mapError(unavailable));
+    if (Option.isNone(project))
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "The calling project was not found.",
+      });
+    const cwd = thread.worktreePath ?? project.value.workspaceRoot;
+    const identity = yield* repositoryIdentities.resolve(cwd, { refresh: true });
+    const invalidRepository = new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "The calling checkout needs an identifiable Git remote to send its work.",
+    });
+    if (identity?.rootPath === undefined) return yield* invalidRepository;
+    const real = (dir: string) =>
+      fileSystem.realPath(dir).pipe(Effect.mapError(() => invalidRepository));
+    const subdirectory = repositorySubdirectory(yield* real(identity.rootPath), yield* real(cwd));
+    if (subdirectory === null) return yield* invalidRepository;
+    const remoteUrl = withoutRemoteUrlCredentials(identity.locator.remoteUrl);
+    const outDir = yield* fileSystem
+      .makeTempDirectoryScoped({ prefix: "t3-delegate-" })
+      .pipe(Effect.mapError(unavailable));
+    const packed = yield* git
+      .packDelegatedCheckout({ cwd, mode, outDir })
+      .pipe(
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+        ),
+      );
+    const bundleAttachmentId = yield* upload(scope, environmentId, {
+      bundlePath: packed.bundlePath,
+      bundleBytes: packed.checkout.bundleByteSize,
+      snapshot: packed.checkout.snapshotCommit,
+    }).pipe(
+      Effect.mapError(
+        (error) =>
+          new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
+      ),
+    );
+    return yield* forwarding
+      .call(scope, ProjectToolkit.tools.t3_delegated_checkout_launch, environmentId, {
+        ...request,
+        sourceRepository: {
+          canonicalKey: identity.canonicalKey,
+          ...(identity.origin === undefined ? {} : { originKey: identity.origin.canonicalKey }),
+          ...(isSafeAutoCloneUrl(remoteUrl) ? { remoteUrl } : {}),
+          title: project.value.title,
+        },
+        checkout: {
+          ...packed.checkout,
+          bundleAttachmentId,
+          ...(subdirectory ? { repositorySubdirectory: subdirectory } : {}),
+        },
+      })
+      .pipe(
+        Effect.onError(() =>
+          forwarding
+            .call(scope, AttachmentToolkit.tools.t3_attachment_discard, environmentId, {
+              attachmentId: bundleAttachmentId,
+            })
+            .pipe(Effect.ignore),
+        ),
+      );
+  }, Effect.scoped);
+
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
+      yield* validateCheckoutRequest(
+        input,
+        PeerForwarding.remoteTarget(scope, input.target.environmentId),
+      );
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
         Effect.mapError(
           () =>
@@ -297,13 +417,11 @@ const make = Effect.gen(function* () {
       const parentNodeId = parentRun.rootNodeId;
       const { target } = input;
       yield* assertAccountAllowed(parent.thread.id, { environmentId: target.environmentId });
-      // A worktree there would branch from a commit this checkout has and the
-      // other may not, so a remote task runs in that project's checkout.
-      if (input.isolation === "worktree") {
+      if (input.isolation === "worktree" && input.syncCheckout === undefined) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message:
-            'A task in a linked environment runs in that project\'s checkout; isolation "worktree" is not supported there. Omit isolation, or use t3_thread_launch with environmentId and a worktree workspaceStrategy.',
+            'Remote isolation "worktree" needs syncCheckout: "head" or "working-tree". Omit isolation to use the linked project checkout.',
         });
       }
       // The provider and model inherit as they do for a task here. Another
@@ -359,38 +477,47 @@ const make = Effect.gen(function* () {
         input.interactionMode === undefined || input.interactionMode === "inherit"
           ? undefined
           : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
-      const projectId = yield* resolveRemoteProject(
-        scope,
-        target.environmentId,
-        parent.thread.projectId,
-        target.projectId,
-      );
       // One key for the launch there and the record here, so a retry finds both.
       // Both are scoped to the provider session, as every key a caller passes is:
       // the forwarder scopes the launch's, and the record's names it.
       const key = input.clientRequestId ?? (yield* random.uuidV4());
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
-      const launched = yield* forwarding.call(
-        scope,
-        ProjectToolkit.tools.t3_thread_launch,
-        target.environmentId,
-        {
-          projectId,
-          title,
-          modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
-          ...(runtimeMode === undefined ? {} : { runtimeMode }),
-          ...(interactionMode === undefined ? {} : { interactionMode }),
-          message: task,
-          clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
-          // The thread there shows it is this thread's subagent, with a way back.
-          delegatedFrom: {
-            environmentId: hereId,
-            threadId: parent.thread.id,
-            title: parent.thread.title,
-          },
+      const launch = {
+        title,
+        modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+        ...(runtimeMode === undefined ? {} : { runtimeMode }),
+        ...(interactionMode === undefined ? {} : { interactionMode }),
+        clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
+        delegatedFrom: {
+          environmentId: hereId,
+          threadId: parent.thread.id,
+          title: parent.thread.title,
         },
-      );
+      };
+      const launched =
+        input.syncCheckout === undefined
+          ? yield* forwarding.call(
+              scope,
+              ProjectToolkit.tools.t3_thread_launch,
+              target.environmentId,
+              {
+                ...launch,
+                message: task,
+                projectId: yield* resolveRemoteProject(
+                  scope,
+                  target.environmentId,
+                  parent.thread.projectId,
+                  target.projectId,
+                ),
+              },
+            )
+          : yield* shipCheckout(scope, parent.thread, target.environmentId, input.syncCheckout, {
+              ...launch,
+              prompt: task,
+              allowProvisioning: true,
+              ...(target.projectId === undefined ? {} : { projectId: target.projectId }),
+            });
       const link = yield* links.get(target.environmentId).pipe(
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),

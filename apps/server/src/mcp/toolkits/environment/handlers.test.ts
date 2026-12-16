@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
+import * as HostCapabilities from "../../../environment/HostCapabilities.ts";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
@@ -41,6 +42,12 @@ const layerEnvironment = (overrides: {
 }) =>
   Layer.mergeAll(
     ThreadCommandExecutor.layer,
+    HostCapabilities.layerTest({
+      guiSession: true,
+      gpu: ["apple-silicon", "metal"],
+      deviceApproval: "enrolled",
+      runtimes: ["nix"],
+    }),
     Layer.mock(McpSignIn.McpSignIn)({
       // Saves as settings would; sign-in cleanup is McpSignIn's own concern, tested there.
       saveServer: ({ name, config }) =>
@@ -103,6 +110,37 @@ const layerEnvironment = (overrides: {
       readPressure: Effect.succeed({ ...CALM_HOST_PRESSURE, memory: "severe", cpu: "elevated" }),
     }),
   );
+
+it.effect("t3_environment_read says what the host can run and how the user tags it", () =>
+  Effect.gen(function* () {
+    const toolkit = yield* EnvironmentToolkit;
+    const result = yield* toolkit
+      .handle("t3_environment_read", {})
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(result.at(-1)?.result).toMatchObject({
+      environmentId,
+      platform: { os: "linux", arch: "x64" },
+      hostCapabilities: {
+        guiSession: true,
+        gpu: ["apple-silicon", "metal"],
+        deviceApproval: "enrolled",
+        runtimes: ["nix"],
+      },
+      tags: ["gpu", "home-lab"],
+    });
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+        Layer.provideMerge(
+          layerEnvironment({
+            getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+            settings: { ...DEFAULT_SERVER_SETTINGS, environmentTags: ["gpu", "home-lab"] },
+          }),
+        ),
+      ),
+    ),
+  ),
+);
 
 it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it back", () => {
   const ref = SecretRef.make("secret-ref:linear");

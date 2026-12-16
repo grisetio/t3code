@@ -1505,11 +1505,28 @@ export const t3Default = (
         providers: PROVIDERS,
       };
     case "delegate_task": {
-      const n = sample.nextTask++;
       const target = isRecord(input.target) ? input.target : {};
+      const remote =
+        target.environmentId !== undefined && target.environmentId !== EVAL_ENVIRONMENT_ID;
+      if (input.syncCheckout !== undefined && (!remote || input.isolation !== "worktree")) {
+        return { error: "syncCheckout requires a linked environment and worktree isolation." };
+      }
+      if (remote && input.isolation === "worktree" && input.syncCheckout === undefined) {
+        return { error: "Choose head or working-tree with syncCheckout." };
+      }
+      const n = sample.nextTask++;
       return {
         taskId: `task-${n}`,
-        childThreadId: uuid(n),
+        ...(remote
+          ? {
+              childThreadId: null,
+              remoteChild: {
+                environmentId: target.environmentId,
+                threadId: uuid(n),
+                label: "Linked environment",
+              },
+            }
+          : { childThreadId: uuid(n) }),
         childRunId: `run-${n}`,
         status: "running",
         workState: "working",

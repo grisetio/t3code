@@ -143,3 +143,52 @@ it.effect("links a file of environments, reports each line, and fails when one d
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );
+
+it.effect("sets, shows and clears the tags agents pick this environment by", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-tags-" });
+      const tags = (...args: ReadonlyArray<string>) =>
+        runCli(["environment", "tags", ...args, "--base-dir", baseDir]);
+      const lastLine = TestConsole.logLines.pipe(Effect.map((lines) => lines.at(-1)));
+
+      yield* tags("list");
+      expect(yield* lastLine).toBe("No tags.\n");
+
+      const refused = yield* tags("set", "gpu", "bad/tag").pipe(Effect.flip);
+      expect(refused).toMatchObject({ _tag: "EnvironmentTagsUsageError" });
+      expect(refused.message).toContain("bad/tag");
+
+      yield* tags("set", "GPU,home-lab", "gpu");
+      yield* tags("list");
+      expect(yield* lastLine).toBe("gpu home-lab\n");
+
+      yield* tags("clear");
+      yield* tags("list");
+      expect(yield* lastLine).toBe("No tags.\n");
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect("rejects --reciprocal-access without --access full-access before linking", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-environment-reciprocal-" });
+      const error = yield* runCli([
+        "environment",
+        "link",
+        "https://peer.example.test",
+        "--pairing-code",
+        "unused-code",
+        "--reciprocal-access",
+        "auto",
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.flip);
+      expect(error).toMatchObject({ _tag: "EnvironmentLinkUsageError" });
+      expect(error.message).toContain("--access full-access");
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);

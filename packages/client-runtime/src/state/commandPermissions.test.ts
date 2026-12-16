@@ -20,6 +20,7 @@ import {
   EnvironmentId,
   ScheduledTaskId,
   WS_METHODS,
+  type AuthEnvironmentScope,
   type AuthSessionState,
   type PeerLinkSummary,
 } from "@t3tools/contracts";
@@ -477,6 +478,27 @@ it.effect("requires access management to answer a link request", () =>
     );
     expect(registry.get(answer.permissionAtom(env))).toBe(true);
     yield* answer.authorize(registry, env);
+  }),
+);
+
+it.effect("requires holding the access a link back hands out", () =>
+  Effect.gen(function* () {
+    const registry = yield* setup;
+    const linkBack = createCommandPermissions(runtime, WS_METHODS.peerLinksLinkBack);
+    const input = { environmentId: other, access: "approval-required" };
+    const holding = (...scopes: Array<AuthEnvironmentScope>) =>
+      registry.set(
+        sessions(env),
+        AsyncResult.success({ ...grant(false), scopes, permissions: scopes }),
+      );
+    holding(AuthAccessWriteScope, AuthOrchestrationReadScope);
+    expect(registry.get(linkBack.permissionAtom(env, input))).toBe(false);
+    expect(
+      (yield* linkBack.authorize(registry, env, input).pipe(Effect.flip)).requiredPermission,
+    ).toBe(AuthOrchestrationOperateScope);
+    holding(AuthAccessWriteScope, AuthOrchestrationReadScope, AuthOrchestrationOperateScope);
+    expect(registry.get(linkBack.permissionAtom(env, input))).toBe(true);
+    yield* linkBack.authorize(registry, env, input);
   }),
 );
 

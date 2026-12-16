@@ -18325,6 +18325,7 @@
   "2b382086196fdd96": "Domyślna dystrybucja",
   "dd2ebe5b11195240": "Zmiany ekspozycji sieciowej uruchamiają backend ponownie i muszą być kontrolowane tam, gdzie startuje proces serwera.",
   "a7f525695195f5b3": "Zmień nazwę…",
+  "5e689ee2ca420c15": "Edytuj tagi…",
   "5efa21c55ba2ac54": "To połączenie może tworzyć linki dostępu, ale nie może wyświetlać autoryzowanych klientów.",
   "40335d08877bc746": "Zastosowywanie…",
   "84fc63fcbcce915e": "Wyłączyć Tailscale HTTPS?",
@@ -18649,6 +18650,23 @@
   "621b9cb6cfa5b290": "Sparuj bezpośrednio",
   "219bc3612d646a01": "Usuń trasę",
   "e2095f820dbc3072": ["przez ", ["route"]],
+  "528eec918f725b01": "Połącz się z tym środowiskiem, aby edytować jego tagi.",
+  "82ac57acba71727f": "Zaktualizuj T3 Code w tym środowisku, aby edytować jego tagi.",
+  "3f195dd504d65f70": [
+    "Nieprawidłowy tag „",
+    ["tag"],
+    "”. Zacznij od litery lub cyfry. Użyj do 32 znaków spośród liter, cyfr, kropek, podkreśleń i łączników."
+  ],
+  "d4c00b7fa0c7b005": "Użyj maksymalnie 16 tagów.",
+  "57884db7bf759d3a": ["Na przykład ", ["examples"]],
+  "2e21182ff3bf3893": "Tagi pomagają agentom wybrać tę maszynę. Oddziel je przecinkami lub spacjami. Tagi są zapisywane małymi literami.",
+  "c1fdf153780cfba3": ["Usuń tag ", ["tag"]],
+  "8501f97c304168e8": "Zatwierdzanie na urządzeniu",
+  "4ff486deb82a7398": "Zainstalowano zatwierdzanie na urządzeniu",
+  "a249757d04399b26": "Tagi środowiska",
+  "fc05d4fb26dd6f1a": "Tagi",
+  "77c643fa62b03f28": "Platforma",
+  "fe3950a5a487ed9d": "Możliwości",
   "b6c07ff58fac32f9": "Ta przeglądarka",
   "8d7e603e04935522": "Kliknij z Shiftem albo przeciągnij z Shiftem, aby wybrać kilka",
   "fd4641ee78daf931": "Znajdź komputer na mapie",
@@ -18957,7 +18975,6 @@
     ]
   ],
   "68e242fbb4e1a37a": "powiązane z",
-  "dcc6b032569c1cb0": "Powiąż z powrotem…",
   "27f71c8c19d5b9e2": "Zapominanie…",
   "fe2704928c9f0189": "Zapomnij",
   "01e73558dca53712": "Dostęp",
@@ -19388,20 +19405,6 @@
       }
     ]
   ],
-  "c604e6989b8bf55c": ["Powiąż także każdy komputer z powrotem z ", ["source"]],
-  "5a8ca4ebed2d794c": ["Agenci tam będą wtedy mogli też pracować na ", ["source"], "."],
-  "54aec45464f14415": [
-    [
-      "count",
-      "plural",
-      {
-        "few": [0, " komputery pozostają jednokierunkowe."],
-        "many": [0, " komputerów pozostaje jednokierunkowych."],
-        "one": [0, " komputer pozostaje jednokierunkowy."],
-        "other": [0, " komputerów pozostaje jednokierunkowych."]
-      }
-    ]
-  ],
   "d0b7b6ce548dcd16": [
     [
       "count",
@@ -19414,12 +19417,45 @@
       }
     ]
   ],
+  "f5507fadc6fed5a1": ["Dostęp do ", ["source"]],
+  "d7045dac12007be9": "Wybierz dostęp",
+  "2ad32f59c832cfcf": ["Twoja sesja w ", ["source"], " nie pozwala przyznać tego poziomu dostępu."],
+  "c604e6989b8bf55c": ["Powiąż także każdy komputer z powrotem z ", ["source"]],
+  "6cb06b0b48367329": ["Powiąż także ", ["target"], " z powrotem z ", ["source"]],
+  "5a8ca4ebed2d794c": ["Agenci tam będą wtedy mogli też pracować na ", ["source"], "."],
+  "0af6c0790a164197": [
+    "Agenci na ",
+    ["target"],
+    " będą wtedy mogli też pracować na ",
+    ["source"],
+    "."
+  ],
+  "54aec45464f14415": [
+    [
+      "count",
+      "plural",
+      {
+        "few": [0, " komputery pozostają jednokierunkowe."],
+        "many": [0, " komputerów pozostaje jednokierunkowych."],
+        "one": [0, " komputer pozostaje jednokierunkowy."],
+        "other": [0, " komputerów pozostaje jednokierunkowych."]
+      }
+    ]
+  ],
   "8e3378b526d615f4": "Powiąż kilka…",
   "b550d04490078bda": "Agenci tutaj będą wtedy mogli uruchamiać wątki na każdym wybranym komputerze, wysyłać wiadomości i czekać na nie. Każdy pojawi się w sekcji Autoryzowani klienci w Udostępnianiu i dostępie tamtego komputera, gdzie można to unieważnić.",
   "e1c2c3bd84d7bcd7": "Ta aplikacja nie jest połączona z żadnym z wybranych komputerów.",
   "c2553b323479499a": "Ta aplikacja nie zna innych komputerów. Najpierw dodaj je w sekcji Środowiska.",
   "18b1d4d42b945b34": "Komputery",
   "03860d65c4052ab5": "Sprawdzanie, które komputery są już powiązane…",
+  "1b3c01d717e311cd": "Tylko powiązanie z pełnym dostępem pozwala poprosić o powiązanie zwrotne.",
+  "4d0f9a85897847a9": "Zaktualizuj T3 Code w powiązanym środowisku, aby utworzyć powiązanie zwrotne.",
+  "678b512ec36a5ba4": "Powiązane środowisko odrzuciło prośbę. Sprawdź jego ustawienia powiązań i zasady.",
+  "08b3012d44e47e14": "Powiązane środowisko jest nieosiągalne.",
+  "73208d9da91f26cd": "To środowisko nie ma adresu dostępnego z powiązanej maszyny.",
+  "e439ac426369a66e": [["target"], " ma już powiązanie z ", ["source"]],
+  "be1a182fabe9aacd": ["Powiązano ", ["target"], " z powrotem z ", ["source"]],
+  "f9d267be945341da": ["Nie udało się powiązać ", ["target"], " z powrotem z ", ["source"]],
   "6ae265d3fb660da8": "Nie udało się wczytać powiązanych środowisk",
   "0b6c86f601844b68": "Brak powiązanych środowisk",
   "d50466100b38d76a": "Powiąż inny komputer z uruchomionym T3 Code, np. VPS, aby agenci tutaj mogli tam uruchamiać wątki i sterować nimi.",
@@ -19428,7 +19464,6 @@
   "0e731b3862330fb5": "Nie udało się powiązać środowiska",
   "97f7b4eb0cb13847": ["Powiązano ", ["source"], " i ", ["target"], " w obie strony"],
   "eb9b861bbe2728a8": ["Powiązano ", ["label"]],
-  "f9d267be945341da": ["Nie udało się powiązać ", ["target"], " z powrotem z ", ["source"]],
   "e01e1cfb9b6fd380": ["Powiąż ", ["source"], " z ", ["target"]],
   "bda91b2c8428f104": [
     ["via"],
@@ -19437,14 +19472,6 @@
     " z pełnym dostępem, więc to on dostaje kod parowania. Brak kodu do wklejenia."
   ],
   "d7417ba9f3a49bf5": "Tam w sekcji Udostępnianie i dostęp, albo t3 pair",
-  "6cb06b0b48367329": ["Powiąż także ", ["target"], " z powrotem z ", ["source"]],
-  "0af6c0790a164197": [
-    "Agenci na ",
-    ["target"],
-    " będą wtedy mogli też pracować na ",
-    ["source"],
-    "."
-  ],
   "390b19792f7b1601": [
     "Zapomnić ",
     ["label"],
@@ -19459,9 +19486,12 @@
     "'s, aby tam też zakończyć sesję."
   ],
   "135dc50eb50cd920": "Nie udało się zapomnieć powiązania",
+  "dcc6b032569c1cb0": "Powiąż z powrotem…",
+  "0ef81801f003d9d7": ["Powiąż ", ["target"], " z powrotem z ", ["source"]],
   "130e51beb6cf5aad": "Powiąż środowisko",
   "122c3e355699e69d": "Agenci tutaj będą wtedy mogli uruchamiać wątki tam, wysyłać wiadomości i czekać na nie. Pojawi się w sekcji Autoryzowani klienci w Udostępnianiu i dostępie tamtego środowiska, gdzie można to unieważnić.",
   "dc9a0b68d101e904": "Już powiązane. Ponowne powiązanie odnawia go z wybranym dostępem.",
+  "d85697655ddf8922": "Istniejące powiązanie zachowuje swój poziom dostępu.",
   "9920fdb274a59504": "Preferuj",
   "ca272a649715dd4d": "Normalnie",
   "796905c02c52d80b": "Rzadziej",
@@ -23095,7 +23125,6 @@
   "6cc80e231e32f6d3": "Skróty klawiszowe",
   "c1d65ff684515b18": "Zaplanowane zadania",
   "6d094f19f872ffda": "Narzędzia",
-  "8501f97c304168e8": "Zatwierdzanie na urządzeniu",
   "d539069ef50b4453": "Kontrola wersji i zgłoszenia",
   "e3c934558953f8ae": "Udostępnianie i dostęp",
   "cb42df13dee0dc91": "Sekrety",
@@ -23290,6 +23319,8 @@
   "2188f8c4a49df39f": "pull request pr prowadzony przegląd przewodnik preferencje gust prompt własne",
   "461a015c5a76d153": "komendy skrypty konfiguracja uruchom serwer dev checkout worktree t3.json import",
   "fa837fdbe5649031": "śledzone foldery multi repo obszar roboczy code-workspace przeskanuj ponownie dodaj folder",
+  "224247c367b53e9d": "Tagi środowiska",
+  "7b6818971c2992e4": "maszyna etykiety tagi host możliwości wybór agenta",
   "56530cce23d87a06": "Ikona środowiska",
   "1101a5eddb2993e3": "maszyna glif panel boczny mac mini studio laptop pulpit serwer chmura vm",
   "5c848638dd4603b3": "wyłącz włącz wyłącz włącz lokalny serwer agenci tylko zdalnie restart",

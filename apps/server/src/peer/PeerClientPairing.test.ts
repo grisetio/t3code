@@ -9,6 +9,7 @@ import {
   AuthRelayConfigureScope,
   AuthStandardClientScopes,
   AuthTerminalOperateScope,
+  EnvironmentId,
   type ExecutionEnvironmentDescriptor,
   ProviderInstanceId,
   ThreadId,
@@ -16,7 +17,10 @@ import {
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
@@ -37,6 +41,7 @@ import {
   descriptorOf,
   layerEnvironmentAuth,
   layerLinkingEnvironment,
+  layerNoOwnAddresses,
   linkTo,
   type ServedPeer,
   servePeer,
@@ -63,6 +68,7 @@ const makeLaptop = Effect.gen(function* () {
   const pairing = yield* PeerClientPairing.layer.pipe(
     Layer.provide(Layer.succeedContext(linking)),
     Layer.provide(Layer.succeed(EnvironmentAuth.EnvironmentAuth, auth)),
+    Layer.provide(layerNoOwnAddresses),
     Layer.provide(FetchHttpClient.layer),
     Layer.build,
   );
@@ -250,4 +256,162 @@ it.effect("a linked environment from before link pairing is never asked for one"
       expect(yield* Ref.get(b.bearers)).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** An environment that can be asked to link back, on a socket of its own. */
+const serveReciprocal = (environmentId: string, label: string) =>
+  Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
+    Effect.flatMap((server) =>
+      servePeer(
+        descriptorOf(environmentId, label, { peerReciprocalLink: true }),
+        McpHttpServer.toolkitRegistration(NoTools, McpToolAccess.toLayer(NoTools, {})),
+      ).pipe(Effect.provideContext(server)),
+    ),
+  );
+
+/** Codes still waiting to be spent where `peer` runs, link codes included: Connections hides those. */
+const waitingCodes = (peer: ServedPeer) =>
+  peer.sql<{ readonly waiting: number }>`
+    SELECT COUNT(*) AS waiting FROM auth_pairing_links
+    WHERE revoked_at IS NULL AND consumed_at IS NULL
+  `.pipe(Effect.map((rows) => rows[0]?.waiting ?? 0));
+
+it.effect("a full-access link has the linked environment link back with the access asked", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* serveReciprocal("environment-laptop", "Laptop");
+      const b = yield* serveReciprocal("environment-box", "Box");
+      yield* linkTo(a.links, b, "full-access");
+
+      expect(
+        yield* a.pairing.linkBack({
+          environmentId: box.environmentId,
+          access: "auto",
+          urls: [a.url, "http://192.168.1.20:3773"],
+        }),
+      ).toEqual({ kind: "linked" });
+      expect(Option.getOrThrow(yield* b.links.get(laptop.environmentId))).toMatchObject({
+        label: "Laptop",
+        urls: [a.url],
+        access: "auto",
+      });
+      // The box signed in here with the code it was given, and nothing else is left waiting.
+      expect((yield* a.linkedSessions).map((session) => session.client.label)).toEqual([
+        "T3 Code · Box",
+      ]);
+      expect(yield* waitingCodes(a)).toBe(0);
+
+      // Asked again, the box keeps the link it has, and the unspent code is withdrawn.
+      expect(
+        yield* a.pairing.linkBack({
+          environmentId: box.environmentId,
+          access: "full-access",
+          urls: [a.url],
+        }),
+      ).toEqual({ kind: "linked", alreadyLinked: true });
+      expect(Option.getOrThrow(yield* b.links.get(laptop.environmentId)).access).toBe("auto");
+      expect(yield* a.linkedSessions).toHaveLength(1);
+      expect(yield* waitingCodes(a)).toBe(0);
+    }),
+  ),
+);
+
+it.effect("a failed link back leaves the link there as it was and no code waiting here", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* serveReciprocal("environment-laptop", "Laptop");
+      const b = yield* serveReciprocal("environment-box", "Box");
+      yield* linkTo(a.links, b, "full-access");
+      const linkThere = yield* a.links.get(box.environmentId);
+
+      // The address given answers as the box itself, so the box never signs in there.
+      const elsewhere = yield* a.pairing.linkBack({
+        environmentId: box.environmentId,
+        access: "auto",
+        urls: [b.url],
+      });
+      expect(elsewhere).toMatchObject({ kind: "failed", failure: "wrong_environment" });
+      expect(yield* waitingCodes(a)).toBe(0);
+      expect(yield* b.links.get(laptop.environmentId)).toEqual(Option.none());
+      expect(yield* a.links.get(box.environmentId)).toEqual(linkThere);
+
+      // Only addresses the box would send a code to count; with none, no code is minted.
+      expect(
+        yield* a.pairing.linkBack({
+          environmentId: box.environmentId,
+          access: "auto",
+          urls: ["http://192.168.1.20:3773", "http://localhost:3773"],
+        }),
+      ).toEqual({ kind: "unsupported", reason: "no_reachable_address" });
+      expect(yield* waitingCodes(a)).toBe(0);
+
+      // The box asleep at every address is unreachable, before any code is minted.
+      yield* Ref.set(b.asleep, true);
+      const asleep = yield* a.pairing
+        .linkBack({ environmentId: box.environmentId, access: "auto", urls: [a.url] })
+        .pipe(Effect.forkScoped);
+      yield* Queue.take(b.unanswered);
+      yield* TestClock.adjust("3 seconds");
+      expect(yield* Fiber.join(asleep)).toEqual({ kind: "unsupported", reason: "unreachable" });
+      expect(yield* waitingCodes(a)).toBe(0);
+      expect(yield* a.links.get(box.environmentId)).toEqual(linkThere);
+    }),
+  ),
+);
+
+it.effect("only a full-access link may ask for a link back, from a version that serves it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const a = yield* serveReciprocal("environment-laptop", "Laptop");
+      const b = yield* serveReciprocal("environment-box", "Box");
+      yield* linkTo(a.links, b, "auto");
+      expect(
+        yield* a.pairing.linkBack({
+          environmentId: box.environmentId,
+          access: "auto",
+          urls: [a.url],
+        }),
+      ).toEqual({ kind: "unsupported", reason: "link_access" });
+      expect(yield* waitingCodes(a)).toBe(0);
+
+      // The box refuses an auto link that asks anyway, before it reads the code.
+      const code = yield* a.auth.issuePairingCredential({ access: "auto", purpose: "peer-link" });
+      const token = (yield* a.links.resolve(box.environmentId)).token;
+      const asked = yield* HttpClient.execute(
+        HttpClientRequest.post(`${b.url}/api/peer-link/reciprocal`).pipe(
+          HttpClientRequest.setHeaders({ authorization: `Bearer ${token}` }),
+          HttpClientRequest.setBody(
+            HttpBody.text(
+              JSON.stringify({
+                url: a.url,
+                pairingCode: code.credential,
+                access: "auto",
+                expectedEnvironmentId: laptop.environmentId,
+              }),
+              "application/json",
+            ),
+          ),
+        ),
+      ).pipe(Effect.provide(FetchHttpClient.layer));
+      expect(asked.status).toBe(403);
+      expect(yield* b.links.get(laptop.environmentId)).toEqual(Option.none());
+
+      // A machine from before link backs is never sent a code.
+      const oldServer = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+      const old = yield* servePeer(
+        descriptorOf("environment-old", "Old"),
+        McpHttpServer.toolkitRegistration(NoTools, McpToolAccess.toLayer(NoTools, {})),
+      ).pipe(Effect.provideContext(oldServer));
+      yield* linkTo(a.links, old, "full-access");
+      expect(
+        yield* a.pairing.linkBack({
+          environmentId: EnvironmentId.make("environment-old"),
+          access: "auto",
+          urls: [a.url],
+        }),
+      ).toEqual({ kind: "unsupported", reason: "version" });
+      // Only the code minted above for the refused request is waiting.
+      expect(yield* waitingCodes(a)).toBe(1);
+    }),
+  ),
 );

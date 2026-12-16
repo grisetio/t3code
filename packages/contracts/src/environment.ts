@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 
 import {
   EnvironmentId,
+  ForwardCompatibleArray,
   ForwardCompatibleOptional,
   GitRefName,
   ProjectId,
@@ -57,6 +58,78 @@ export const ExecutionEnvironmentPlatform = Schema.Struct({
   arch: ExecutionEnvironmentPlatformArch,
   machine: ForwardCompatibleOptional(EnvironmentMachineKind),
 });
+
+const ENVIRONMENT_TAG_MAX_LENGTH = 32;
+const ENVIRONMENT_TAGS_MAX_COUNT = 16;
+const ENVIRONMENT_TAG_PATTERN = new RegExp(
+  `^[a-z0-9](?:[a-z0-9._-]{0,${ENVIRONMENT_TAG_MAX_LENGTH - 1}})$`,
+);
+
+/** A label the user gives an environment, such as `gpu` or `home-lab`, for agents to pick by. */
+export const EnvironmentTag = Schema.String.check(Schema.isPattern(ENVIRONMENT_TAG_PATTERN));
+export type EnvironmentTag = typeof EnvironmentTag.Type;
+export const EnvironmentTags = Schema.Array(EnvironmentTag).check(
+  Schema.isMaxLength(ENVIRONMENT_TAGS_MAX_COUNT),
+);
+export type EnvironmentTags = typeof EnvironmentTags.Type;
+
+const isEnvironmentTag = (value: string): value is EnvironmentTag =>
+  ENVIRONMENT_TAG_PATTERN.test(value);
+
+/** Splits typed tag text on commas and whitespace into valid tags, in order, and the rest. */
+export function parseEnvironmentTagInput(text: string): {
+  readonly tags: ReadonlyArray<EnvironmentTag>;
+  readonly invalid: ReadonlyArray<string>;
+} {
+  const tags: Array<EnvironmentTag> = [];
+  const invalid: Array<string> = [];
+  for (const part of text.split(/[\s,]+/)) {
+    const tag = part.trim().toLowerCase();
+    if (tag.length === 0) continue;
+    if (!isEnvironmentTag(tag)) invalid.push(part.trim());
+    else if (!tags.includes(tag)) tags.push(tag);
+  }
+  return { tags, invalid };
+}
+
+/** Trims and lowercases tags, drops invalid ones and repeats, and keeps the first allowed few. */
+export function normalizeEnvironmentTags(
+  raw: ReadonlyArray<string>,
+): ReadonlyArray<EnvironmentTag> {
+  const tags: Array<EnvironmentTag> = [];
+  for (const value of raw) {
+    const tag = value.trim().toLowerCase();
+    if (isEnvironmentTag(tag) && !tags.includes(tag)) tags.push(tag);
+    if (tags.length === ENVIRONMENT_TAGS_MAX_COUNT) break;
+  }
+  return tags;
+}
+
+/**
+ * What the server detects about its host, for agents choosing where to run work. Read-only and
+ * forward compatible: values a newer server adds are dropped by older readers.
+ */
+export const HostCapabilities = Schema.Struct({
+  /** A user is signed in to a graphical session, so GUI apps and simulators can run. */
+  guiSession: Schema.optionalKey(Schema.Boolean),
+  virtualization: Schema.optionalKey(
+    ForwardCompatibleArray(Schema.Literals(["kvm", "apple-virtualization", "hyper-v", "wsl2"])),
+  ),
+  gpu: Schema.optionalKey(
+    ForwardCompatibleArray(
+      Schema.Literals(["apple-silicon", "cuda", "rocm", "vulkan", "metal", "directx"]),
+    ),
+  ),
+  deviceApproval: ForwardCompatibleOptional(
+    Schema.Literals(["unavailable", "uninstalled", "installed", "enrolled"]),
+  ),
+  runtimes: Schema.optionalKey(
+    ForwardCompatibleArray(
+      Schema.Literals(["docker", "podman", "nix", "colima", "orbstack", "lima", "systemd"]),
+    ),
+  ),
+});
+export type HostCapabilities = typeof HostCapabilities.Type;
 
 // Kept outside settings.ts to avoid an orchestration import cycle.
 export const ThreadEnvMode = Schema.Literals(["local", "worktree"]);
@@ -260,6 +333,14 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   issueLinkedThreads: Schema.optionalKey(Schema.Boolean),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */
   issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
+  /** Server config carries `hostCapabilities`. */
+  hostCapabilities: Schema.optionalKey(Schema.Boolean),
+  /** Settings accept `environmentTags`. */
+  environmentTags: Schema.optionalKey(Schema.Boolean),
+  /** Serves `POST /api/peer-link/reciprocal` and `peerLinks.linkBack`. */
+  peerReciprocalLink: Schema.optionalKey(Schema.Boolean),
+  /** Accepts `t3_delegated_checkout_launch` from a linked environment. */
+  remoteDelegatedCheckout: Schema.optionalKey(Schema.Boolean),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });

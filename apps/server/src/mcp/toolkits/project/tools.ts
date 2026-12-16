@@ -1,5 +1,7 @@
 import { McpAttachmentInput } from "../attachment/input.ts";
 import {
+  DelegatedCheckoutLaunchInput,
+  DelegatedCheckoutLaunchResult,
   clampedPositiveInt,
   NonNegativeInt,
   ModelSelection,
@@ -217,6 +219,32 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const DelegatedCheckoutLaunchTool = Tool.make("t3_delegated_checkout_launch", {
+  ...shared,
+  description:
+    "Start a linked delegate in a temporary detached checkout from an uploaded Git bundle. Reuse clientRequestId on retry.",
+  parameters: DelegatedCheckoutLaunchInput,
+  success: DelegatedCheckoutLaunchResult,
+  dependencies: [
+    ...shared.dependencies,
+    ThreadLaunchService.ThreadLaunchService,
+    ManagedProjectFolders.ManagedProjectFolders,
+    GitVcsDriver.GitVcsDriver,
+    FileSystem.FileSystem,
+    Path.Path,
+    ServerConfig.ServerConfig,
+    ProviderRegistry.ProviderRegistry,
+    DocumentText.DocumentText,
+    Digest.Digest,
+    ProjectCloneTracker.ProjectCloneTracker,
+    SourceControlRepositoryService.SourceControlRepositoryService,
+  ],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
+
 const ThreadImportTool = Tool.make("t3_thread_import", {
   ...shared,
   description:
@@ -261,6 +289,7 @@ const ProjectCloneForMoveTool = Tool.make("t3_project_clone_for_move", {
 
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
+  DelegatedCheckoutLaunchTool,
   ThreadImportTool,
   ProjectCloneForMoveTool,
   ProjectListTool,

@@ -1,7 +1,9 @@
 import {
   BackgroundActivityProfile,
   BackgroundActivityProfileSelection,
+  EnvironmentTags,
   ExecutionEnvironmentDescriptor,
+  HostCapabilities,
   HostPressureLevel,
   McpServerName,
   OrchestratorMcpEnvironmentTarget,
@@ -14,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
+import * as HostCapabilitiesService from "../../../environment/HostCapabilities.ts";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
@@ -43,6 +46,7 @@ const shared = {
     McpInvocationContext.McpInvocationContext,
     ThreadManagementService.ThreadManagementService,
     ServerEnvironment.ServerEnvironment,
+    HostCapabilitiesService.HostCapabilities,
     Settings.ServerSettingsService,
     ThreadCommandExecutor.ThreadCommandExecutor,
     HostResources.HostResources,
@@ -78,6 +82,10 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
     preferences: Schema.Struct(PreferenceFields),
     /** Absent from older servers. */
     machine: Schema.optionalKey(Machine),
+    /** What this server detects it can run. Absent from older servers. */
+    hostCapabilities: Schema.optionalKey(HostCapabilities),
+    /** The user's labels for this environment; absent when it has none. */
+    tags: Schema.optionalKey(EnvironmentTags),
   }),
 })
   .annotate(Tool.Readonly, true)

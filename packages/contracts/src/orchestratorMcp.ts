@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { AuthMcpClientAccess } from "./auth.ts";
+import { EnvironmentTags, ExecutionEnvironmentPlatform, HostCapabilities } from "./environment.ts";
 import {
   ContextTransferId,
   EnvironmentId,
@@ -189,6 +190,10 @@ export const OrchestratorMcpTerminalDelegatedTaskStatus = Schema.Literals([
 export type OrchestratorMcpTerminalDelegatedTaskStatus =
   typeof OrchestratorMcpTerminalDelegatedTaskStatus.Type;
 
+/** How much of the caller's checkout a delegated child on a linked machine starts from. */
+export const DelegatedCheckoutSyncMode = Schema.Literals(["head", "working-tree"]);
+export type DelegatedCheckoutSyncMode = typeof DelegatedCheckoutSyncMode.Type;
+
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
   // Some providers send the whole target object as JSON text.
@@ -220,6 +225,12 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  syncCheckout: Schema.optionalKey(
+    DelegatedCheckoutSyncMode.annotate({
+      description:
+        "Linked machine with `isolation: 'worktree'` only: copy your checkout there. 'head': committed work. 'working-tree': uncommitted edits too.",
+    }),
+  ),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -839,18 +850,23 @@ export type OrchestratorMcpThreadImportResult = typeof OrchestratorMcpThreadImpo
  * `handoffId` alone, stopping the clone only when no other caller needs it; `preview` changes
  * nothing.
  */
+const RepositoryRemoteUrl = TrimmedNonEmptyString.check(Schema.isMaxLength(2048));
+const RepositoryKey = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
+const RepositoryTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+const RepositorySubdirectory = TrimmedNonEmptyString.check(Schema.isMaxLength(1024));
+
 export const OrchestratorMcpProjectCloneForMoveInput = Schema.Struct({
   mode: Schema.Literals(["preview", "ensure", "status", "cancel"]),
   /** The move asking; required for every mode but `preview`. */
   handoffId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
   /** Required for every mode but `cancel`, as are `canonicalKey` and `title`. */
-  remoteUrl: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(2048))),
-  canonicalKey: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
+  remoteUrl: Schema.optionalKey(RepositoryRemoteUrl),
+  canonicalKey: Schema.optionalKey(RepositoryKey),
   /** The upstream's key when the repository is a fork. */
-  originKey: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
-  title: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+  originKey: Schema.optionalKey(RepositoryKey),
+  title: Schema.optionalKey(RepositoryTitle),
   /** `/`-separated folder below the repository root that the project opens at. */
-  subdirectory: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(1024))),
+  subdirectory: Schema.optionalKey(RepositorySubdirectory),
   /** What the user accepted from `preview`; `ensure` refuses when this side changed since. */
   expectedAction: Schema.optionalKey(Schema.Literals(["clone", "adopt"])),
   expectedWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(4096))),
@@ -905,6 +921,99 @@ export const OrchestratorMcpThreadHandoffResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadHandoffResult = typeof OrchestratorMcpThreadHandoffResult.Type;
 
+/** A full SHA-1 or SHA-256 git object name, lowercase. */
+export const GitHexObjectId = Schema.String.check(
+  Schema.isPattern(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/),
+);
+export type GitHexObjectId = typeof GitHexObjectId.Type;
+
+const Sha256Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+
+/** A `/`-separated path that stays below the repository root. */
+const RelativeRepositoryPath = RepositorySubdirectory.check(
+  Schema.makeFilter(
+    (path) =>
+      (!path.startsWith("/") &&
+        !path.includes("\\") &&
+        path.split("/").every((part) => part !== "" && part !== "." && part !== "..")) ||
+      "A path below the repository root, separated by `/`.",
+  ),
+);
+
+/**
+ * The caller's checkout, packed as a git bundle uploaded with `t3_attachment_prepare_upload`.
+ * The target picks the worktree path and never takes a branch: the child works detached at
+ * `snapshotCommit`, which in `head` mode is `headCommit` itself.
+ */
+export const DelegatedCheckoutPackMetadata = Schema.Struct({
+  mode: DelegatedCheckoutSyncMode,
+  headCommit: GitHexObjectId,
+  snapshotCommit: GitHexObjectId,
+  /** The commit the bundle is thin against; the target fetches it from `baseRemoteUrl`. */
+  baseCommit: Schema.optionalKey(GitHexObjectId),
+  /** `working-tree` only: the staged changes, between `headCommit` and `snapshotCommit`. */
+  stagedCommit: Schema.optionalKey(GitHexObjectId),
+  baseRemoteUrl: Schema.optionalKey(RepositoryRemoteUrl),
+  /** Where the caller works below the repository root; the root when absent. */
+  repositorySubdirectory: Schema.optionalKey(RelativeRepositoryPath),
+  bundleAttachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  bundleSha256: Sha256Hex,
+  bundleByteSize: PositiveInt,
+}).check(
+  Schema.makeFilter(
+    (pack) =>
+      pack.mode === "working-tree" ||
+      (pack.snapshotCommit === pack.headCommit && pack.stagedCommit === undefined) ||
+      "A `head` checkout has no staged commit, and its snapshot is its head.",
+  ),
+);
+export type DelegatedCheckoutPackMetadata = typeof DelegatedCheckoutPackMetadata.Type;
+
+/** The caller's repository, so the target can check `projectId` or find or clone a project. */
+export const DelegatedCheckoutSourceRepository = Schema.Struct({
+  canonicalKey: RepositoryKey,
+  /** The upstream's key when the repository is a fork. */
+  originKey: Schema.optionalKey(RepositoryKey),
+  remoteUrl: Schema.optionalKey(RepositoryRemoteUrl),
+  title: Schema.optionalKey(RepositoryTitle),
+});
+export type DelegatedCheckoutSourceRepository = typeof DelegatedCheckoutSourceRepository.Type;
+
+/**
+ * `t3_delegated_checkout_launch`: a linked environment starts its agent's delegated child here in
+ * a new worktree built from the caller's checkout. `clientRequestId` keys the launch, so a retry
+ * returns the first launch's result without a new upload.
+ */
+export const DelegatedCheckoutLaunchInput = Schema.Struct({
+  /** The target's project; the target refuses one whose repository is not `sourceRepository`. */
+  projectId: Schema.optionalKey(ProjectId),
+  sourceRepository: DelegatedCheckoutSourceRepository,
+  /** With no `projectId` and no matching project, clone `sourceRepository.remoteUrl` here. */
+  allowProvisioning: Schema.optionalKey(Schema.Boolean),
+  prompt: OrchestratorMcpPrompt,
+  title: OrchestratorMcpTitle,
+  modelSelection: Schema.optionalKey(ModelSelection),
+  runtimeMode: Schema.optionalKey(RuntimeMode),
+  interactionMode: Schema.optionalKey(ProviderInteractionMode),
+  clientRequestId: OrchestratorMcpClientRequestId,
+  delegatedFrom: OrchestrationV2DelegatedFrom,
+  checkout: DelegatedCheckoutPackMetadata,
+});
+export type DelegatedCheckoutLaunchInput = typeof DelegatedCheckoutLaunchInput.Type;
+
+/** As `t3_thread_launch` answers, plus the worktree the target made and its record. */
+export const DelegatedCheckoutLaunchResult = Schema.Struct({
+  threadId: ThreadId,
+  link: Schema.optionalKey(Schema.String),
+  projectId: ProjectId,
+  modelSelection: ModelSelection,
+  runId: Schema.NullOr(RunId),
+  status: Schema.NullOr(OrchestrationV2RunStatus),
+  worktreePath: TrimmedNonEmptyString,
+  ephemeralCheckoutId: TrimmedNonEmptyString,
+});
+export type DelegatedCheckoutLaunchResult = typeof DelegatedCheckoutLaunchResult.Type;
+
 export const OrchestratorMcpEnvironmentLink = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
@@ -914,6 +1023,10 @@ export const OrchestratorMcpEnvironmentLink = Schema.Struct({
   access: AuthMcpClientAccess,
   expiresAt: IsoDateTime,
   lastError: Schema.NullOr(Schema.String),
+  /** What the linked environment last said of its machine, for choosing where work runs. */
+  platform: Schema.optionalKey(ExecutionEnvironmentPlatform),
+  hostCapabilities: Schema.optionalKey(HostCapabilities),
+  tags: Schema.optionalKey(EnvironmentTags),
 });
 export type OrchestratorMcpEnvironmentLink = typeof OrchestratorMcpEnvironmentLink.Type;
 

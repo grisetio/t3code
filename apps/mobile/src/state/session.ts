@@ -3,8 +3,10 @@ import {
   createEnvironmentSessionAtoms,
   sessionDeniesScope,
 } from "@t3tools/client-runtime/state/session";
+import { canMintLinkAccess } from "@t3tools/client-runtime/link-batch";
 import {
   type AuthEnvironmentScope,
+  AuthMcpClientAccess,
   type AuthSessionState,
   type EnvironmentId,
   sessionGrantsScope,
@@ -63,6 +65,22 @@ export function useEnvironmentScopeDenied(
   return useAtomValue(sessionStateAtomFor(environmentId), (result) =>
     sessionDeniesScope(result, scope),
   );
+}
+
+/** The link access levels this client's session on `environmentId` may mint a pairing code for. */
+export function useMintableLinkAccess(
+  environmentId: EnvironmentId | null,
+): ReadonlySet<AuthMcpClientAccess> {
+  // Selected as a string: every revalidation emits a new result.
+  const key = useAtomValue(sessionStateAtomFor(environmentId), (result) => {
+    const session = AsyncResult.getOrElse(result, () => null);
+    if (result._tag === "Failure" || session === null) return "";
+    const holds = (scope: AuthEnvironmentScope) => sessionGrantsScope(session, scope);
+    return AuthMcpClientAccess.literals
+      .filter((access) => canMintLinkAccess(holds, access))
+      .join(",");
+  });
+  return useMemo(() => new Set(key === "" ? [] : (key.split(",") as AuthMcpClientAccess[])), [key]);
 }
 
 export function useEnvironmentsWithScope(

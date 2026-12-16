@@ -1011,6 +1011,34 @@ it.effect("a client that is not a linked environment cannot clone a repository f
         McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
       ),
     );
+    const resources = Layer.mergeAll(
+      dependencies,
+      Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+      Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+    );
+    const checkout = yield* toolkit
+      .handle("t3_delegated_checkout_launch", {
+        title: "Remote",
+        prompt: "Test",
+        clientRequestId: "request",
+        sourceRepository: { canonicalKey: "github.com/octocat/t3code" },
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("elsewhere"),
+          threadId: ThreadId.make("parent"),
+          title: "Parent",
+        },
+        checkout: {
+          mode: "head",
+          headCommit: "a".repeat(40),
+          snapshotCommit: "a".repeat(40),
+          bundleAttachmentId: "pending",
+          bundleByteSize: 1,
+          bundleSha256: "b".repeat(64),
+        },
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(resources));
+    expect(checkout.at(-1)?.result).toMatchObject({ code: "capability_denied" });
     const result = yield* toolkit
       .handle("t3_project_clone_for_move", {
         mode: "ensure",
@@ -1019,18 +1047,7 @@ it.effect("a client that is not a linked environment cannot clone a repository f
         canonicalKey: "github.com/octocat/t3code",
         title: "t3code",
       })
-      .pipe(
-        Stream.unwrap,
-        Stream.runCollect,
-        Effect.provide(
-          Layer.mergeAll(
-            dependencies,
-            Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
-            Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
-            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-          ),
-        ),
-      );
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(resources));
     expect(result.at(-1)?.result).toMatchObject({ code: "capability_denied" });
   }).pipe(Effect.provide(NodeServices.layer)),
 );

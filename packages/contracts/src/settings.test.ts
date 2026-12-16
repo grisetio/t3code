@@ -341,3 +341,14 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
+
+describe("ServerSettings.environmentTags", () => {
+  it("keeps the valid tags of a hand-edited file and rejects invalid ones in a patch", () => {
+    const tags = Array.from({ length: 20 }, (_, index) => `tag-${index}`);
+    expect(
+      decodeServerSettings({ environmentTags: [" GPU ", "gpu", "bad tag", ...tags] })
+        .environmentTags,
+    ).toEqual(["gpu", ...tags.slice(0, 15)]);
+    expect(() => decodeServerSettingsPatch({ environmentTags: ["GPU"] })).toThrow();
+  });
+});

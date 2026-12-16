@@ -1,8 +1,21 @@
-import { EnvironmentId, PeerLinkError } from "@t3tools/contracts";
+import {
+  AuthAccessWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  type AuthEnvironmentScope,
+  EnvironmentId,
+  PeerLinkError,
+} from "@t3tools/contracts";
 import * as Result from "effect/Result";
 import { describe, expect, it } from "vite-plus/test";
 
-import { linkBackOffer, linkBatchCandidates, linkBatchSummary, runLinkBatch } from "./linkBatch.ts";
+import {
+  canMintLinkAccess,
+  linkBackOffer,
+  linkBatchCandidates,
+  linkBatchSummary,
+  runLinkBatch,
+} from "./linkBatch.ts";
 import type { LinkableMachine } from "./linkRequest.ts";
 
 const machine = (name: string, overrides: Partial<LinkableMachine> = {}): LinkableMachine => ({
@@ -218,5 +231,58 @@ describe("runLinkBatch link back", () => {
     ]);
     expect(minted.filter((environmentId) => environmentId === id("source")).length).toBe(2);
     expect(linkBatchSummary(outcomes)).toEqual({ linked: 3, failed: [id("d")] });
+  });
+
+  it("links back at its own access and keeps a link back that appeared since the offer", async () => {
+    const reverse: Array<unknown> = [];
+    const minted: Array<[EnvironmentId, string]> = [];
+    await runLinkBatch({
+      machines: [machine("a")],
+      access: "full-access",
+      mint: async (environmentId, access) => {
+        minted.push([environmentId, access]);
+        return Result.succeed("code");
+      },
+      link: async () => Result.succeed(null),
+      back: {
+        source: machine("source"),
+        targets: new Set([id("a")]),
+        access: "read-only",
+        ifUnlinked: true,
+        link: async (_environmentId, input) => {
+          reverse.push(input);
+          return Result.succeed(null);
+        },
+      },
+      refreshLinks: () => {},
+    });
+    expect(minted).toEqual([
+      [id("a"), "full-access"],
+      [id("source"), "read-only"],
+    ]);
+    expect(reverse).toEqual([expect.objectContaining({ access: "read-only", ifUnlinked: true })]);
+  });
+});
+
+describe("canMintLinkAccess", () => {
+  const holding =
+    (...scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+    (scope: AuthEnvironmentScope) =>
+      scopes.includes(scope);
+
+  it("needs access:write and every scope the link's access grants", () => {
+    expect(
+      canMintLinkAccess(holding(AuthAccessWriteScope, AuthOrchestrationReadScope), "read-only"),
+    ).toBe(true);
+    expect(canMintLinkAccess(holding(AuthOrchestrationReadScope), "read-only")).toBe(false);
+    expect(
+      canMintLinkAccess(holding(AuthAccessWriteScope, AuthOrchestrationReadScope), "full-access"),
+    ).toBe(false);
+    expect(
+      canMintLinkAccess(
+        holding(AuthAccessWriteScope, AuthOrchestrationReadScope, AuthOrchestrationOperateScope),
+        "approval-required",
+      ),
+    ).toBe(true);
   });
 });

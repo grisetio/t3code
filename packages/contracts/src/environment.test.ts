@@ -1,9 +1,14 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import {
+  ExecutionEnvironmentDescriptor,
+  HostCapabilities,
+  parseEnvironmentTagInput,
+} from "./environment.ts";
 
 const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
+const decodeHostCapabilities = Schema.decodeUnknownSync(HostCapabilities);
 
 const descriptor = {
   environmentId: "environment-1",
@@ -47,5 +52,27 @@ describe("ExecutionEnvironmentDescriptor", () => {
         }).capabilities.serverInstallation,
       ).toBeUndefined();
     }
+  });
+});
+
+describe("HostCapabilities", () => {
+  it("drops values a newer server adds instead of failing the config", () => {
+    expect(
+      decodeHostCapabilities({
+        guiSession: true,
+        gpu: ["cuda", "future-gpu"],
+        runtimes: ["docker", "future-runtime"],
+        deviceApproval: "future-state",
+      }),
+    ).toEqual({ guiSession: true, gpu: ["cuda"], runtimes: ["docker"] });
+  });
+});
+
+describe("parseEnvironmentTagInput", () => {
+  it("keeps valid tags once, in order, and reports the rest", () => {
+    expect(parseEnvironmentTagInput(" GPU, home-lab  gpu,-bad,ok.1 ")).toEqual({
+      tags: ["gpu", "home-lab", "ok.1"],
+      invalid: ["-bad"],
+    });
   });
 });

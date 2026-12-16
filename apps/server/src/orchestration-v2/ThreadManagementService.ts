@@ -1,3 +1,5 @@
+import * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -431,7 +433,10 @@ export const ThreadManagementError = Schema.Union([
 ]);
 export type ThreadManagementError = typeof ThreadManagementError.Type;
 
-type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
+type ThreadManagementFailure =
+  | ThreadManagementError
+  | Orchestrator.OrchestratorV2Error
+  | DelegatedCheckoutService.CheckoutSealedError;
 
 export interface ThreadManagementServiceShape {
   readonly searchThreadStream: (
@@ -663,6 +668,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const checkouts = yield* DelegatedCheckoutService.makeAdmission;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -858,11 +864,42 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) =>
-    ensureCommandTranscripts(command).pipe(
+  const dispatch: ThreadManagementServiceShape["dispatch"] = Effect.fn(
+    "ThreadManagementService.dispatch",
+  )(function* (command) {
+    const run = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
     );
+    const threadId =
+      command.type === "delegated_task.request"
+        ? command.parentThreadId
+        : command.type === "message.dispatch" ||
+            command.type === "prepared-run.retry" ||
+            command.type === "queued-run.start" ||
+            command.type === "prepared-run.release" ||
+            command.type === "checkpoint.rollback" ||
+            (command.type === "thread.metadata.update" && command.continuation !== undefined)
+          ? command.threadId
+          : undefined;
+    if (threadId === undefined) return yield* run;
+    const row = yield* checkouts.lookup(threadId);
+    if (!row) return yield* run;
+    return yield* withWorkspaceLease(
+      row.worktree_path,
+      checkouts.assertWritable(threadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new Orchestrator.OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause,
+            }),
+        ),
+        Effect.andThen(run),
+      ),
+    );
+  });
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -969,7 +1006,8 @@ const make = Effect.gen(function* () {
 
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer and a receipt replay without a target turn need no workspace.
-    if (!missingSteeringTarget && dispatchMode.type !== "steer_active") {
+    const ephemeral = yield* checkouts.assertWritable(input.threadId, target.thread.worktreePath);
+    if (!ephemeral && !missingSteeringTarget && dispatchMode.type !== "steer_active") {
       yield* worktreeRestore
         .restore(target.thread)
         .pipe(

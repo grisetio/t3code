@@ -17,6 +17,7 @@ import { Tool, Toolkit } from "effect/ai";
 import {
   FetchHttpClient,
   HttpClient,
+  HttpRouter,
   HttpServer,
   HttpServerRequest,
   HttpServerResponse,
@@ -31,6 +32,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   descriptorOf,
   layerLinkingEnvironment,
+  peerHostCapabilities,
   servePeer,
   type ServedPeer,
 } from "./PeerLinks.testkit.ts";
@@ -636,4 +638,202 @@ it.effect(
         ).toMatchObject({ urls: [b.url] });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** Holds the first `/oauth/mcp/token` exchange it sees until `release`, after saying so. */
+const holdFirstTokenExchange = (
+  held: Deferred.Deferred<void>,
+  release: Deferred.Deferred<void>,
+) => {
+  let seen = false;
+  return HttpRouter.middleware(
+    (httpEffect) =>
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (request.method === "POST" && request.url.startsWith("/oauth/mcp/token") && !seen) {
+          seen = true;
+          yield* Deferred.succeed(held, undefined);
+          yield* Deferred.await(release);
+        }
+        return yield* httpEffect;
+      }),
+    { global: true },
+  );
+};
+
+it.effect(
+  "of two links racing to one machine, the one that lost keeps the winner's link and ends its own session there",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const held = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const b = yield* servePeer(
+          box,
+          McpHttpServer.toolkitRegistration(ProbeToolkit, probeHandlers),
+          holdFirstTokenExchange(held, release),
+        );
+        const a = yield* makeA(laptop);
+        const code = (access: "auto" | "full-access") =>
+          b.auth
+            .issuePairingCredential({ access, purpose: "peer-link" })
+            .pipe(Effect.map((pairing) => pairing.credential));
+
+        // The first has seen no link and is signing in when the second links.
+        const first = yield* a.links
+          .linkUnlessLinked({ url: b.url, pairingCode: yield* code("auto"), access: "auto" })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(held);
+        const second = yield* a.links.linkUnlessLinked({
+          url: b.url,
+          pairingCode: yield* code("full-access"),
+          access: "full-access",
+        });
+        expect(second.alreadyLinked).toBe(false);
+
+        yield* Deferred.succeed(release, undefined);
+        const lost = yield* Fiber.join(first);
+        expect(lost).toMatchObject({
+          alreadyLinked: true,
+          link: { environmentId: box.environmentId, access: "full-access" },
+        });
+        // Only the winner's session is left there, and its token still works here.
+        expect(yield* linkedSessions(b)).toHaveLength(1);
+        expect(yield* probe(a)).toEqual({
+          caller: "T3 Code · Laptop",
+          modes: "full-access/default",
+        });
+
+        // Without `ifUnlinked`, linking again replaces the link, as it always has.
+        const replaced = yield* a.links.link({
+          url: b.url,
+          pairingCode: yield* code("auto"),
+          access: "auto",
+        });
+        expect(replaced.access).toBe("auto");
+        expect(yield* linkedSessions(b)).toHaveLength(2);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps what a peer says of its machine, and shows it while the peer is away", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(
+        descriptorOf("environment-box", "Box", { hostCapabilities: true, environmentTags: true }),
+      );
+      yield* b.settings.updateSettings({ environmentTags: ["gpu", "home-lab"] });
+      const a = yield* makeA(laptop);
+      const linked = yield* a.links.link({
+        url: b.url,
+        pairingCode: (yield* b.auth.issuePairingCredential({
+          access: "auto",
+          purpose: "peer-link",
+        })).credential,
+        access: "auto",
+      });
+      const described = {
+        platform: { os: "linux", arch: "x64" },
+        hostCapabilities: peerHostCapabilities,
+        tags: ["gpu", "home-lab"],
+      };
+      expect(linked).toMatchObject(described);
+      expect(Option.getOrThrow(yield* a.links.get(box.environmentId))).toMatchObject(described);
+
+      // Listing an unreachable peer answers at once with what it last said.
+      yield* Ref.set(b.asleep, true);
+      const listing = yield* a.links.list.pipe(Effect.forkScoped);
+      yield* Queue.take(b.unanswered);
+      yield* TestClock.adjust(Duration.seconds(3));
+      const [listed] = yield* Fiber.join(listing);
+      expect(listed).toMatchObject({ status: "unreachable", ...described });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("an older peer gives only its platform, and a damaged row keeps what still reads", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      const linked = yield* a.links.link({
+        url: b.url,
+        pairingCode: (yield* b.auth.issuePairingCredential({
+          access: "auto",
+          purpose: "peer-link",
+        })).credential,
+        access: "auto",
+      });
+      expect(linked.platform).toEqual({ os: "linux", arch: "x64" });
+      expect(linked.hostCapabilities).toBeUndefined();
+      // B was never asked: it does not serve the metadata route.
+      expect((yield* Ref.get(b.bearers)).filter((bearer) => bearer.startsWith("Bearer "))).toEqual(
+        [],
+      );
+
+      yield* a.sql`UPDATE peer_environment_links SET metadata_json = ${"{not json"}`;
+      const unreadable = Option.getOrThrow(yield* a.links.get(box.environmentId));
+      expect(unreadable.platform).toBeUndefined();
+      expect(unreadable.environmentId).toBe(box.environmentId);
+
+      yield* a.sql`UPDATE peer_environment_links SET metadata_json = ${JSON.stringify({
+        platform: { os: "darwin", arch: "arm64" },
+        tags: ["Not A Tag"],
+      })}`;
+      const partial = Option.getOrThrow(yield* a.links.get(box.environmentId));
+      expect(partial.platform).toEqual({ os: "darwin", arch: "arm64" });
+      expect(partial.tags).toBeUndefined();
+      expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("reading a peer's metadata never renews the link's session there", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(
+        descriptorOf("environment-box", "Box", { hostCapabilities: true, environmentTags: true }),
+      );
+      const a = yield* makeA(laptop);
+      yield* a.links.link({
+        url: b.url,
+        pairingCode: (yield* b.auth.issuePairingCredential({
+          access: "auto",
+          purpose: "peer-link",
+        })).credential,
+        access: "auto",
+      });
+      const token = (yield* a.links.resolve(box.environmentId)).token;
+      const expiry = linkedSessions(b).pipe(
+        Effect.map((sessions) => sessions[0]?.expiresAt.epochMilliseconds),
+      );
+      const before = yield* expiry;
+
+      // Past the point where an active call would move the session's end out.
+      yield* TestClock.adjust(Duration.days(20));
+      const response = yield* HttpClient.get(`${b.url}/api/peer-link/metadata`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers["cache-control"]).toBe("no-store");
+      expect(response.headers["t3-link-expires-at"]).toBeUndefined();
+      expect(yield* response.json).toMatchObject({
+        environmentId: box.environmentId,
+        label: "Box",
+        hostCapabilities: peerHostCapabilities,
+      });
+      expect(yield* expiry).toBe(before);
+
+      // A browser, or anything but a link's session, is turned away.
+      const fromBrowser = yield* HttpClient.get(`${b.url}/api/peer-link/metadata`, {
+        headers: { authorization: `Bearer ${token}`, origin: "https://example.com" },
+      });
+      expect(fromBrowser.status).toBe(403);
+      const client = yield* b.auth.issueSession({ label: "Phone" });
+      const notALink = yield* HttpClient.get(`${b.url}/api/peer-link/metadata`, {
+        headers: { authorization: `Bearer ${client.token}` },
+      });
+      expect(notALink.status).toBe(401);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

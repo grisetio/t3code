@@ -8,6 +8,7 @@ import {
   PinIcon,
   PinOffIcon,
   RouteIcon,
+  TagsIcon,
 } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { useEffect, useEffectEvent, useState } from "react";
@@ -37,6 +38,7 @@ import { SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
+import { EnvironmentMetadata, EnvironmentTagsDialog } from "./EnvironmentTagsDialog";
 import { RenameEnvironmentDialog } from "./RenameEnvironmentDialog";
 import {
   ConnectionDiagnosisPanel,
@@ -175,6 +177,7 @@ export function SavedBackendListRow({
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [diagnosisOpen, setDiagnosisOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
   const environmentId = environment.environmentId;
   const unsupported = environment.connection.phase === "unsupported";
   const blocked = unsupported && !hasSavedBearerRoute(environment.entry);
@@ -354,6 +357,11 @@ export function SavedBackendListRow({
       }
       below={
         <>
+          <EnvironmentMetadata
+            compact
+            hostCapabilities={environment.serverConfig?.hostCapabilities}
+            tags={environment.serverConfig?.settings.environmentTags}
+          />
           {diagnosis ? (
             <ConnectionDiagnosisSummary
               diagnosis={diagnosis}
@@ -507,6 +515,10 @@ export function SavedBackendListRow({
             <PencilIcon />
             <T>Rename…</T>
           </MenuItem>
+          <MenuItem onClick={() => setTagsOpen(true)}>
+            <TagsIcon />
+            <T>Edit tags…</T>
+          </MenuItem>
           <MenuItem onClick={() => setRoutesOpen((open) => !open)}>
             <RouteIcon />
             {routesOpen ? gt`Hide routes` : gt`Routes`}
@@ -527,6 +539,11 @@ export function SavedBackendListRow({
           </MenuItem>
         </MenuPopup>
       </Menu>
+      <EnvironmentTagsDialog
+        open={tagsOpen}
+        onOpenChange={setTagsOpen}
+        target={{ environmentId, serverConfig: isConnected ? environment.serverConfig : null }}
+      />
       <RenameEnvironmentDialog
         open={renameOpen}
         onOpenChange={setRenameOpen}

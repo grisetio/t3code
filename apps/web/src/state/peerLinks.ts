@@ -1,27 +1,48 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
+  type LinkableMachine,
   linkableMachines,
   linkedEnvironmentNames,
   offersLinkedEnvironments,
 } from "@t3tools/client-runtime/link-request";
-import { linkBackOffer, type LinkBackOffer } from "@t3tools/client-runtime/link-batch";
+import {
+  canMintLinkAccess,
+  linkBackOffer,
+  linkWithMintedCode,
+  type LinkBackOffer,
+} from "@t3tools/client-runtime/link-batch";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import {
   createPeerLinkEnvironmentAtoms,
   linkThroughRoutes,
 } from "@t3tools/client-runtime/state/peerLinks";
-import { AuthAccessReadScope, AuthAccessWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  type AuthMcpClientAccess,
+  type EnvironmentId,
+  type PeerLinkBackResult,
+  type PeerLinkCreateInput,
+  PeerLinkError,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
-import { useContext, useEffect, useEffectEvent } from "react";
+import { useContext, useEffect, useEffectEvent, useState } from "react";
 
 import { useNowMinute } from "../hooks/useNowMinute";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { environmentAtomList, environmentIdsKey } from "./environmentAtomList";
 import { useEnvironmentIdentities, useEnvironments } from "./environments";
+import { mintPairingCodeOn } from "./peerPairingCode";
 import { environmentPresentations } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
-import { useEnvironmentsWithScope } from "./session";
+import { environmentSession, sessionHasScope, useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
@@ -159,7 +180,7 @@ export function useLinkBackOffers(
   const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
   const source = linkableMachines({
-    environments,
+    environments: environments.filter((environment) => environment.environmentId === sourceId),
     threadEnvironmentId: null,
     links: [],
     connect: discovery.environments,
@@ -176,10 +197,15 @@ export function useLinkBackOffers(
     )
     .map((target) => target.environmentId);
   const lists = useAtomValue(peerLinkListsAtom(environmentIdsKey(listed)));
+  const listByTarget = new Map(listed.map((id, index) => [id, lists[index]]));
   const offers = new Map<EnvironmentId, LinkBackOffer>();
+  const reciprocal = new Set<EnvironmentId>();
   for (const target of targets) {
     if (source === undefined) break;
-    const list = lists[listed.indexOf(target.environmentId)];
+    if (target.serverConfig?.environment.capabilities.peerReciprocalLink === true) {
+      reciprocal.add(target.environmentId);
+    }
+    const list = listByTarget.get(target.environmentId);
     offers.set(
       target.environmentId,
       linkBackOffer({
@@ -200,7 +226,125 @@ export function useLinkBackOffers(
   }
   return {
     source: source ?? null,
+    reciprocal,
     offerFor: (targetId: EnvironmentId | null): LinkBackOffer =>
       (targetId === null ? undefined : offers.get(targetId)) ?? NOT_OFFERED,
+  };
+}
+
+export const LINK_BACK_ACCESS = ["approval-required", "auto", "full-access"] as const;
+type LinkBackAccess = (typeof LINK_BACK_ACCESS)[number];
+
+export function useLinkBackAccess(sourceId: EnvironmentId, forward: AuthMcpClientAccess) {
+  const [picked, setPicked] = useState<LinkBackAccess | null>(null);
+  // Never round a read-only forward link up to an operating grant.
+  const value = picked ?? LINK_BACK_ACCESS.find((level) => level === forward) ?? null;
+  const allowed = useAtomValue(
+    environmentSession.sessionStateAtom(sourceId),
+    (session) =>
+      value !== null && canMintLinkAccess((scope) => sessionHasScope(session, scope), value),
+  );
+  return { value, allowed, onChange: setPicked, reset: () => setPicked(null) };
+}
+
+export function useLinkOnTarget() {
+  const link = useAtomCommand(peerLinkEnvironment.link, {
+    label: "link environment back",
+    // The failure cause holds the request, and with it the code.
+    reportFailure: false,
+    reportDefect: false,
+  });
+  return async (environmentId: EnvironmentId, input: PeerLinkCreateInput) => {
+    const result = await link({ environmentId, input });
+    return result._tag === "Success"
+      ? Result.succeed(result.value)
+      : Result.fail(squashAtomCommandFailure(result));
+  };
+}
+
+export interface LinkBackRequest {
+  readonly source: Pick<LinkableMachine, "environmentId" | "label" | "urls">;
+  readonly targetId: EnvironmentId;
+  readonly access: LinkBackAccess;
+  readonly ifUnlinked: boolean;
+}
+
+export function useDirectLinkBack() {
+  const linkOnTarget = useLinkOnTarget();
+  return ({ source, targetId, access, ifUnlinked }: LinkBackRequest) =>
+    linkWithMintedCode({
+      machine: source,
+      access,
+      ifUnlinked,
+      mint: mintPairingCodeOn,
+      link: (input) => linkOnTarget(targetId, input),
+    });
+}
+
+export const isPeerLinkError = Schema.is(PeerLinkError);
+
+export function useCoordinatedLinkBack() {
+  const request = useAtomCommand(peerLinkEnvironment.linkBack, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  return async ({
+    source,
+    targetId,
+    access,
+    ifUnlinked,
+  }: LinkBackRequest): Promise<PeerLinkBackResult | null> => {
+    const result = await request({
+      environmentId: source.environmentId,
+      input: {
+        environmentId: targetId,
+        access,
+        ifUnlinked,
+        ...(source.urls.length > 0 ? { urls: source.urls } : {}),
+      },
+    });
+    if (result._tag === "Success") return result.value;
+    if (isAtomCommandInterrupted(result)) return null;
+    const failure = squashAtomCommandFailure(result);
+    return {
+      kind: "failed",
+      failure: "other",
+      detail: isPeerLinkError(failure) ? failure.message : null,
+    };
+  };
+}
+
+export function useOptionalLinkBack(
+  sourceId: EnvironmentId,
+  targetId: EnvironmentId | null,
+  access: AuthMcpClientAccess,
+  enabled: boolean,
+) {
+  const offers = useLinkBackOffers(sourceId, targetId === null ? [] : [targetId], enabled);
+  const offer = offers.offerFor(targetId);
+  const picker = useLinkBackAccess(sourceId, access);
+  const [checkedFor, setCheckedFor] = useState<EnvironmentId | null>(null);
+  const checked = offer.kind === "offered" && targetId !== null && checkedFor === targetId;
+  const request: LinkBackRequest | null =
+    checked && offers.source !== null && picker.allowed && picker.value !== null
+      ? {
+          source: offers.source,
+          targetId,
+          access: picker.value,
+          ifUnlinked: offers.reciprocal.has(targetId),
+        }
+      : null;
+  return {
+    source: offers.source,
+    offer,
+    picker,
+    checked,
+    onCheckedChange: (next: boolean) => setCheckedFor(next ? targetId : null),
+    request,
+    ready: !checked || request !== null,
+    reset: () => {
+      setCheckedFor(null);
+      picker.reset();
+    },
   };
 }

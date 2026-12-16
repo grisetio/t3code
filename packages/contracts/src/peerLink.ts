@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 
 import { AuthEnvironmentScope, AuthMcpClientAccess } from "./auth.ts";
 import { EnvironmentId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import { EnvironmentTags, ExecutionEnvironmentPlatform, HostCapabilities } from "./environment.ts";
 
 /**
  * A link from this environment to another one (the peer). This environment
@@ -19,8 +20,22 @@ export const PeerLink = Schema.Struct({
   expiresAt: Schema.DateTimeUtc,
   lastReachedAt: Schema.NullOr(Schema.DateTimeUtc),
   lastError: Schema.NullOr(Schema.String),
+  /** What the peer last said of its machine; absent until read, or from older peers. */
+  platform: Schema.optionalKey(ExecutionEnvironmentPlatform),
+  hostCapabilities: Schema.optionalKey(HostCapabilities),
+  tags: Schema.optionalKey(EnvironmentTags),
 });
 export type PeerLink = typeof PeerLink.Type;
+
+/** What a peer says of itself to a link's session (`GET /api/peer-link/metadata`). */
+export const PeerLinkMetadata = Schema.Struct({
+  environmentId: EnvironmentId,
+  label: Schema.String,
+  platform: ExecutionEnvironmentPlatform,
+  hostCapabilities: Schema.optionalKey(HostCapabilities),
+  tags: Schema.optionalKey(EnvironmentTags),
+});
+export type PeerLinkMetadata = typeof PeerLinkMetadata.Type;
 
 /** Whether a link can be used now, as worked out when it is listed. */
 export const PeerLinkStatus = Schema.Literals(["reachable", "unreachable", "expired"]);
@@ -57,6 +72,8 @@ export const PeerLinkCreateInput = Schema.Struct({
   expectedEnvironmentId: Schema.optionalKey(EnvironmentId),
   /** What the user calls that environment, to name it when it cannot be reached. */
   expectedLabel: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Keep an existing active link to that environment as it is, rather than replacing it. */
+  ifUnlinked: Schema.optionalKey(Schema.Boolean),
 });
 export type PeerLinkCreateInput = typeof PeerLinkCreateInput.Type;
 
@@ -89,8 +106,14 @@ export class PeerLinkError extends Schema.TaggedError<PeerLinkError>()("PeerLink
   cause: Schema.optionalKey(Schema.Defect()),
 }) {}
 
+export const PeerLinkFailureKind = Schema.Literals([
+  "unreachable",
+  "code_refused",
+  "wrong_environment",
+  "other",
+]);
 /** What went wrong with one link, as a batch reports it per machine. */
-export type PeerLinkFailureKind = "unreachable" | "code_refused" | "wrong_environment" | "other";
+export type PeerLinkFailureKind = typeof PeerLinkFailureKind.Type;
 
 export const peerLinkFailureKind = (
   error: Pick<PeerLinkError, "reason" | "answeredAs">,
@@ -218,6 +241,66 @@ export const PeerLinkClientPairingResult = Schema.Union([
   }),
 ]);
 export type PeerLinkClientPairingResult = typeof PeerLinkClientPairingResult.Type;
+
+/**
+ * A linking environment asks the linked one, over the link, to link back to it with a pairing code
+ * the linking one minted (`POST /api/peer-link/reciprocal`).
+ */
+export const PeerLinkReciprocalRequest = Schema.Struct({
+  url: TrimmedNonEmptyString,
+  alternateUrls: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  pairingCode: TrimmedNonEmptyString,
+  access: AuthMcpClientAccess,
+  expectedEnvironmentId: EnvironmentId,
+  expectedLabel: Schema.optionalKey(TrimmedNonEmptyString),
+  ifUnlinked: Schema.optionalKey(Schema.Boolean),
+});
+export type PeerLinkReciprocalRequest = typeof PeerLinkReciprocalRequest.Type;
+
+const peerLinkBackLinked = Schema.Struct({
+  kind: Schema.Literal("linked"),
+  /** An active link back was already there and was kept. */
+  alreadyLinked: Schema.optionalKey(Schema.Boolean),
+});
+const peerLinkBackFailed = Schema.Struct({
+  kind: Schema.Literal("failed"),
+  failure: PeerLinkFailureKind,
+  detail: Schema.NullOr(Schema.String),
+});
+
+export const PeerLinkReciprocalResult = Schema.Union([peerLinkBackLinked, peerLinkBackFailed]);
+export type PeerLinkReciprocalResult = typeof PeerLinkReciprocalResult.Type;
+
+/** A client asks this environment to have a linked one link back here. */
+export const PeerLinkBackInput = Schema.Struct({
+  environmentId: EnvironmentId,
+  /** The access the link back gets here. */
+  access: AuthMcpClientAccess,
+  /** Where the linked environment should reach this one; this environment's own when absent. */
+  urls: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  ifUnlinked: Schema.optionalKey(Schema.Boolean),
+});
+export type PeerLinkBackInput = typeof PeerLinkBackInput.Type;
+
+export const PeerLinkBackResult = Schema.Union([
+  peerLinkBackLinked,
+  Schema.Struct({
+    kind: Schema.Literal("unsupported"),
+    reason: Schema.Literals([
+      /** The link is below full access, so it may not ask for a link back. */
+      "link_access",
+      /** The linked environment runs a version from before this. */
+      "version",
+      /** The linked environment refused: the beta is off there, or its policy forbids linking. */
+      "refused",
+      "unreachable",
+      /** This environment knows no address the linked one could reach it at. */
+      "no_reachable_address",
+    ]),
+  }),
+  peerLinkBackFailed,
+]);
+export type PeerLinkBackResult = typeof PeerLinkBackResult.Type;
 
 /** What a linking environment asks of the linked one, over the link, for one of its clients. */
 export const PeerLinkClientPairingRequest = Schema.Struct({

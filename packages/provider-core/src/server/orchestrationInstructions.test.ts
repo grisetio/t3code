@@ -218,3 +218,15 @@ describe("T3 orchestration instructions with device approval", () => {
     }
   });
 });
+
+it("distinguishes committed and dirty uploads for remote delegates", () => {
+  for (const field of [
+    "hostCapabilities",
+    "platform",
+    "tags",
+    'syncCheckout:"head"',
+    '"working-tree"',
+  ]) {
+    assert.include(T3_CODE_ORCHESTRATION_INSTRUCTIONS, field);
+  }
+});

@@ -289,6 +289,7 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
+import * as HostCapabilities from "./environment/HostCapabilities.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
@@ -401,6 +402,7 @@ const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   remoteOpenTargets: Pick<RemoteOpenTargets.RemoteOpenTargets["Service"], "resolveTargets">,
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
+  hostCapabilities: Pick<HostCapabilities.HostCapabilities["Service"], "get">,
   environmentLabel: Effect.Effect<string>,
   scratchRoot: Effect.Effect<Option.Option<string>>,
   options?: { readonly discoveryDeltas?: boolean },
@@ -459,6 +461,12 @@ const withLateConfigDiscovery = <E, R>(
     Stream.map((endpoints) => ({ type: "directEndpointsResolved" as const, endpoints })),
   );
 
+  // The snapshot has whatever detection had found by then; deliver the first or a refreshed answer.
+  const lateHostCapabilities = Stream.fromEffect(hostCapabilities.get).pipe(
+    Stream.filter((capabilities) => !sameJsonValue(capabilities, config.hostCapabilities)),
+    Stream.map((capabilities) => ({ type: "hostCapabilitiesResolved" as const, capabilities })),
+  );
+
   // A Git check that timed out during the snapshot left scratch off; deliver it once Git answers.
   const lateScratchRoot =
     config.scratchWorkspaceRoot === undefined
@@ -473,7 +481,10 @@ const withLateConfigDiscovery = <E, R>(
     labelledUpdates,
     Stream.merge(
       lateEditorConfig,
-      Stream.merge(lateRemoteOpenTargets, Stream.merge(lateDirectEndpoints, lateScratchRoot)),
+      Stream.merge(
+        lateRemoteOpenTargets,
+        Stream.merge(lateDirectEndpoints, Stream.merge(lateHostCapabilities, lateScratchRoot)),
+      ),
     ),
   ).pipe(
     Stream.mapAccum(
@@ -525,6 +536,22 @@ const withLateConfigDiscovery = <E, R>(
                       version: 1,
                       type: "discoveryUpdated",
                       payload: { directEndpoints: event.endpoints },
+                    }
+                  : { version: 1, type: "snapshot", config: next },
+              ],
+            ];
+          }
+          case "hostCapabilitiesResolved": {
+            if (sameJsonValue(current.hostCapabilities, event.capabilities)) return [current, []];
+            const next = { ...current, hostCapabilities: event.capabilities };
+            return [
+              next,
+              [
+                discoveryDeltas
+                  ? {
+                      version: 1,
+                      type: "discoveryUpdated",
+                      payload: { hostCapabilities: event.capabilities },
                     }
                   : { version: 1, type: "snapshot", config: next },
               ],
@@ -2122,6 +2149,7 @@ export const layerWsRpc = (
       const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
       const remoteOpenTargets = yield* RemoteOpenTargets.RemoteOpenTargets;
       const directEndpoints = yield* DirectEndpoints.DirectEndpoints;
+      const hostCapabilities = yield* HostCapabilities.HostCapabilities;
       const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
       const review = yield* ReviewService.ReviewService;
       const vcsProvisioning = yield* VcsProvisioningService.VcsProvisioningService;
@@ -2450,6 +2478,7 @@ export const layerWsRpc = (
           auth,
           scratchWorkspaceRoot,
           lastEventLoopStall,
+          detectedHostCapabilities,
         } = yield* Effect.all(
           {
             keybindingsConfig: options.omitKeybindings
@@ -2461,6 +2490,8 @@ export const layerWsRpc = (
             auth: serverAuth.getDescriptor(),
             scratchWorkspaceRoot: managedFolders.scratchRoot,
             lastEventLoopStall: eventLoopMonitor.latestNoticeableStall,
+            // Never waits: detection that has not finished arrives as a discovery update.
+            detectedHostCapabilities: hostCapabilities.peek,
           },
           { concurrency: "unbounded" },
         );
@@ -2512,6 +2543,9 @@ export const layerWsRpc = (
           issues: keybindingsConfig.issues,
           providers,
           ...discovery,
+          ...(Option.isSome(detectedHostCapabilities)
+            ? { hostCapabilities: detectedHostCapabilities.value }
+            : {}),
           observability: {
             logsDirectoryPath: config.logsDir,
             localTracingEnabled: true,
@@ -3631,6 +3665,7 @@ export const layerWsRpc = (
           peerClientPairing.request(input, currentSession),
         [WS_METHODS.peerLinksPairLink]: (input) =>
           peerClientPairing.requestForLink(input, currentSession),
+        [WS_METHODS.peerLinksLinkBack]: (input) => peerClientPairing.linkBack(input),
         [WS_METHODS.peerLinksAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),
@@ -4602,6 +4637,7 @@ export const layerWsRpc = (
                 },
                 { resolveTargets: () => remoteOpenTargets.resolveSettledTargets() },
                 { resolve: () => directDiscovery.settled },
+                hostCapabilities,
                 serverEnvironment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
                 managedFolders.settledScratchRoot,
                 { discoveryDeltas: input.discoveryDeltas === true },

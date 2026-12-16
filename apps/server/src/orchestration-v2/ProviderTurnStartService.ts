@@ -1,3 +1,4 @@
+import * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -467,6 +468,7 @@ export const layer: Layer.Layer<
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const projects = yield* ProjectService.ProjectService;
+    const checkouts = yield* DelegatedCheckoutService.makeAdmission;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -1170,6 +1172,31 @@ export const layer: Layer.Layer<
           });
         },
       );
+      const checkout = DelegatedCheckoutService.mayUseCheckout(
+        input.threadId,
+        projection.thread.worktreePath,
+      )
+        ? yield* checkouts.lookup(input.threadId, projection.thread.worktreePath)
+        : undefined;
+      if (
+        checkout &&
+        (checkout.sealed_at !== null ||
+          projection.thread.worktreePath !== checkout.worktree_path ||
+          !(yield* fileSystem
+            .exists(checkout.worktree_path)
+            .pipe(Effect.orElseSucceed(() => false))))
+      ) {
+        const error = new DelegatedCheckoutService.CheckoutSealedError({
+          threadId: input.threadId,
+        });
+        yield* settleStartFailure({
+          signal: "checkout-sealed",
+          title: "Delegated checkout unavailable",
+          error,
+          message: error.message,
+        });
+        return;
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS
@@ -1296,7 +1323,9 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+      const recreateResult = yield* Effect.result(
+        checkout ? Effect.undefined : restoreMissingWorktree(projection.thread),
+      );
       if (recreateResult._tag === "Failure") {
         if (input.willRetry === true) return yield* recreateResult.failure;
         const { worktreePath } = projection.thread;
@@ -1317,8 +1346,9 @@ export const layer: Layer.Layer<
       }
       if (recreateResult.success !== undefined)
         yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
-      const recreated =
-        recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
+      const recreated = checkout
+        ? undefined
+        : (recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread)));
       if (recreated !== undefined) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.

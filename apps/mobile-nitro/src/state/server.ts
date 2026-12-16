@@ -3,18 +3,22 @@ import {
   createOutdatedServerDescriptionCommand,
   createOutdatedServerUpdateCommand,
 } from "@t3tools/client-runtime/state/outdatedServerUpdate";
+import { canMintLinkAccess } from "@t3tools/client-runtime/link-batch";
 import { createServerEnvironmentAtoms } from "@t3tools/client-runtime/state/server";
 import {
   createEnvironmentSessionAtoms,
   sessionDeniesScope,
 } from "@t3tools/client-runtime/state/session";
 import {
+  AuthAccessWriteScope,
   type AuthEnvironmentScope,
+  AuthMcpClientAccess,
   type AuthSessionState,
   type EnvironmentId,
   sessionGrantsScope,
 } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { useMemo } from "react";
 
 import { connectionAtomRuntime, serverConfigOptions } from "../connection/runtime.ts";
 import { appAtomRegistry } from "./registry.ts";
@@ -81,4 +85,50 @@ export function useEnvironmentScopeDenied(
       : environmentSession.sessionStateAtom(environmentId),
     (result) => sessionDeniesScope(result, scope),
   );
+}
+
+/** The link access levels this session on `environmentId` may mint a pairing code for. */
+export function useMintableLinkAccess(
+  environmentId: EnvironmentId | null,
+): ReadonlySet<AuthMcpClientAccess> {
+  // Selected as a string: every revalidation emits a new result.
+  const key = useAtomValue(
+    environmentId === null
+      ? NO_SESSION_STATE_ATOM
+      : environmentSession.sessionStateAtom(environmentId),
+    (result) => {
+      const session = AsyncResult.getOrElse(result, () => null);
+      if (result._tag === "Failure" || session === null) return "";
+      const holds = (scope: AuthEnvironmentScope) => sessionGrantsScope(session, scope);
+      return AuthMcpClientAccess.literals
+        .filter((access) => canMintLinkAccess(holds, access))
+        .join(",");
+    },
+  );
+  return useMemo(() => new Set(key === "" ? [] : (key.split(",") as AuthMcpClientAccess[])), [key]);
+}
+
+/** The environments, `\n`-joined, where the session holds `access:write`. */
+const writableEnvironmentsAtom = Atom.family((key: string) =>
+  Atom.make((get) =>
+    key === ""
+      ? ""
+      : key
+          .split("\n")
+          .filter((id) =>
+            sessionHasScope(
+              get(environmentSession.sessionStateAtom(id as EnvironmentId)),
+              AuthAccessWriteScope,
+            ),
+          )
+          .join("\n"),
+  ).pipe(Atom.withLabel(`nitro:session:writable:${key}`)),
+);
+
+/** Which of `environmentIds` this session may create links on (`access:write`). */
+export function useWritableEnvironments(
+  environmentIds: ReadonlyArray<EnvironmentId>,
+): ReadonlySet<EnvironmentId> {
+  const key = useAtomValue(writableEnvironmentsAtom(environmentIds.join("\n")));
+  return useMemo(() => new Set(key === "" ? [] : (key.split("\n") as EnvironmentId[])), [key]);
 }

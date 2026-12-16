@@ -16939,6 +16939,7 @@
   "2b382086196fdd96": "Distro predeterminada",
   "dd2ebe5b11195240": "Los cambios de exposición de red reinician el backend y deben controlarse donde se inicia el proceso del servidor.",
   "a7f525695195f5b3": "Cambiar nombre…",
+  "5e689ee2ca420c15": "Editar etiquetas…",
   "5efa21c55ba2ac54": "Esta conexión puede crear enlaces de acceso, pero no puede ver los clientes autorizados.",
   "40335d08877bc746": "Aplicando…",
   "84fc63fcbcce915e": "¿Desactivar HTTPS de Tailscale?",
@@ -17260,6 +17261,23 @@
   "621b9cb6cfa5b290": "Emparejar directamente",
   "219bc3612d646a01": "Quitar ruta",
   "e2095f820dbc3072": ["vía ", ["route"]],
+  "528eec918f725b01": "Conéctate a este entorno para editar sus etiquetas.",
+  "82ac57acba71727f": "Actualiza T3 Code en este entorno para editar sus etiquetas.",
+  "3f195dd504d65f70": [
+    "La etiqueta «",
+    ["tag"],
+    "» no es válida. Empieza por una letra o un número. Usa hasta 32 letras, números, puntos, guiones bajos o guiones."
+  ],
+  "d4c00b7fa0c7b005": "Usa hasta 16 etiquetas.",
+  "57884db7bf759d3a": ["Por ejemplo, ", ["examples"]],
+  "2e21182ff3bf3893": "Las etiquetas ayudan a los agentes a elegir esta máquina. Sepáralas con comas o espacios. Se guardan en minúsculas.",
+  "c1fdf153780cfba3": ["Quitar la etiqueta ", ["tag"]],
+  "8501f97c304168e8": "Aprobación del dispositivo",
+  "4ff486deb82a7398": "Aprobación del dispositivo instalada",
+  "a249757d04399b26": "Etiquetas del entorno",
+  "fc05d4fb26dd6f1a": "Etiquetas",
+  "77c643fa62b03f28": "Plataforma",
+  "fe3950a5a487ed9d": "Capacidades",
   "b6c07ff58fac32f9": "Este navegador",
   "8d7e603e04935522": "Mayús-clic o Mayús-arrastrar para seleccionar varias",
   "fd4641ee78daf931": "Buscar una máquina en el mapa",
@@ -17535,7 +17553,6 @@
     ]
   ],
   "68e242fbb4e1a37a": "vincula con",
-  "dcc6b032569c1cb0": "Vincular de vuelta…",
   "27f71c8c19d5b9e2": "Olvidando…",
   "fe2704928c9f0189": "Olvidar",
   "01e73558dca53712": "Acceso",
@@ -17964,18 +17981,6 @@
       }
     ]
   ],
-  "c604e6989b8bf55c": ["Vincular también cada máquina de vuelta a ", ["source"]],
-  "5a8ca4ebed2d794c": ["Los agentes de allí podrán trabajar también en ", ["source"], "."],
-  "54aec45464f14415": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [0, " máquina queda vinculada en un sentido."],
-        "other": [0, " máquinas quedan vinculadas en un sentido."]
-      }
-    ]
-  ],
   "d0b7b6ce548dcd16": [
     [
       "count",
@@ -17986,12 +17991,43 @@
       }
     ]
   ],
+  "f5507fadc6fed5a1": ["Acceso en ", ["source"]],
+  "d7045dac12007be9": "Elegir acceso",
+  "2ad32f59c832cfcf": ["Tu sesión en ", ["source"], " no puede conceder este nivel de acceso."],
+  "c604e6989b8bf55c": ["Vincular también cada máquina de vuelta a ", ["source"]],
+  "6cb06b0b48367329": ["Vincular también ", ["target"], " de vuelta a ", ["source"]],
+  "5a8ca4ebed2d794c": ["Los agentes de allí podrán trabajar también en ", ["source"], "."],
+  "0af6c0790a164197": [
+    "Los agentes de ",
+    ["target"],
+    " podrán trabajar también en ",
+    ["source"],
+    "."
+  ],
+  "54aec45464f14415": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [0, " máquina queda vinculada en un sentido."],
+        "other": [0, " máquinas quedan vinculadas en un sentido."]
+      }
+    ]
+  ],
   "8e3378b526d615f4": "Vincular varios…",
   "b550d04490078bda": "Así los agentes de aquí podrán iniciar hilos en cada máquina que elijas, enviarles mensajes y esperarlos. Cada vínculo aparece en Clientes autorizados, en Compartir y acceso de esa máquina, donde se puede revocar.",
   "e1c2c3bd84d7bcd7": "Esta app no está conectada a ninguna de las máquinas que elegiste.",
   "c2553b323479499a": "Esta app no conoce otras máquinas. Añádelas primero en Entornos.",
   "18b1d4d42b945b34": "Máquinas",
   "03860d65c4052ab5": "Comprobando qué máquinas ya están vinculadas…",
+  "1b3c01d717e311cd": "Solo un vínculo con acceso completo puede solicitar un vínculo de vuelta.",
+  "4d0f9a85897847a9": "Actualiza T3 Code en el entorno vinculado para crear el vínculo de vuelta.",
+  "678b512ec36a5ba4": "El entorno vinculado rechazó la solicitud. Comprueba su configuración de vínculos y su política.",
+  "08b3012d44e47e14": "No se puede acceder al entorno vinculado.",
+  "73208d9da91f26cd": "Esta máquina vinculada no puede acceder a ninguna dirección de este entorno.",
+  "e439ac426369a66e": [["target"], " ya tiene un vínculo con ", ["source"]],
+  "be1a182fabe9aacd": ["Se vinculó ", ["target"], " de vuelta a ", ["source"]],
+  "f9d267be945341da": ["No se pudo vincular ", ["target"], " de vuelta a ", ["source"]],
   "6ae265d3fb660da8": "No se pudieron cargar los entornos vinculados",
   "0b6c86f601844b68": "No hay entornos vinculados",
   "d50466100b38d76a": "Vincula otra máquina que ejecute T3 Code, como un VPS, para que los agentes de aquí puedan iniciar y controlar hilos allí.",
@@ -18000,7 +18036,6 @@
   "0e731b3862330fb5": "No se pudo vincular el entorno",
   "97f7b4eb0cb13847": [["source"], " y ", ["target"], " vinculados en ambos sentidos"],
   "eb9b861bbe2728a8": [["label"], " vinculado"],
-  "f9d267be945341da": ["No se pudo vincular ", ["target"], " de vuelta a ", ["source"]],
   "e01e1cfb9b6fd380": ["Vincular ", ["source"], " con ", ["target"]],
   "bda91b2c8428f104": [
     ["via"],
@@ -18009,14 +18044,6 @@
     " con acceso total, así que obtiene el código de emparejamiento. No hay que pegar ningún código."
   ],
   "d7417ba9f3a49bf5": "Desde Compartir y acceso allí, o t3 pair",
-  "6cb06b0b48367329": ["Vincular también ", ["target"], " de vuelta a ", ["source"]],
-  "0af6c0790a164197": [
-    "Los agentes de ",
-    ["target"],
-    " podrán trabajar también en ",
-    ["source"],
-    "."
-  ],
   "390b19792f7b1601": [
     "¿Olvidar ",
     ["label"],
@@ -18031,9 +18058,12 @@
     " para cerrar también la sesión allí."
   ],
   "135dc50eb50cd920": "No se pudo olvidar el vínculo",
+  "dcc6b032569c1cb0": "Vincular de vuelta…",
+  "0ef81801f003d9d7": ["Vincular ", ["target"], " de vuelta a ", ["source"]],
   "130e51beb6cf5aad": "Vincular un entorno",
   "122c3e355699e69d": "Así los agentes de aquí podrán iniciar hilos allí, enviarles mensajes y esperarlos. Aparece en Clientes autorizados, en Compartir y acceso de ese entorno, donde se puede revocar.",
   "dc9a0b68d101e904": "Ya está vinculado. Vincularlo de nuevo lo renueva con el acceso que elijas.",
+  "d85697655ddf8922": "El vínculo existente conserva su nivel de acceso.",
   "9920fdb274a59504": "Preferir",
   "ca272a649715dd4d": "Normal",
   "796905c02c52d80b": "Con menos frecuencia",
@@ -21580,7 +21610,6 @@
   "6cc80e231e32f6d3": "Atajos de teclado",
   "c1d65ff684515b18": "Tareas programadas",
   "6d094f19f872ffda": "Herramientas",
-  "8501f97c304168e8": "Aprobación del dispositivo",
   "d539069ef50b4453": "Control de versiones e issues",
   "e3c934558953f8ae": "Compartir y acceso",
   "cb42df13dee0dc91": "Secretos",
@@ -21775,6 +21804,8 @@
   "2188f8c4a49df39f": "pull request pr revisión guiada guía preferencias gusto prompt personalizado",
   "461a015c5a76d153": "comandos scripts configuración ejecutar servidor de desarrollo checkout worktree t3.json importar",
   "fa837fdbe5649031": "carpetas seguidas multi repo espacio de trabajo code-workspace volver a escanear añadir carpeta",
+  "224247c367b53e9d": "Etiquetas del entorno",
+  "7b6818971c2992e4": "máquina etiquetas nombres servidor capacidades selección agente",
   "56530cce23d87a06": "Icono del entorno",
   "1101a5eddb2993e3": "máquina glifo barra lateral mac mini studio portátil escritorio servidor nube vm",
   "5c848638dd4603b3": "apagar encender desactivar activar servidor local agentes solo remoto reiniciar",

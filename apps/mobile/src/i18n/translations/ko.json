@@ -2546,6 +2546,36 @@
   "bae722e02c33e562": [["version"], " · 최신 ", ["latest"]],
   "02d00026151dc9b2": "환경의 머신에서 이 제공자를 업데이트하세요.",
   "028bf979f151d2a6": [["provider"], " 업데이트"],
+  "c654bdb20929e598": "Agents pick a machine by its tags, such as gpu or home-lab.",
+  "a9c744b211a180ea": "Tags",
+  "06a72698845c9278": [
+    "Not valid tags: ",
+    ["tags"],
+    ". Use lowercase letters, numbers, dots, dashes and underscores, up to 32 characters, starting with a letter or number."
+  ],
+  "d7f9f6dd7ab8baec": "Up to 16 tags.",
+  "7a94b9df115fc804": "Host",
+  "78258a630e2c20fe": [["environment"], "에서 연결됨"],
+  "795a90347cecb382": "만료되었습니다. 새 페어링 코드로 다시 연결하세요.",
+  "5b60debdda719afc": "지금 응답하지 않습니다.",
+  "03620c7b7897054d": [
+    [
+      "count",
+      "plural",
+      {
+        "other": [["count"], "일 후 만료"]
+      }
+    ]
+  ],
+  "b76bd86598f18228": "연결 가능",
+  "924e0352121dc0b3": "Unlink",
+  "1f54fca50d099b89": "Tap again to unlink. Agents here stop working there.",
+  "9ce420d0ff177d71": [["target"], " already links back to ", ["source"], "."],
+  "e9bf5087e7a3d6a4": "Link back…",
+  "764376d3b7421b38": "What agents there may do here",
+  "0af6c0790a164197": ["Agents on ", ["target"], " can then work on ", ["source"], " too."],
+  "39b198b273068df8": "연결하는 중…",
+  "b99a1372e730f8ce": "연결",
   "8a8ff278f0e01f14": "클라우드 환경 새로 고침",
   "27c4ea0622dd8d08": "아직 연결된 환경이 없습니다.",
   "20fb17df3ae85930": "+를 탭하여 추가하세요.",
@@ -3003,6 +3033,10 @@
   "9689e15f797be904": "페어링",
   "e1bd85c4f298dc02": "환경 추가",
   "b7fb5519c4fee282": "원격",
+  "90e1ef609e516583": "연결된 환경",
+  "3eab880d368dba3c": "link back",
+  "c42486fe693ee06f": "tags",
+  "e9a73fbc876aa3f7": "host capabilities",
   "09c824c2dfe2fb8c": "알림",
   "5de16c52eebfced6": "푸시",
   "5cd5f0f321150acb": "알림",
@@ -3119,7 +3153,6 @@
   "d8869422c5aa73ba": "단순 사이드바",
   "389e6062b31e2e28": "프로젝트별 그룹화",
   "d9de4536f5f3e2f0": "프로젝트 폴더",
-  "90e1ef609e516583": "연결된 환경",
   "ff10e831e3611536": "빠른 워크트리 체크아웃",
   "356b52cd742988fa": "백그라운드 압축",
   "fcac476519a8afec": "에이전트 피드백",
@@ -3464,10 +3497,34 @@
   "a51bc05af73b61af": ["이 계정이 로그인된 ", ["provider"], " 구성 폴더를 입력하세요."],
   "5b811fe10c8da6b8": "아직 사용할 수 없음",
   "fc230b458d2e6847": [["channel"], " 릴리스가 없습니다."],
+  "1cb83c6d5c66c697": "Device approval unavailable",
+  "395e8a379944ad45": "Device approval not installed",
+  "4ff486deb82a7398": "Device approval installed",
+  "ad95b6bd6f30044e": "Device approval enrolled",
+  "3186606d722369bc": "GUI session",
+  "d557be90543d4ce5": ["GPU: ", ["gpu"]],
+  "3d66d3a4f1a26e64": ["Virtualization: ", ["kinds"]],
+  "9e41c0bae5f34947": ["Runtimes: ", ["runtimes"]],
   "eef2e73fa6620cea": "markdown 포크에서 고정",
   "5da8957fc626070a": [["module"], "에 포함됨"],
   "eb98e651a49c646d": "bundled native library",
   "ef54905141390481": "bundled on Android",
+  "0a3a27e8d9c10225": ["Linked ", ["target"], " back to ", ["source"], "."],
+  "6a00861e89b9cadf": ["Could not link ", ["target"], " back: ", ["reason"]],
+  "e2df8f4185d8c5d5": ["Only a link with full access can ask ", ["target"], " to link back."],
+  "fde30f5058c2ccdb": [["target"], " needs a newer version of ", ["product"], " to link back."],
+  "0f7e6a79e431c3a1": [
+    ["target"],
+    " refused: Linked environments is off there, or its policy does not allow linking."
+  ],
+  "1cff9fa20bf9d6b1": ["Could not link ", ["target"], " back: it is not answering."],
+  "2a51b46c9aff6857": [
+    "Could not link ",
+    ["target"],
+    " back: ",
+    ["source"],
+    " knows no address it can be reached at."
+  ],
   "6ab64ac5ef3524e8": "스캔한 QR 코드에 페어링 URL이 없습니다.",
   "7437bb452487e077": [["branch"], " · from origin"],
   "dacb40d170b2af7d": "매일",
@@ -3702,11 +3759,12 @@
   ],
   "522b0a03d2b2eae6": "이곳의 에이전트가 그곳에서 할 수 있는 작업",
   "fde8fd880acb2505": "Choose folder…",
-  "39b198b273068df8": "연결하는 중…",
   "08b6c2cfe79acd94": "이동 중…",
   "2fe2e8bfed08e676": "페이지를 사용할 수 없음",
   "cbb0ab0547a749c5": "읽기 전용",
   "9240bd2df689ab30": "프로젝트와 스레드를 읽습니다. 시작, 메시지 전송, 변경은 할 수 없습니다.",
+  "d26de7a81846b0bf": "Did not link back: another machine was linked.",
+  "77d78340d2d4b9bd": ["Linking ", ["target"], " back…"],
   "a6acbdd310cb0a6e": "이 환경에 머신 연결",
   "3b9e74970ae903b3": ["이 환경에 ", ["target"], " 연결"],
   "6f9afd26b0a99540": "머신 선택…",
@@ -3739,7 +3797,7 @@
   ],
   "90b84919bd5cb1a2": "이곳의 에이전트도 그곳에서 이곳의 자체 모드보다 더 많은 권한을 얻지 않습니다. 그곳에서 시작한 스레드는 해당 환경 자체의 스레드, 프로젝트, 설정을 변경할 수 없습니다.",
   "27c5912abdd81aef": "이 링크 사용",
-  "b99a1372e730f8ce": "연결",
+  "6cb06b0b48367329": ["Also link ", ["target"], " back to ", ["source"]],
   "3736b4f57bef5d72": "켜기",
   "1ea17acfdb86b419": "대신 페어링 코드 사용",
   "f5416717675d12c3": "연결됨",
@@ -10889,6 +10947,16 @@
   ],
   "ca4c9a2f87404e30": "머신",
   "84612fadbee54841": "연결됨",
+  "83c0d59db1e338a7": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [0, " machine"],
+        "other": [0, " machines"]
+      }
+    ]
+  ],
   "dbc792cc6573e39b": [
     [
       "linked",
@@ -10916,19 +10984,46 @@
   "b550d04490078bda": "그러면 이곳의 에이전트가 선택한 각 머신에서 스레드를 시작하고, 메시지를 보내고, 기다릴 수 있습니다. 각 연결은 해당 머신의 공유 및 액세스에서 승인된 클라이언트에 표시되며 그곳에서 취소할 수 있습니다.",
   "c2553b323479499a": "이 앱이 아는 다른 머신이 없습니다. 먼저 환경에서 추가하세요.",
   "03860d65c4052ab5": "이미 연결된 머신을 확인하는 중…",
-  "78258a630e2c20fe": [["environment"], "에서 연결됨"],
-  "795a90347cecb382": "만료되었습니다. 새 페어링 코드로 다시 연결하세요.",
-  "5b60debdda719afc": "지금 응답하지 않습니다.",
-  "03620c7b7897054d": [
-    [
-      "count",
-      "plural",
-      {
-        "other": [["count"], "일 후 만료"]
-      }
-    ]
+  "18534bfd898748ca": ["Checking whether ", ["target"], " already links back…"],
+  "62630d494c5f2efe": [
+    "Connect this app to ",
+    ["target"],
+    " to link it back, or give this link full access so ",
+    ["source"],
+    " can ask it."
   ],
-  "b76bd86598f18228": "연결 가능",
+  "617fd3cb1252685d": ["Link ", ["target"], " back"],
+  "650fb65cb3fbecc9": "Link back",
+  "057bea3fb5a52024": [
+    "Agents on ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " can then work on ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " too. The link from ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " stays as it is."
+  ],
+  "bda637e1e0aaa12a": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " asks ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " over their link, with a pairing code it creates for this."
+  ],
   "4c6b2d924da2c94d": "아직 연결된 환경이 없습니다.",
   "28494052dfb4647a": [
     {
@@ -11642,6 +11737,10 @@
   "ebecc712208e02ad": [["address"], " · 자동으로 찾음"],
   "5a6ecd53c23f1ef1": [["address"], " · 직접 페어링됨"],
   "369d06ab8037283f": "사용 중으로 표시된 경로에 적용됩니다. 다른 경로는 권한이 다를 수 있으며 확인하지 않았습니다.",
+  "92edc0b5b449b42c": "No tags",
+  "d7c0a292ce1a19d2": "This connection cannot change this environment's settings.",
+  "99a646af07e96ea9": "Save tags",
+  "e556621bdff56831": "Detected on this machine. Agents use it to choose where to run work.",
   "09b131a81b2a523b": "OpenRouter 로그인을 시작할 수 없습니다. 다시 시도하세요.",
   "02157f2744ed96c4": "OpenRouter가 이 로그인을 받아들이지 않았습니다. 다시 로그인하세요.",
   "293d38ac52586556": "OpenRouter에 연결할 수 없습니다. 다시 시도하세요.",
@@ -12169,6 +12268,7 @@
   "8ecb601325fea12b": [["title"], " 열기"],
   "d9209e3f3cade31a": [["title"], " 다시 불러오기"],
   "12f0890f800baa7a": "페이지를 사용할 수 없음",
+  "ba237325fda0dfed": "the machine",
   "481373fbd4042755": "이곳의 액세스를 관리하는 세션만 응답할 수 있습니다.",
   "a5df4321e1820773": "그러면 이곳의 에이전트가 그곳에서 스레드를 시작하고, 메시지를 보내고, 기다릴 수 있습니다. 해당 머신의 공유 및 액세스에서 승인된 클라이언트에 표시되며 그곳에서 취소할 수 있습니다.",
   "9cab5bd6475291cf": "이 주소 확인",

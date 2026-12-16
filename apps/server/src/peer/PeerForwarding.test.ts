@@ -47,10 +47,19 @@ import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
 import * as ThreadImportService from "../orchestration-v2/ThreadImportService.ts";
-import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
+import {
+  descriptorOf,
+  layerLinkingEnvironment,
+  linkTo,
+  peerHostCapabilities,
+  servePeer,
+} from "./PeerLinks.testkit.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
-const box = descriptorOf("environment-box", "Box");
+const box = descriptorOf("environment-box", "Box", {
+  hostCapabilities: true,
+  environmentTags: true,
+});
 const boxProject = ProjectId.make("project:box");
 const boxThread = ThreadId.make("thread:box-auto");
 const boxRun = RunId.make("run:box-auto");
@@ -428,6 +437,7 @@ it.effect("an agent here works on a linked environment's threads within its own 
       const linkSession = yield* Ref.make("");
       const b = yield* serveBox(seen, linkSession);
       const a = yield* makeLaptop;
+      yield* b.settings.updateSettings({ environmentTags: ["lab"] });
       yield* linkTo(a.links, b, "auto");
       yield* Ref.set(linkSession, (yield* b.linkedSessions)[0]!.sessionId);
 
@@ -435,7 +445,15 @@ it.effect("an agent here works on a linked environment's threads within its own 
       expect(listed.structuredContent).toMatchObject({
         environmentId: laptop.environmentId,
         links: [
-          { environmentId: box.environmentId, label: "Box", status: "reachable", access: "auto" },
+          {
+            environmentId: box.environmentId,
+            label: "Box",
+            status: "reachable",
+            access: "auto",
+            platform: box.platform,
+            hostCapabilities: peerHostCapabilities,
+            tags: ["lab"],
+          },
         ],
       });
 

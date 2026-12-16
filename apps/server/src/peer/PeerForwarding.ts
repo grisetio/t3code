@@ -178,7 +178,9 @@ const make = Effect.gen(function* () {
     const { caller, limits } = yield* forwardingCaller(scope);
     if (
       caller !== undefined &&
-      (toolName === "t3_thread_launch" || toolName === "t3_thread_send")
+      (toolName === "t3_delegated_checkout_launch" ||
+        toolName === "t3_thread_launch" ||
+        toolName === "t3_thread_send")
     ) {
       yield* assertAccountAllowed(caller.id, { environmentId });
     }
@@ -315,6 +317,11 @@ const make = Effect.gen(function* () {
           access: link.access,
           expiresAt: DateTime.formatIso(link.expiresAt),
           lastError: link.lastError,
+          ...(link.platform === undefined ? {} : { platform: link.platform }),
+          ...(link.hostCapabilities === undefined
+            ? {}
+            : { hostCapabilities: link.hostCapabilities }),
+          ...(link.tags === undefined ? {} : { tags: link.tags }),
         })),
         notListed: NOT_LISTED,
       };

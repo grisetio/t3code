@@ -1427,6 +1427,18 @@ describe("OrchestratorMcpService provider resolution", () => {
       );
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        for (const target of [undefined, { environmentId: scope.environmentId }]) {
+          const error = yield* service
+            .delegateTask(scope, {
+              task: "Review",
+              isolation: "worktree",
+              syncCheckout: "head",
+              ...(target === undefined ? {} : { target }),
+            })
+            .pipe(Effect.flip);
+          assert.equal(error.code, "invalid_request");
+          assert.include(error.message, "another linked machine");
+        }
         const waiting = yield* service
           .delegateTask(scope, { task: "Review the change.", mode: "wait" })
           .pipe(Effect.forkChild);

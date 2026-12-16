@@ -17019,6 +17019,7 @@
   "2b382086196fdd96": "Distribution par défaut",
   "dd2ebe5b11195240": "Les changements d’exposition réseau redémarrent le backend et doivent être gérés là où le processus serveur est lancé.",
   "a7f525695195f5b3": "Renommer…",
+  "5e689ee2ca420c15": "Modifier les étiquettes…",
   "5efa21c55ba2ac54": "Cette connexion peut créer des liens d’accès, mais ne peut pas voir les clients autorisés.",
   "40335d08877bc746": "Application…",
   "84fc63fcbcce915e": "Désactiver Tailscale HTTPS ?",
@@ -17348,6 +17349,23 @@
   "621b9cb6cfa5b290": "Associer directement",
   "219bc3612d646a01": "Supprimer la route",
   "e2095f820dbc3072": ["via ", ["route"]],
+  "528eec918f725b01": "Connectez-vous à cet environnement pour modifier ses étiquettes.",
+  "82ac57acba71727f": "Mettez à jour T3 Code sur cet environnement pour modifier ses étiquettes.",
+  "3f195dd504d65f70": [
+    "Étiquette « ",
+    ["tag"],
+    " » invalide. Commencez par une lettre ou un chiffre. Utilisez au maximum 32 lettres, chiffres, points, traits de soulignement ou traits d’union."
+  ],
+  "d4c00b7fa0c7b005": "Utilisez au maximum 16 étiquettes.",
+  "57884db7bf759d3a": ["Par exemple, ", ["examples"]],
+  "2e21182ff3bf3893": "Les étiquettes aident les agents à choisir cette machine. Séparez-les par des virgules ou des espaces. Elles sont enregistrées en minuscules.",
+  "c1fdf153780cfba3": ["Supprimer l’étiquette ", ["tag"]],
+  "8501f97c304168e8": "Approbation par l’appareil",
+  "4ff486deb82a7398": "Approbation par l’appareil installée",
+  "a249757d04399b26": "Étiquettes de l’environnement",
+  "fc05d4fb26dd6f1a": "Étiquettes",
+  "77c643fa62b03f28": "Plateforme",
+  "fe3950a5a487ed9d": "Fonctionnalités",
   "b6c07ff58fac32f9": "Ce navigateur",
   "8d7e603e04935522": "Maj-clic ou Maj-glisser pour en sélectionner plusieurs",
   "fd4641ee78daf931": "Trouver une machine sur la carte",
@@ -17623,7 +17641,6 @@
     ]
   ],
   "68e242fbb4e1a37a": "est associé à",
-  "dcc6b032569c1cb0": "Associer en retour…",
   "27f71c8c19d5b9e2": "Oubli en cours…",
   "fe2704928c9f0189": "Oublier",
   "01e73558dca53712": "Accès",
@@ -18046,9 +18063,34 @@
       }
     ]
   ],
+  "d0b7b6ce548dcd16": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Associer ", 0, " machine"],
+        "other": ["Associer ", 0, " machines"]
+      }
+    ]
+  ],
+  "f5507fadc6fed5a1": ["Accès sur ", ["source"]],
+  "d7045dac12007be9": "Choisir l’accès",
+  "2ad32f59c832cfcf": [
+    "Votre session sur ",
+    ["source"],
+    " ne peut pas accorder ce niveau d’accès."
+  ],
   "c604e6989b8bf55c": ["Associer aussi chaque machine en retour à ", ["source"]],
+  "6cb06b0b48367329": ["Associer aussi ", ["target"], " en retour à ", ["source"]],
   "5a8ca4ebed2d794c": [
     "Les agents de ces machines pourront alors aussi travailler sur ",
+    ["source"],
+    "."
+  ],
+  "0af6c0790a164197": [
+    "Les agents de ",
+    ["target"],
+    " pourront alors aussi travailler sur ",
     ["source"],
     "."
   ],
@@ -18062,22 +18104,20 @@
       }
     ]
   ],
-  "d0b7b6ce548dcd16": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Associer ", 0, " machine"],
-        "other": ["Associer ", 0, " machines"]
-      }
-    ]
-  ],
   "8e3378b526d615f4": "Associer plusieurs…",
   "b550d04490078bda": "Les agents d’ici pourront alors lancer des fils sur chaque machine choisie, leur envoyer des messages et les attendre. Chaque association apparaît sous Clients autorisés dans Partage et accès de la machine concernée, où elle peut être révoquée.",
   "e1c2c3bd84d7bcd7": "Cette app n’est connectée à aucune des machines choisies.",
   "c2553b323479499a": "Cette app ne connaît aucune autre machine. Ajoutez-les d’abord dans Environnements.",
   "18b1d4d42b945b34": "Machines",
   "03860d65c4052ab5": "Vérification des machines déjà associées…",
+  "1b3c01d717e311cd": "Seule une association avec accès complet permet de demander une association en retour.",
+  "4d0f9a85897847a9": "Mettez à jour T3 Code sur l’environnement associé pour l’associer en retour.",
+  "678b512ec36a5ba4": "L’environnement associé a refusé la demande. Vérifiez ses paramètres d’association et sa politique.",
+  "08b3012d44e47e14": "L’environnement associé est inaccessible.",
+  "73208d9da91f26cd": "Cet environnement n’a aucune adresse accessible depuis la machine associée.",
+  "e439ac426369a66e": [["target"], " est déjà associé à ", ["source"]],
+  "be1a182fabe9aacd": [["target"], " a été associé en retour à ", ["source"]],
+  "f9d267be945341da": ["Impossible d’associer ", ["target"], " en retour à ", ["source"]],
   "6ae265d3fb660da8": "Impossible de charger les environnements associés",
   "0b6c86f601844b68": "Aucun environnement associé",
   "d50466100b38d76a": "Associez une autre machine qui exécute T3 Code, comme un VPS, pour que les agents d’ici puissent y lancer et piloter des fils.",
@@ -18086,7 +18126,6 @@
   "0e731b3862330fb5": "Impossible d’associer l’environnement",
   "97f7b4eb0cb13847": [["source"], " et ", ["target"], " associés dans les deux sens"],
   "eb9b861bbe2728a8": [["label"], " associé"],
-  "f9d267be945341da": ["Impossible d’associer ", ["target"], " en retour à ", ["source"]],
   "e01e1cfb9b6fd380": ["Associer ", ["source"], " à ", ["target"]],
   "bda91b2c8428f104": [
     ["via"],
@@ -18095,14 +18134,6 @@
     " en accès complet et récupère donc le code d’appairage. Aucun code à coller."
   ],
   "d7417ba9f3a49bf5": "Depuis Partage et accès sur cette machine, ou t3 pair",
-  "6cb06b0b48367329": ["Associer aussi ", ["target"], " en retour à ", ["source"]],
-  "0af6c0790a164197": [
-    "Les agents de ",
-    ["target"],
-    " pourront alors aussi travailler sur ",
-    ["source"],
-    "."
-  ],
   "390b19792f7b1601": [
     "Oublier ",
     ["label"],
@@ -18117,9 +18148,12 @@
     " pour y fermer aussi la session."
   ],
   "135dc50eb50cd920": "Impossible d’oublier l’association",
+  "dcc6b032569c1cb0": "Associer en retour…",
+  "0ef81801f003d9d7": ["Associer ", ["target"], " en retour à ", ["source"]],
   "130e51beb6cf5aad": "Associer un environnement",
   "122c3e355699e69d": "Les agents d’ici pourront alors lancer des fils là-bas, leur envoyer des messages et les attendre. L’association apparaît sous Clients autorisés dans Partage et accès de cet environnement, où elle peut être révoquée.",
   "dc9a0b68d101e904": "Déjà associé. Associer à nouveau renouvelle l’association avec l’accès que vous choisissez.",
+  "d85697655ddf8922": "L’association existante conserve son niveau d’accès.",
   "9920fdb274a59504": "Privilégier",
   "ca272a649715dd4d": "Normal",
   "796905c02c52d80b": "Moins souvent",
@@ -21706,7 +21740,6 @@
   "6cc80e231e32f6d3": "Raccourcis clavier",
   "c1d65ff684515b18": "Tâches planifiées",
   "6d094f19f872ffda": "Outils",
-  "8501f97c304168e8": "Approbation par l’appareil",
   "d539069ef50b4453": "Gestion de versions et tickets",
   "e3c934558953f8ae": "Partage et accès",
   "cb42df13dee0dc91": "Secrets",
@@ -21901,6 +21934,8 @@
   "2188f8c4a49df39f": "pull request pr revue guidée guide préférences goût prompt personnalisé",
   "461a015c5a76d153": "commandes scripts configuration exécuter serveur de dev extraction worktree t3.json importer",
   "fa837fdbe5649031": "dossiers suivis multi dépôt espace de travail code-workspace réanalyser ajouter dossier",
+  "224247c367b53e9d": "Étiquettes de l’environnement",
+  "7b6818971c2992e4": "machine étiquettes libellés hôte fonctionnalités choix agent",
   "56530cce23d87a06": "Icône de l’environnement",
   "1101a5eddb2993e3": "machine glyphe barre latérale mac mini studio portable bureau serveur cloud vm",
   "5c848638dd4603b3": "désactiver activer serveur local agents distant uniquement redémarrer",

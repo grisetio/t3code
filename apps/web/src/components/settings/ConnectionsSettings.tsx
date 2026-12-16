@@ -3,7 +3,14 @@ import { m as resolveMessage } from "~/i18n/messages";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { SessionPermissions } from "./SessionPermissions";
 import { useSearch } from "@tanstack/react-router";
-import { ChevronRightIcon, EllipsisIcon, PencilIcon, PinIcon, PinOffIcon } from "lucide-react";
+import {
+  ChevronRightIcon,
+  EllipsisIcon,
+  PencilIcon,
+  PinIcon,
+  PinOffIcon,
+  TagsIcon,
+} from "lucide-react";
 import { useAtom, useAtomValue } from "@effect/atom-react";
 import { Fragment, type ReactNode, useState } from "react";
 import { T, useGT, useMessages, Var, plural, part } from "gt-react";
@@ -50,6 +57,7 @@ import { LocalEnvironmentSetting } from "./LocalEnvironmentSetting";
 import { useSearchableSetting } from "./settingsSearch";
 import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
+import { EnvironmentMetadata, EnvironmentTagsDialog } from "./EnvironmentTagsDialog";
 import { RenameEnvironmentDialog } from "./RenameEnvironmentDialog";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { EnvironmentsMap } from "./EnvironmentsMap";
@@ -288,9 +296,12 @@ function ConnectionsSettingsContent({
   const handleSetEnvironmentPinned = useSetEnvironmentPinned();
   const primaryEnvironmentId = primaryEnvironment?.environmentId ?? null;
   const accessEnvironment = useEnvironment(accessEnvironmentId);
-  // Pinned when the dialog opens, so a change of selection never renames another server.
-  const [renameEnvironmentId, setRenameEnvironmentId] = useState<EnvironmentId | null>(null);
-  const renameEnvironment = useEnvironment(renameEnvironmentId);
+  // Pin the dialog to the machine it opened for even if the selection changes.
+  const [editing, setEditing] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly field: "name" | "tags";
+  } | null>(null);
+  const editedEnvironment = useEnvironment(editing?.environmentId ?? null);
   // Desktop network, Tailscale, and WSL controls change the backend this app spawned.
   const isPrimaryAccess =
     accessEnvironmentId !== null && accessEnvironmentId === primaryEnvironmentId;
@@ -1286,22 +1297,15 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
   );
 
   const accessServerConfig = accessEnvironment?.serverConfig ?? null;
-  const renameDialog = renameEnvironment ? (
-    <RenameEnvironmentDialog
-      open
-      onOpenChange={(open) => {
-        if (!open) setRenameEnvironmentId(null);
-      }}
-      target={{
-        environmentId: renameEnvironment.environmentId,
-        label: renameEnvironment.label,
-        serverConfig:
-          renameEnvironment.connection.phase === "connected"
-            ? renameEnvironment.serverConfig
-            : null,
-      }}
-    />
-  ) : null;
+  const editTarget = editedEnvironment && {
+    environmentId: editedEnvironment.environmentId,
+    label: editedEnvironment.label,
+    serverConfig:
+      editedEnvironment.connection.phase === "connected" ? editedEnvironment.serverConfig : null,
+  };
+  const handleEditOpenChange = (open: boolean) => {
+    if (!open) setEditing(null);
+  };
   const accessPolicy = accessServerConfig?.managedPolicy;
   const previewTunnelDenial =
     managedCapabilityDenial(accessPolicy, "previewTunnel", m) ??
@@ -1311,7 +1315,11 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
   const primarySettings = (
     <>
       {accessEnvironmentPicker}
-      {renameDialog}
+      {editTarget && editing?.field === "name" ? (
+        <RenameEnvironmentDialog open onOpenChange={handleEditOpenChange} target={editTarget} />
+      ) : editTarget && editing?.field === "tags" ? (
+        <EnvironmentTagsDialog open onOpenChange={handleEditOpenChange} target={editTarget} />
+      ) : null}
       {accessEnvironmentId !== null ? (
         <>
           <SettingsSection
@@ -1364,15 +1372,33 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
                       environmentId={accessEnvironmentId}
                       serverConfig={accessServerConfig}
                     />
-                    <MenuItem onClick={() => setRenameEnvironmentId(accessEnvironmentId)}>
+                    <MenuItem
+                      onClick={() =>
+                        setEditing({ environmentId: accessEnvironmentId, field: "name" })
+                      }
+                    >
                       <PencilIcon />
                       <T>Rename…</T>
+                    </MenuItem>
+                    <MenuItem
+                      onClick={() =>
+                        setEditing({ environmentId: accessEnvironmentId, field: "tags" })
+                      }
+                    >
+                      <TagsIcon />
+                      <T>Edit tags…</T>
                     </MenuItem>
                   </MenuPopup>
                 </Menu>
               ) : null
             }
           >
+            <div className="px-3 py-2 empty:hidden sm:px-4">
+              <EnvironmentMetadata
+                hostCapabilities={accessServerConfig?.hostCapabilities}
+                tags={accessServerConfig?.settings.environmentTags}
+              />
+            </div>
             {accessServerConfig?.managedPolicy ? (
               <div className="px-3 py-2 sm:px-4">
                 <ManagedByOrganization policy={accessServerConfig.managedPolicy} />

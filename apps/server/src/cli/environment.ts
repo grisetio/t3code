@@ -2,6 +2,10 @@ import {
   AuthMcpClientAccess,
   ENVIRONMENT_NAME_MAX_LENGTH,
   EnvironmentId,
+  type HostCapabilities,
+  normalizeEnvironmentTags,
+  parseEnvironmentTagInput,
+  type PeerLinkBackResult,
   PeerLinkError,
   peerLinkFailureKind,
   type PeerLinkSummary,
@@ -22,10 +26,13 @@ import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { resolveServerEnvironmentLabel } from "../environment/ServerEnvironmentLabel.ts";
+import * as PeerClientPairing from "../peer/PeerClientPairing.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -40,6 +47,30 @@ import {
 } from "./config.ts";
 import { readSettingsObject, resolveSettingsPaths, updateSettingsFile } from "./theme.ts";
 
+/** A refused or unreachable link is an expected outcome: print its message, not a stack. */
+const asUserError = <A, E, R>(effect: Effect.Effect<A, E | PeerLinkError, R>) =>
+  effect.pipe(
+    Effect.catchIf(Schema.is(PeerLinkError), (error) =>
+      Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),
+    ),
+  );
+
+const layerPeerLinks = PeerLinks.layer.pipe(
+  Layer.provide(Layer.mergeAll(ServerSecretStore.layer, SqlitePersistence.layerCliConfig)),
+  Layer.provideMerge(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  Layer.provide(
+    ServerSettings.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ServerSecretStore.layer,
+          SqlitePersistence.layerCliConfig,
+          ManagedPolicy.layer,
+        ),
+      ),
+    ),
+  ),
+);
+
 /**
  * Links live in this environment's database and secret store, so these
  * commands work whether or not its server is running.
@@ -53,29 +84,42 @@ const runWithPeerLinks = Effect.fn("environment.runWithPeerLinks")(function* <A,
   const config = yield* resolveCliAuthConfig(flags, logLevel, options);
   return yield* PeerLinks.PeerLinks.pipe(
     Effect.flatMap(run),
-    // A refused or unreachable link is an expected outcome: print its message, not a stack.
-    Effect.catchIf(Schema.is(PeerLinkError), (error) =>
-      Effect.fail(new CliError.UserError({ cause: error, userMessage: error.message })),
-    ),
+    asUserError,
     Effect.provide(
-      PeerLinks.layer.pipe(
-        Layer.provide(Layer.mergeAll(ServerSecretStore.layer, SqlitePersistence.layerCliConfig)),
-        Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
-        Layer.provide(
-          ServerSettings.layer.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                ServerSecretStore.layer,
-                SqlitePersistence.layerCliConfig,
-                ManagedPolicy.layer,
-              ),
-            ),
-          ),
-        ),
+      layerPeerLinks.pipe(
         Layer.provide(ServerConfig.layer(config)),
         Layer.provide(
           Layer.succeed(References.MinimumLogLevel, options?.quietLogs ? "Error" : config.logLevel),
         ),
+      ),
+    ),
+  );
+});
+
+/**
+ * Links, and asks linked environments to link back. The pairing code for a link back is minted in
+ * this environment's database, and the linked one signs in with it at this environment's server,
+ * which must be running at the address given or at one of its own.
+ */
+const runWithLinkBack = Effect.fn("environment.runWithLinkBack")(function* <A, E>(
+  flags: CliAuthLocationFlags,
+  run: (
+    links: PeerLinks.PeerLinks["Service"],
+    pairing: PeerClientPairing.PeerClientPairing["Service"],
+  ) => Effect.Effect<A, E>,
+) {
+  const logLevel = yield* GlobalFlag.LogLevel;
+  const config = yield* resolveCliAuthConfig(flags, logLevel);
+  return yield* Effect.all([PeerLinks.PeerLinks, PeerClientPairing.PeerClientPairing]).pipe(
+    Effect.flatMap(([links, pairing]) => run(links, pairing)),
+    asUserError,
+    Effect.provide(
+      PeerClientPairing.layer.pipe(
+        Layer.provide(DirectEndpoints.layer),
+        Layer.provideMerge(layerPeerLinks),
+        Layer.provide(EnvironmentAuth.layerRuntime),
+        Layer.provide(ServerConfig.layer(config)),
+        Layer.provide(Layer.succeed(References.MinimumLogLevel, config.logLevel)),
       ),
     ),
   );
@@ -90,15 +134,95 @@ const encodeLinks = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.toEncoded(Schema.Unknown))),
 );
 
+/** One line of what a peer last said of its machine, such as `linux x64; gpu cuda; runtimes docker`. */
+const describeMachine = (link: PeerLinkSummary) => {
+  const capabilities: HostCapabilities = link.hostCapabilities ?? {};
+  const parts = [
+    ...(link.platform === undefined ? [] : [`${link.platform.os} ${link.platform.arch}`]),
+    ...(capabilities.guiSession === undefined
+      ? []
+      : [capabilities.guiSession ? "desktop session" : "no desktop session"]),
+    ...[
+      ["gpu", capabilities.gpu],
+      ["virtualization", capabilities.virtualization],
+      ["runtimes", capabilities.runtimes],
+    ].flatMap(([name, values]) =>
+      values !== undefined && typeof values !== "string" && values.length > 0
+        ? [`${name} ${values.join(", ")}`]
+        : [],
+    ),
+    ...(capabilities.deviceApproval === undefined
+      ? []
+      : [`device approval ${capabilities.deviceApproval}`]),
+  ];
+  return parts.length === 0 ? "" : `\n  ${parts.join("; ")}`;
+};
+
 const formatLinks = (links: ReadonlyArray<PeerLinkSummary>) =>
   links.length === 0
     ? "No linked environments.\n"
     : `${links
         .map(
           (link) =>
-            `${link.label} (${link.environmentId})\n  ${link.status}, access ${link.access}, expires ${DateTime.formatIso(link.expiresAt)}\n  ${link.urls.join(", ")}${link.lastError === null ? "" : `\n  last error: ${link.lastError}`}`,
+            `${link.label} (${link.environmentId})\n  ${link.status}, access ${link.access}, expires ${DateTime.formatIso(link.expiresAt)}\n  ${link.urls.join(", ")}${describeMachine(link)}${link.tags === undefined || link.tags.length === 0 ? "" : `\n  tags: ${link.tags.join(", ")}`}${link.lastError === null ? "" : `\n  last error: ${link.lastError}`}`,
         )
         .join("\n\n")}\n`;
+
+const LINK_BACK_UNSUPPORTED = {
+  link_access: (label: string) =>
+    `Only a full-access link can ask ${label} to link back. Link it with --access full-access first.`,
+  version: (label: string) =>
+    `${label} runs a T3 Code version that cannot link back. Update it, then try again.`,
+  refused: (label: string) => `${label} refused to link back here.`,
+  unreachable: (label: string) => `${label} did not answer.`,
+  no_reachable_address: (label: string, urlFlag: string) =>
+    `This environment has no https or Tailscale address ${label} could reach. Pass one with ${urlFlag}.`,
+} as const;
+
+/** Says how a link back went, and whether it leaves the other environment linked here. */
+const describeLinkBack = (label: string, result: PeerLinkBackResult, urlFlag = "--url") => {
+  switch (result.kind) {
+    case "linked":
+      return {
+        linked: true,
+        text:
+          result.alreadyLinked === true
+            ? `${label} already links here; that link was left as it is.`
+            : `${label} now links here.`,
+      };
+    case "unsupported":
+      return { linked: false, text: LINK_BACK_UNSUPPORTED[result.reason](label, urlFlag) };
+    case "failed":
+      return {
+        linked: false,
+        text: `${label} could not link back: ${FAILURE_KIND_LABELS[result.failure]}${result.detail === null ? "" : `: ${result.detail}`}`,
+      };
+  }
+};
+
+export class EnvironmentLinkBackError extends Schema.TaggedError<EnvironmentLinkBackError>()(
+  "EnvironmentLinkBackError",
+  { detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+const reciprocalAccessFlag = Flag.Literals("reciprocal-access", AuthMcpClientAccess.literals).pipe(
+  Flag.withDescription(
+    "After linking, have the other environment link back here with this access. Needs --access full-access.",
+  ),
+  Flag.optional,
+);
+
+const ownUrlFlag = (name: string) =>
+  Flag.String(name).pipe(
+    Flag.withDescription(
+      "Where the other environment can reach this one (https, or a Tailscale address). Defaults to this machine's own.",
+    ),
+    Flag.atLeast(0),
+  );
 
 export class EnvironmentLinkUsageError extends Schema.TaggedError<EnvironmentLinkUsageError>()(
   "EnvironmentLinkUsageError",
@@ -235,6 +359,8 @@ const environmentLinkCommand = Command.make("link", {
     ),
     Flag.withDefault("approval-required" as const),
   ),
+  reciprocalAccess: reciprocalAccessFlag,
+  reciprocalUrl: ownUrlFlag("reciprocal-url"),
 }).pipe(
   Command.withDescription(
     "Link another T3 Code environment, so agents here can work there. It shows up there under Authorized clients in Settings → Sharing & access, where it can be revoked.",
@@ -251,6 +377,11 @@ const environmentLinkCommand = Command.make("link", {
             detail: "--from takes its addresses and pairing codes from the file.",
           });
         }
+        if (Option.isSome(flags.reciprocalAccess)) {
+          return yield* new EnvironmentLinkUsageError({
+            detail: "--reciprocal-access links one environment back; it does not take --from.",
+          });
+        }
         const text = yield* readLinkBatch(flags.from.value);
         return yield* runWithPeerLinks(flags, (links) => linkBatch(links, text, flags.access));
       }
@@ -261,17 +392,45 @@ const environmentLinkCommand = Command.make("link", {
       }
       const url = flags.url.value;
       const pairingCode = flags.pairingCode.value;
-      return yield* runWithPeerLinks(flags, (links) =>
+      const linkThere = Effect.fn("environment.linkThere")(function* (
+        links: PeerLinks.PeerLinks["Service"],
+      ) {
+        const linked = yield* links.link({
+          url,
+          alternateUrls: flags.alternateUrl,
+          pairingCode,
+          access: flags.access,
+        });
+        yield* Console.log(
+          `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
+        );
+        return linked;
+      });
+      if (Option.isNone(flags.reciprocalAccess)) {
+        return yield* runWithPeerLinks(flags, (links) => linkThere(links).pipe(Effect.asVoid));
+      }
+      if (flags.access !== "full-access") {
+        return yield* new EnvironmentLinkUsageError({
+          detail: "--reciprocal-access requires --access full-access.",
+        });
+      }
+      const reciprocalAccess = flags.reciprocalAccess.value;
+      return yield* runWithLinkBack(flags, (links, pairing) =>
         Effect.gen(function* () {
-          const linked = yield* links.link({
-            url,
-            alternateUrls: flags.alternateUrl,
-            pairingCode,
-            access: flags.access,
+          const linked = yield* linkThere(links);
+          // The link there stands whatever the link back does.
+          const back = yield* pairing.linkBack({
+            environmentId: linked.environmentId,
+            access: reciprocalAccess,
+            urls: flags.reciprocalUrl,
           });
-          yield* Console.log(
-            `Linked ${linked.label} (${linked.environmentId}) with ${linked.access} access, until ${DateTime.formatIso(linked.expiresAt)}.\n`,
-          );
+          const outcome = describeLinkBack(linked.label, back, "--reciprocal-url");
+          yield* Console.log(`${outcome.text}\n`);
+          if (!outcome.linked) {
+            return yield* new EnvironmentLinkBackError({
+              detail: `Linked ${linked.label}, but it did not link back.`,
+            });
+          }
         }),
       );
     }),
@@ -289,6 +448,38 @@ const environmentListCommand = Command.make("list", { ...authLocationFlags, json
           yield* Console.log(flags.json ? `${yield* encodeLinks(listed)}\n` : formatLinks(listed));
         }),
       { quietLogs: flags.json },
+    ),
+  ),
+);
+
+const environmentLinkBackCommand = Command.make("link-back", {
+  ...authLocationFlags,
+  environmentId: Argument.String("environment-id").pipe(
+    Argument.withDescription("The linked environment's id, from `t3 environment list`."),
+    Argument.withSchema(Schema.String.pipe(Schema.decodeTo(Schema.toType(EnvironmentId)))),
+  ),
+  access: Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
+    Flag.withDescription("What the other environment's agents may do here."),
+  ),
+  url: ownUrlFlag("url"),
+}).pipe(
+  Command.withDescription(
+    "Have an environment this one links to at full access link back here, so its agents can work here too. The link there is left as it is.",
+  ),
+  Command.withHandler((flags) =>
+    runWithLinkBack(flags, (links, pairing) =>
+      Effect.gen(function* () {
+        const back = yield* pairing.linkBack({
+          environmentId: flags.environmentId,
+          access: flags.access,
+          urls: flags.url,
+        });
+        const stored = yield* links.get(flags.environmentId);
+        const label = Option.isSome(stored) ? stored.value.label : flags.environmentId;
+        const outcome = describeLinkBack(label, back);
+        if (!outcome.linked) return yield* new EnvironmentLinkBackError({ detail: outcome.text });
+        yield* Console.log(`${outcome.text}\n`);
+      }),
     ),
   ),
 );
@@ -386,13 +577,103 @@ const environmentNameCommand = Command.make("name", {
   ),
 );
 
+export class EnvironmentTagsUsageError extends Schema.TaggedError<EnvironmentTagsUsageError>()(
+  "EnvironmentTagsUsageError",
+  { detail: Schema.String },
+) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+const readEnvironmentTags = Effect.fn("environment.readEnvironmentTags")(function* (
+  settingsPath: string,
+) {
+  const { settings } = yield* readSettingsObject(settingsPath);
+  const saved = settings.environmentTags;
+  return Array.isArray(saved)
+    ? normalizeEnvironmentTags(saved.filter((tag): tag is string => typeof tag === "string"))
+    : [];
+});
+
+const printTags = (tags: ReadonlyArray<string>) =>
+  Console.log(tags.length === 0 ? "No tags.\n" : `${tags.join(" ")}\n`);
+
+const environmentTagsListCommand = Command.make("list", { baseDir: baseDirFlag }).pipe(
+  Command.withDescription("Show this environment's tags."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const { settingsPath } = yield* resolveSettingsPaths(flags.baseDir);
+      yield* printTags(yield* readEnvironmentTags(settingsPath));
+    }),
+  ),
+);
+
+/**
+ * Writes `environmentTags` in settings.json, so it works with the server stopped; a running
+ * server reads the file as it is saved, and linked environments see the tags on their next read.
+ */
+const environmentTagsSetCommand = Command.make("set", {
+  baseDir: baseDirFlag,
+  tags: Argument.String("tag").pipe(
+    Argument.withDescription("Tags such as `gpu` or `home-lab`, replacing the current ones."),
+    Argument.atLeast(1),
+  ),
+}).pipe(
+  Command.withDescription("Replace this environment's tags, so agents can pick it by them."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const { tags, invalid } = parseEnvironmentTagInput(flags.tags.join(" "));
+      if (invalid.length > 0) {
+        return yield* new EnvironmentTagsUsageError({
+          detail: `Not a tag: ${invalid.join(", ")}. Use lowercase letters, digits, ".", "_" or "-", starting with a letter or digit, up to 32 characters.`,
+        });
+      }
+      const saved = normalizeEnvironmentTags(tags);
+      if (saved.length < tags.length) {
+        return yield* new EnvironmentTagsUsageError({
+          detail: `Give at most ${saved.length} tags.`,
+        });
+      }
+      const { settingsPath } = yield* resolveSettingsPaths(flags.baseDir);
+      yield* updateSettingsFile(settingsPath, (settings) => ({
+        ...settings,
+        environmentTags: saved,
+      }));
+      yield* printTags(saved);
+    }),
+  ),
+);
+
+const environmentTagsClearCommand = Command.make("clear", { baseDir: baseDirFlag }).pipe(
+  Command.withDescription("Remove all of this environment's tags."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const { settingsPath } = yield* resolveSettingsPaths(flags.baseDir);
+      yield* updateSettingsFile(settingsPath, ({ environmentTags: _tags, ...rest }) => rest);
+      yield* Console.log("Cleared this environment's tags.\n");
+    }),
+  ),
+);
+
+const environmentTagsCommand = Command.make("tags").pipe(
+  Command.withDescription("Show or change the tags agents use to pick this environment."),
+  Command.withSubcommands([
+    environmentTagsListCommand,
+    environmentTagsSetCommand,
+    environmentTagsClearCommand,
+  ]),
+);
+
 export const environmentCommand = Command.make("environment").pipe(
   Command.withDescription(
     "Name this environment, or link other T3 Code environments so agents here can work there.",
   ),
   Command.withSubcommands([
     environmentNameCommand,
+    environmentTagsCommand,
     environmentLinkCommand,
+    environmentLinkBackCommand,
     environmentListCommand,
     environmentUnlinkCommand,
   ]),

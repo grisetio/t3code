@@ -1,9 +1,15 @@
 import {
+  DelegatedCheckoutPackMetadata,
+  type DelegatedCheckoutSyncMode,
   MAX_HANDOFF_SUBAGENT_BRANCHES,
   T3_PROJECT_FILE_NAME,
   VcsProcessTimeoutError,
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
+import { isSafeAutoCloneUrl, withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Hex from "effect/encoding/Hex";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
@@ -14,10 +20,13 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { branchNameFromHeadRef } from "../../vcs/gitRefs.ts";
+import type * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import { removeLinkedWorktree } from "../../vcs/worktreeRemoval.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 
 /** A bundle larger than one upload can carry is refused; push the branch first. */
@@ -163,6 +172,36 @@ export type HandoffGitError =
 export class HandoffGit extends Context.Service<
   HandoffGit,
   {
+    readonly packDelegatedCheckout: (input: {
+      readonly cwd: string;
+      readonly mode: DelegatedCheckoutSyncMode;
+      readonly outDir: string;
+    }) => Effect.Effect<
+      {
+        readonly bundlePath: string;
+        readonly checkout: Omit<DelegatedCheckoutPackMetadata, "bundleAttachmentId">;
+      },
+      HandoffGitError
+    >;
+    readonly applyDelegatedCheckout: (input: {
+      readonly repoRoot: string;
+      readonly worktreesRoot: string;
+      readonly checkoutId: string;
+      readonly bundlePath: string;
+      readonly checkout: DelegatedCheckoutPackMetadata;
+      readonly fenced: boolean;
+      readonly submodules?: WorktreeSubmodules | null;
+    }) => Effect.Effect<
+      { readonly worktreePath: string; readonly gitDirName: string },
+      HandoffGitError
+    >;
+    readonly removeDelegatedCheckout: (input: {
+      readonly repoRoot: string;
+      readonly worktreePath: string;
+      readonly checkoutId: string;
+      readonly gitDirName: string | null;
+      readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
+    }) => Effect.Effect<void, HandoffGitError>;
     /** Whether `cwd` is a git checkout with a commit, which `pack` needs. */
     readonly canPack: (cwd: string) => Effect.Effect<boolean>;
     /**
@@ -213,6 +252,9 @@ export class HandoffGit extends Context.Service<
   }
 >()("t3/peer/handoff/HandoffGit") {}
 
+export const delegatedWorktreeName = (id: string) => `delegated-${id}`;
+
+const isCheckout = Schema.is(DelegatedCheckoutPackMetadata);
 const IDENTITY = {
   GIT_AUTHOR_NAME: "T3 Code",
   GIT_AUTHOR_EMAIL: "t3code@users.noreply.github.com",
@@ -388,6 +430,9 @@ const HOOK_EVENT_DISABLES: ReadonlyArray<readonly [string, string]> = [
 
 const make = Effect.gen(function* () {
   const processes = yield* VcsProcess.VcsProcess;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const digest = yield* Digest.Digest;
+  const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostPlatform = yield* HostProcess.Platform;
@@ -1347,7 +1392,10 @@ const make = Effect.gen(function* () {
   const canPack: HandoffGit["Service"]["canPack"] = (cwd) =>
     ok(cwd, ["rev-parse", "--verify", "HEAD"]).pipe(Effect.orElseSucceed(() => false));
 
-  const pack: HandoffGit["Service"]["pack"] = Effect.fn("HandoffGit.pack")(function* (input) {
+  const pack = Effect.fn("HandoffGit.packBundle")(function* (
+    input: Parameters<HandoffGit["Service"]["pack"]>[0],
+    mode?: DelegatedCheckoutSyncMode,
+  ) {
     if (!(yield* canPack(input.cwd))) {
       return yield* new HandoffNotARepositoryError({ cwd: input.cwd });
     }
@@ -1364,13 +1412,18 @@ const make = Effect.gen(function* () {
     const gitDir = yield* outPath(topLevel, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     const packNoHooksEnv = yield* noHooksEnvFor(topLevel);
     const indexPath = path.join(gitDir, `t3-handoff-index-${input.handoffId}`);
-    const { snapshot, staged, indexTree, tree, tipTree } = yield* snapshotWorkingTree({
-      topLevel,
-      tip,
-      indexPath,
-      message: `T3 Code handoff ${input.handoffId}`,
-      env: packNoHooksEnv,
-    });
+    const committed =
+      mode === "head" ? yield* out(topLevel, ["rev-parse", `${tip}^{tree}`]) : undefined;
+    const { snapshot, staged, indexTree, tree, tipTree } =
+      committed !== undefined
+        ? { snapshot: tip, staged: null, indexTree: committed, tree: committed, tipTree: committed }
+        : yield* snapshotWorkingTree({
+            topLevel,
+            tip,
+            indexPath,
+            message: `T3 Code handoff ${input.handoffId}`,
+            env: packNoHooksEnv,
+          });
     const base = yield* readPackBaseRemote(topLevel, branch);
     const remote = base?.name ?? null;
     const lfs = yield* requireLfsOnRemote(topLevel, tip, remote, [tipTree, indexTree, tree], {
@@ -1411,6 +1464,12 @@ const make = Effect.gen(function* () {
       if (packed.commit !== null) carried++;
       asked.push(packed);
     }
+    // Git refuses an empty bundle. If HEAD is already published, include that
+    // commit and its tree delta, using its parents as the prerequisites.
+    const published =
+      mode === "head" &&
+      remote !== null &&
+      (yield* out(topLevel, ["rev-list", "-1", tip, "--not", `--remotes=${remote}`])) === "";
     const bundlePath = path.join(input.outDir, `${input.handoffId}.bundle`);
     const bundle = Effect.fn("HandoffGit.bundle")(function* (extras: ReadonlyArray<HandoffExtra>) {
       const refs = [
@@ -1443,13 +1502,24 @@ const make = Effect.gen(function* () {
       ).pipe(
         Effect.andThen(
           // Only what the base remote lacks: the peer fetches the rest from it.
-          git(topLevel, [
-            "bundle",
-            "create",
-            bundlePath,
-            ...refs.map(({ ref }) => ref),
-            ...(remote === null ? [] : ["--not", `--remotes=${remote}`]),
-          ]),
+          git(
+            topLevel,
+            [
+              "bundle",
+              "create",
+              bundlePath,
+              ...refs.map(({ ref }) => ref),
+              ...(remote === null
+                ? []
+                : published
+                  ? [`${tip}^!`]
+                  : ["--not", `--remotes=${remote}`]),
+            ],
+            {
+              env:
+                mode === "head" ? { ...packNoHooksEnv, GIT_INDEX_FILE: indexPath } : packNoHooksEnv,
+            },
+          ),
         ),
         Effect.ensuring(
           Effect.forEach(
@@ -1499,7 +1569,8 @@ const make = Effect.gen(function* () {
     return {
       bundlePath,
       bundleBytes,
-      branch,
+      branch: mode === undefined ? branch : null,
+      staged,
       tip,
       snapshot,
       baseRemoteUrl: base?.url ?? null,
@@ -1926,7 +1997,64 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const apply: HandoffGit["Service"]["apply"] = Effect.fn("HandoffGit.apply")(function* (input) {
+  const hashBundle = Effect.fn("HandoffGit.hashBundle")(function* (bundlePath: string) {
+    const size = yield* fileSystem
+      .stat(bundlePath)
+      .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "stat", cause })));
+    if (size.type !== "File" || Number(size.size) > MAX_HANDOFF_BUNDLE_BYTES)
+      return yield* new HandoffTooLargeError({ bundleBytes: Number(size.size) });
+    const data = yield* fileSystem
+      .readFile(bundlePath)
+      .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "read bundle", cause })));
+    return {
+      bundleSha256: Hex.encode(yield* digest.digest(Digest.sha256, data).pipe(Effect.orDie)),
+      bundleByteSize: data.byteLength,
+    };
+  });
+
+  const packDelegatedCheckout: HandoffGit["Service"]["packDelegatedCheckout"] = Effect.fn(
+    "HandoffGit.packDelegatedCheckout",
+  )(function* ({ cwd, mode, outDir }) {
+    const packed = yield* pack({ cwd, outDir, handoffId: yield* random.uuidV4() }, mode);
+    const url =
+      packed.baseRemoteUrl === null ? null : withoutRemoteUrlCredentials(packed.baseRemoteUrl);
+    return {
+      bundlePath: packed.bundlePath,
+      checkout: {
+        mode,
+        headCommit: packed.tip,
+        snapshotCommit: packed.snapshot,
+        ...(packed.staged === null ? {} : { stagedCommit: packed.staged }),
+        ...(url !== null && isSafeAutoCloneUrl(url) ? { baseRemoteUrl: url } : {}),
+        ...(yield* hashBundle(packed.bundlePath)),
+      },
+    };
+  });
+
+  const boundExpansion = Effect.fn("HandoffGit.boundExpansion")(function* (
+    cwd: string,
+    commit: string,
+  ) {
+    let count = 0;
+    let bytes = 0;
+    yield* streamNullRecords(cwd, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit], (entry) => {
+      count++;
+      const size = /^\d+ blob [0-9a-f]+ +([0-9]+)\t/.exec(entry);
+      if (size) bytes += Number(size[1]);
+      else if (!entry.startsWith("160000 commit ")) bytes = Infinity;
+    });
+    if (count > 50_000 || bytes > 512 * 1024 * 1024) {
+      return yield* new HandoffGitStepError({
+        step: "ls-tree",
+        detail: "The delegated checkout must expand to at most 50,000 files and 512 MiB.",
+      });
+    }
+  });
+
+  const apply = Effect.fn("HandoffGit.apply")(function* (
+    input: Parameters<HandoffGit["Service"]["apply"]>[0],
+    checkout?: DelegatedCheckoutPackMetadata,
+  ) {
     const fetched = handoffRef(input.handoffId, "snapshot");
     const fetchedStaged = handoffRef(input.handoffId, "index");
     const fetchedBranches = handoffRef(input.handoffId, "branches");
@@ -1951,7 +2079,9 @@ const make = Effect.gen(function* () {
       commonDir = resolvedCommonDir;
       const hookDisables = yield* readConfiguredHookDisables(repoRoot);
       const noHooksEnv = withGitConfigs(
-        {},
+        checkout === undefined
+          ? {}
+          : { ...NON_INTERACTIVE_ENV, GIT_ALLOW_PROTOCOL: "https:http:ssh:file" },
         [
           ["core.hooksPath", "/dev/null"],
           ...HOOK_EVENT_DISABLES,
@@ -1974,7 +2104,17 @@ const make = Effect.gen(function* () {
         for (const name of candidates) {
           yield* git(
             repoRoot,
-            [...NO_HOOKS_ARGS, "fetch", "--quiet", "--no-recurse-submodules", name],
+            [
+              ...NO_HOOKS_ARGS,
+              "fetch",
+              "--quiet",
+              "--no-recurse-submodules",
+              ...(checkout === undefined
+                ? []
+                : ["--no-tags", "--no-write-fetch-head", "--refmap="]),
+              name,
+              ...(checkout === undefined ? [] : [`refs/heads/*:refs/remotes/${name}/*`]),
+            ],
             { allowNonZeroExit: true, env: noHooksEnv },
           ).pipe(
             // A remote that stops answering should not keep the others from being tried.
@@ -1991,10 +2131,39 @@ const make = Effect.gen(function* () {
         }
       }
       // Older senders bundle no index; their moves reset the index to the tip as before.
-      const hasStaged =
-        (yield* git(repoRoot, ["bundle", "list-heads", input.bundlePath, fetchedStaged], {
-          allowNonZeroExit: true,
-        })).stdout.trim() !== "";
+      let sourceSnapshot = fetched;
+      let sourceIndex = fetchedStaged;
+      let hasStaged: boolean;
+      if (checkout === undefined) {
+        hasStaged =
+          (yield* git(repoRoot, ["bundle", "list-heads", input.bundlePath, fetchedStaged], {
+            allowNonZeroExit: true,
+          })).stdout.trim() !== "";
+      } else {
+        const heads = (yield* git(repoRoot, ["bundle", "list-heads", input.bundlePath], {
+          outputMode: "error",
+        })).stdout
+          .trim()
+          .split(/\r?\n/);
+        const snapshot = heads.find((line) => line.endsWith("/snapshot"));
+        const id = snapshot?.match(
+          /^[0-9a-f]+ refs\/t3code\/handoff\/([0-9a-f-]+)\/snapshot$/,
+        )?.[1];
+        sourceSnapshot = handoffRef(id ?? "", "snapshot");
+        sourceIndex = handoffRef(id ?? "", "index");
+        hasStaged = checkout.stagedCommit !== undefined;
+        if (
+          !id ||
+          heads.length !== (hasStaged ? 2 : 1) ||
+          snapshot !== `${input.snapshot} ${sourceSnapshot}` ||
+          (hasStaged && !heads.includes(`${checkout.stagedCommit} ${sourceIndex}`))
+        ) {
+          return yield* new HandoffGitStepError({
+            step: "bundle",
+            detail: "Unexpected delegated checkout refs.",
+          });
+        }
+      }
       // Registered before fetch: a failing fetch can still leave the refs behind.
       undo.push(
         Effect.forEach(temporaryRefs, (ref) =>
@@ -2011,14 +2180,17 @@ const make = Effect.gen(function* () {
           "--quiet",
           "--no-tags",
           "--no-recurse-submodules",
+          ...(checkout === undefined ? [] : ["--no-write-fetch-head"]),
           input.bundlePath,
           // Forced: a try cut off mid-apply (a quit or crash) leaves this ref behind, and a
           // retry's new snapshot is not a fast-forward of it.
-          `+${handoffRef(input.handoffId, "snapshot")}:${fetched}`,
-          ...(hasStaged ? [`+${fetchedStaged}:${fetchedStaged}`] : []),
+          `+${sourceSnapshot}:${fetched}`,
+          ...(hasStaged ? [`+${sourceIndex}:${fetchedStaged}`] : []),
           ...(extras.length ? [`+${fetchedBranches}:${fetchedBranches}`] : []),
         ],
-        { env: noHooksEnv },
+        {
+          env: checkout === undefined ? noHooksEnv : { ...noHooksEnv, GIT_ALLOW_PROTOCOL: "file" },
+        },
       );
       if ((yield* out(repoRoot, ["rev-parse", fetched])) !== input.snapshot) {
         return yield* new HandoffGitStepError({
@@ -2028,7 +2200,12 @@ const make = Effect.gen(function* () {
       }
       // The snapshot is the working tree on top of the tip, and of nothing else.
       const lineage = yield* out(repoRoot, ["rev-list", "--parents", "-n", "1", fetched]);
-      if (lineage !== `${input.snapshot} ${input.tip}`) {
+      if (
+        checkout?.mode === "head"
+          ? (yield* out(repoRoot, ["rev-parse", `${fetched}^{tree}`])) !==
+            (yield* out(repoRoot, ["rev-parse", `${input.tip}^{tree}`]))
+          : lineage !== `${input.snapshot} ${input.tip}`
+      ) {
         return yield* new HandoffGitStepError({
           step: "fetch",
           detail: "The snapshot was not made on the commit it was sent with.",
@@ -2062,6 +2239,15 @@ const make = Effect.gen(function* () {
         }
       }
 
+      if (checkout !== undefined) {
+        for (const oid of new Set([
+          input.snapshot,
+          input.tip,
+          ...(stagedCommit ? [stagedCommit] : []),
+        ])) {
+          yield* boundExpansion(repoRoot, oid);
+        }
+      }
       // Plan and validate submodules before touching any branch or creating the worktree.
       const snapshotGitlinks = yield* listTreeGitlinks(repoRoot, input.snapshot);
       let submoduleMode: WorktreeSubmodules = "none";
@@ -2353,7 +2539,131 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return HandoffGit.of({ canPack, baseRemote, pack, apply });
+  const applyDelegatedCheckout: HandoffGit["Service"]["applyDelegatedCheckout"] = Effect.fn(
+    "HandoffGit.applyDelegatedCheckout",
+  )(function* (input) {
+    const { checkout, repoRoot, bundlePath, checkoutId } = input;
+    if (!isCheckout(checkout) || !/^[a-zA-Z0-9-]+$/.test(checkoutId)) {
+      return yield* new HandoffGitStepError({
+        step: "metadata",
+        detail: "Invalid delegated checkout metadata.",
+      });
+    }
+    const hash = yield* hashBundle(bundlePath);
+    if (
+      hash.bundleSha256 !== checkout.bundleSha256 ||
+      hash.bundleByteSize !== checkout.bundleByteSize
+    )
+      return yield* new HandoffGitStepError({
+        step: "bundle",
+        detail: "Delegated checkout bundle digest or size mismatch.",
+      });
+    const worktreePath = path.join(input.worktreesRoot, delegatedWorktreeName(checkoutId));
+    const applied = yield* apply(
+      {
+        repoRoot,
+        bundlePath,
+        worktreePath,
+        handoffId: checkoutId,
+        tip: checkout.headCommit,
+        snapshot: checkout.snapshotCommit,
+        branch: null,
+        fenced: input.fenced,
+        submodules: input.submodules,
+      },
+      checkout,
+    );
+    const admin = yield* outPath(worktreePath, ["rev-parse", "--absolute-git-dir"]).pipe(
+      Effect.onError(() => applied.undo),
+    );
+    return { worktreePath, gitDirName: path.basename(admin) };
+  });
+
+  const removeDelegatedCheckout: HandoffGit["Service"]["removeDelegatedCheckout"] = Effect.fn(
+    "HandoffGit.removeDelegatedCheckout",
+  )(function* (input) {
+    const { repoRoot, worktreePath, checkoutId, gitDirName } = input;
+    const name = delegatedWorktreeName(checkoutId);
+    const refused = new HandoffGitStepError({
+      step: "worktree",
+      detail: "The delegated checkout is no longer the owned worktree.",
+    });
+    if (
+      path.basename(worktreePath) !== name ||
+      (gitDirName !== null && path.basename(gitDirName) !== gitDirName)
+    )
+      return yield* refused;
+    const common = yield* commonDirOf(repoRoot);
+    const admin = path.join(common, "worktrees", gitDirName ?? name);
+    const exists = yield* lstatIfExists(worktreePath);
+    const adminInfo = yield* lstatIfExists(admin);
+    if (!exists && !adminInfo) return;
+    if (
+      adminInfo?.type !== "Directory" ||
+      (yield* lstatIfExists(path.dirname(admin)))?.type !== "Directory" ||
+      (exists && (yield* lstatIfExists(path.join(worktreePath, ".git")))?.type !== "File")
+    )
+      return yield* refused;
+    const canonicalComparisonPath = (value: string) =>
+      fileSystem.realPath(value).pipe(
+        Effect.catch(() =>
+          fileSystem
+            .realPath(path.dirname(value))
+            .pipe(Effect.map((parent) => path.join(parent, path.basename(value)))),
+        ),
+        Effect.orElseSucceed(() => path.resolve(value)),
+        Effect.map((resolved) => {
+          const normalized = path.resolve(resolved);
+          return hostPlatform === "win32" ? normalized.toLowerCase() : normalized;
+        }),
+      );
+    const backlink = yield* fileSystem
+      .readFileString(path.join(admin, "gitdir"))
+      .pipe(Effect.mapError(() => refused));
+    const expectedWorktree = yield* canonicalComparisonPath(worktreePath);
+    const expectedAdmin = yield* canonicalComparisonPath(admin);
+    const resolvedBacklink = yield* canonicalComparisonPath(path.resolve(admin, backlink.trim()));
+    if (
+      resolvedBacklink !== path.join(expectedWorktree, ".git") ||
+      (exists &&
+        (exists.type !== "Directory" ||
+          (yield* canonicalComparisonPath(
+            yield* outPath(worktreePath, ["rev-parse", "--absolute-git-dir"]),
+          )) !== expectedAdmin))
+    )
+      return yield* refused;
+    const env = yield* noHooksEnvFor(repoRoot);
+    yield* repoLocks
+      .withLock(
+        common,
+        removeLinkedWorktree({
+          operation: "HandoffGit.removeDelegatedCheckout",
+          cwd: repoRoot,
+          worktreePath,
+          force: true,
+          execute: input.execute,
+          run: (args, cwd) => git(cwd, [...NO_HOOKS_ARGS, ...args], { env }),
+        }),
+      )
+      .pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.mapError((cause) => new HandoffGitStepError({ step: "worktree", cause })),
+      );
+  });
+
+  return HandoffGit.of({
+    canPack,
+    baseRemote,
+    pack: Effect.fn("HandoffGit.pack")((input) =>
+      pack(input).pipe(Effect.map(({ staged: _staged, ...handoff }) => handoff)),
+    ),
+    apply,
+    packDelegatedCheckout,
+    applyDelegatedCheckout,
+    removeDelegatedCheckout,
+  });
 });
 
 export const layer = Layer.effect(HandoffGit, make);

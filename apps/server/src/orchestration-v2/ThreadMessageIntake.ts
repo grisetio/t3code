@@ -17,12 +17,17 @@ import * as AttachmentClaims from "./AttachmentClaims.ts";
 import { isProviderSignOutPrompt } from "./CommandPolicy.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import type * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
 
 // These failures precede commitCommand; generic dispatch errors can follow commits and remain ambiguous.
 function dispatchWasNotAccepted(
-  error: Orchestrator.OrchestratorV2Error | ThreadManagement.ThreadManagementError,
+  error:
+    | Orchestrator.OrchestratorV2Error
+    | ThreadManagement.ThreadManagementError
+    | DelegatedCheckoutService.CheckoutSealedError,
 ) {
   switch (error._tag) {
+    case "CheckoutSealedError":
     case "OrchestratorCommandRejectedError":
     case "OrchestratorThreadAlreadyExistsError":
     case "OrchestratorProjectionError":

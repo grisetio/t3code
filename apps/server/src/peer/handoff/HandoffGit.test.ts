@@ -15,6 +15,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../../config.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 
@@ -170,6 +172,263 @@ const makeHttpSubmodule = (
   });
 
 it.layer(layer)("handing a thread's git work to another checkout", (it) => {
+  it.effect("head can be packed without a readable index", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const handoff = yield* HandoffGit.HandoffGit;
+      const { laptop, outDir } = yield* repos;
+      const head = yield* sh(laptop, ["rev-parse", "HEAD"]);
+      yield* fs.writeFileString(path.join(laptop, ".git", "index"), "invalid index");
+      const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "head" });
+      assert.equal(packed.checkout.snapshotCommit, head);
+    }),
+  );
+
+  it.effect("ships only committed objects for head, including a published HEAD", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const handoff = yield* HandoffGit.HandoffGit;
+      const { root, laptop, box, outDir } = yield* repos;
+      const original = yield* sh(box, ["rev-parse", "HEAD"]);
+      for (const published of [true, false]) {
+        if (!published) {
+          yield* sh(laptop, ["reset", "--hard", "HEAD"]);
+          yield* workOnLaptop(laptop);
+        }
+        const tip = yield* sh(laptop, ["rev-parse", "HEAD"]);
+        yield* fs.writeFileString(path.join(laptop, "secret"), "staged");
+        yield* sh(laptop, ["add", "secret"]);
+        const staged = yield* sh(laptop, ["rev-parse", ":secret"]);
+        yield* fs.writeFileString(path.join(laptop, "secret"), "working");
+        yield* fs.writeFileString(path.join(laptop, "untracked"), "new");
+        const dirty = yield* sh(laptop, ["hash-object", "secret", "untracked"]);
+        const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "head" });
+        assert.equal(packed.checkout.headCommit, tip);
+        assert.equal(packed.checkout.snapshotCommit, tip);
+        assert.isUndefined(packed.checkout.stagedCommit);
+        assert.match(packed.checkout.bundleSha256, /^[0-9a-f]{64}$/);
+        const input = {
+          ...packed,
+          checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
+          worktreesRoot: root,
+          repoRoot: box,
+          checkoutId: published ? "published" : "private",
+          fenced: true,
+        };
+        assert.equal(
+          (yield* Effect.flip(
+            handoff.applyDelegatedCheckout({
+              ...input,
+              checkout: { ...input.checkout, stagedCommit: tip },
+            }),
+          ))._tag,
+          "HandoffGitStepError",
+        );
+        const { worktreePath, gitDirName } = yield* handoff.applyDelegatedCheckout(input);
+        assert.equal(gitDirName, path.basename(worktreePath));
+        assert.equal(yield* sh(worktreePath, ["rev-parse", "HEAD"]), tip);
+        assert.equal(yield* sh(worktreePath, ["branch", "--show-current"]), "");
+        assert.deepEqual(yield* status(worktreePath), []);
+        assert.equal(yield* sh(box, ["rev-parse", "main"]), original);
+        const objects = yield* sh(box, [
+          "cat-file",
+          "--batch-all-objects",
+          "--batch-check=%(objectname)",
+        ]);
+        for (const blob of [staged, ...dirty.split("\n")]) assert.notInclude(objects, blob);
+      }
+    }),
+  );
+
+  it.effect(
+    "restores staged, unstaged, untracked and binary work detached and checks the upload",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { root, laptop, box, outDir } = yield* repos;
+        yield* workOnLaptop(laptop);
+        yield* fs.writeFileString(path.join(laptop, "new.ts"), "different");
+        const bytes = new Uint8Array([0, 255, 0, 13]);
+        yield* fs.writeFile(path.join(laptop, "binary"), bytes);
+        const packed = yield* handoff.packDelegatedCheckout({
+          cwd: laptop,
+          outDir,
+          mode: "working-tree",
+        });
+        const input = {
+          ...packed,
+          checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
+          worktreesRoot: root,
+          repoRoot: box,
+          checkoutId: "dirty",
+          fenced: true,
+        };
+        assert.include(
+          (yield* Effect.flip(
+            handoff.applyDelegatedCheckout({
+              ...input,
+              checkout: { ...input.checkout, bundleByteSize: 1 },
+            }),
+          )).message,
+          "digest",
+        );
+        const { worktreePath } = yield* handoff.applyDelegatedCheckout(input);
+        assert.equal(yield* sh(worktreePath, ["branch", "--show-current"]), "");
+        assert.deepEqual(yield* status(worktreePath), yield* status(laptop));
+        assert.equal(
+          yield* sh(worktreePath, ["show", ":new.ts"]),
+          yield* sh(laptop, ["show", ":new.ts"]),
+        );
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, "new.ts")), "different");
+        assert.deepEqual(
+          Array.from(yield* fs.readFile(path.join(worktreePath, "binary"))),
+          Array.from(bytes),
+        );
+        assert.isFalse(yield* fs.exists(path.join(worktreePath, ".env")));
+      }),
+  );
+
+  it.effect("counts repeated blobs at their full size before creating the checkout", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const handoff = yield* HandoffGit.HandoffGit;
+      const { root, laptop, box, outDir } = yield* repos;
+      yield* fs.writeFile(path.join(laptop, "blob"), new Uint8Array(1024 * 1024));
+      const blob = yield* sh(laptop, ["hash-object", "-w", "blob"]);
+      yield* sh(laptop, [
+        "update-index",
+        "--add",
+        ...Array.from({ length: 513 }, (_, i) => [
+          "--cacheinfo",
+          `100644,${blob},file-${i}`,
+        ]).flat(),
+      ]);
+      yield* sh(laptop, ["commit", "--quiet", "-m", "large tree"]);
+      const before = yield* sh(box, ["worktree", "list"]);
+      const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "head" });
+      const error = yield* Effect.flip(
+        handoff.applyDelegatedCheckout({
+          ...packed,
+          checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
+          worktreesRoot: root,
+          repoRoot: box,
+          checkoutId: "large",
+          fenced: true,
+        }),
+      );
+      assert.include(error.message, "512 MiB");
+      assert.equal(yield* sh(box, ["worktree", "list"]), before);
+    }),
+  );
+
+  it.effect("fetches a missing base without applying the destination remote's branch refspec", () =>
+    Effect.gen(function* () {
+      const handoff = yield* HandoffGit.HandoffGit;
+      const { root, box, laptop, outDir } = yield* repos;
+      const main = yield* sh(box, ["rev-parse", "main"]);
+      yield* sh(laptop, ["commit", "--allow-empty", "--quiet", "-m", "recent"]);
+      yield* sh(laptop, ["push", "--quiet", "origin", "main"]);
+      yield* sh(laptop, ["commit", "--allow-empty", "--quiet", "-m", "local"]);
+      yield* sh(box, ["config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*"]);
+      const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "head" });
+      const { worktreePath } = yield* handoff.applyDelegatedCheckout({
+        ...packed,
+        checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
+        repoRoot: box,
+        worktreesRoot: root,
+        checkoutId: "recent",
+        fenced: true,
+      });
+      assert.equal(yield* sh(worktreePath, ["rev-parse", "HEAD"]), packed.checkout.headCommit);
+      assert.equal(yield* sh(box, ["rev-parse", "main"]), main);
+    }),
+  );
+
+  it.effect("rejects repeated subtrees that expand to more than 50,000 small files", () =>
+    Effect.gen(function* () {
+      const handoff = yield* HandoffGit.HandoffGit;
+      const { laptop, box, root, outDir } = yield* repos;
+      const processes = yield* VcsProcess.VcsProcess;
+      const repeat = Effect.fnUntraced(function* (
+        type: "040000 tree" | "100644 blob",
+        sha: string,
+      ) {
+        const result = yield* processes.run({
+          operation: "HandoffGit.test",
+          cwd: laptop,
+          command: "git",
+          args: ["mktree"],
+          stdin: Array.from({ length: 224 }, (_, index) => `${type} ${sha}\titem-${index}\n`).join(
+            "",
+          ),
+        });
+        return result.stdout.trim();
+      });
+      const leaf = yield* repeat("100644 blob", yield* sh(laptop, ["rev-parse", "HEAD:app.ts"]));
+      const tree = yield* repeat("040000 tree", leaf);
+      const commit = yield* sh(laptop, ["commit-tree", tree, "-p", "HEAD", "-m", "many paths"]);
+      yield* sh(laptop, ["update-ref", "HEAD", commit]);
+      const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "head" });
+      const error = yield* Effect.flip(
+        handoff.applyDelegatedCheckout({
+          ...packed,
+          checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
+          repoRoot: box,
+          worktreesRoot: root,
+          checkoutId: "many",
+          fenced: true,
+        }),
+      );
+      assert.include(error.message, "50,000 files");
+      assert.notInclude(yield* sh(box, ["worktree", "list"]), "delegated-many");
+    }),
+  );
+
+  it.effect(
+    "removes a delegated checkout after the child checks out a local branch and keeps the branch ref",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, box, root, outDir } = yield* repos;
+        const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "head" });
+        const { worktreePath, gitDirName } = yield* handoff.applyDelegatedCheckout({
+          ...packed,
+          checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
+          repoRoot: box,
+          worktreesRoot: root,
+          checkoutId: "branched",
+          fenced: true,
+        });
+        yield* sh(worktreePath, ["checkout", "--quiet", "-b", "child-experiment"]);
+        yield* handoff.removeDelegatedCheckout({
+          repoRoot: box,
+          worktreePath,
+          checkoutId: "branched",
+          gitDirName,
+          execute: driver.execute,
+        });
+        assert.isFalse(yield* fs.exists(worktreePath));
+        assert.notInclude(yield* sh(box, ["worktree", "list"]), "delegated-branched");
+        assert.equal(
+          yield* sh(box, ["rev-parse", "refs/heads/child-experiment"]),
+          packed.checkout.headCommit,
+        );
+      }).pipe(
+        Effect.provide(
+          GitVcsDriver.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-handoff-git-" })),
+          ),
+        ),
+      ),
+  );
+
   it.effect("moves a sparse checkout containing orphaned gitlinks without .gitmodules", () =>
     Effect.scoped(
       Effect.gen(function* () {

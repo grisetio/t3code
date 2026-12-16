@@ -2616,6 +2616,37 @@
   "bae722e02c33e562": [["version"], " · Neueste ", ["latest"]],
   "02d00026151dc9b2": "Aktualisiere diesen Anbieter auf dem Rechner der Umgebung.",
   "028bf979f151d2a6": [["provider"], " aktualisieren"],
+  "c654bdb20929e598": "Agents pick a machine by its tags, such as gpu or home-lab.",
+  "a9c744b211a180ea": "Tags",
+  "06a72698845c9278": [
+    "Not valid tags: ",
+    ["tags"],
+    ". Use lowercase letters, numbers, dots, dashes and underscores, up to 32 characters, starting with a letter or number."
+  ],
+  "d7f9f6dd7ab8baec": "Up to 16 tags.",
+  "7a94b9df115fc804": "Host",
+  "78258a630e2c20fe": ["Verknüpft von ", ["environment"]],
+  "795a90347cecb382": "Abgelaufen. Verknüpfe es erneut mit einem neuen Kopplungscode.",
+  "5b60debdda719afc": "Antwortet gerade nicht.",
+  "03620c7b7897054d": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Läuft in ", ["count"], " Tag ab"],
+        "other": ["Läuft in ", ["count"], " Tagen ab"]
+      }
+    ]
+  ],
+  "b76bd86598f18228": "Erreichbar",
+  "924e0352121dc0b3": "Unlink",
+  "1f54fca50d099b89": "Tap again to unlink. Agents here stop working there.",
+  "9ce420d0ff177d71": [["target"], " already links back to ", ["source"], "."],
+  "e9bf5087e7a3d6a4": "Link back…",
+  "764376d3b7421b38": "What agents there may do here",
+  "0af6c0790a164197": ["Agents on ", ["target"], " can then work on ", ["source"], " too."],
+  "39b198b273068df8": "Wird verknüpft…",
+  "b99a1372e730f8ce": "Verknüpfen",
   "8a8ff278f0e01f14": "Cloud-Umgebungen aktualisieren",
   "27c4ea0622dd8d08": "Noch keine Umgebungen verbunden.",
   "20fb17df3ae85930": "Tippe auf +, um eine hinzuzufügen.",
@@ -3096,6 +3127,10 @@
   "9689e15f797be904": "koppeln",
   "e1bd85c4f298dc02": "umgebung hinzufügen",
   "b7fb5519c4fee282": "remote",
+  "90e1ef609e516583": "verknüpfte umgebungen",
+  "3eab880d368dba3c": "link back",
+  "c42486fe693ee06f": "tags",
+  "e9a73fbc876aa3f7": "host capabilities",
   "09c824c2dfe2fb8c": "Benachrichtigungen",
   "5de16c52eebfced6": "push",
   "5cd5f0f321150acb": "benachrichtigungen",
@@ -3212,7 +3247,6 @@
   "d8869422c5aa73ba": "schlichte Seitenleiste",
   "389e6062b31e2e28": "nach Projekt gruppieren",
   "d9de4536f5f3e2f0": "Projektordner",
-  "90e1ef609e516583": "verknüpfte umgebungen",
   "ff10e831e3611536": "schneller worktree-checkout",
   "356b52cd742988fa": "komprimierung im hintergrund",
   "fcac476519a8afec": "agenten-feedback",
@@ -3561,10 +3595,34 @@
   ],
   "5b811fe10c8da6b8": "Noch nicht verfügbar",
   "fc230b458d2e6847": ["Kein ", ["channel"], "-Release gefunden."],
+  "1cb83c6d5c66c697": "Device approval unavailable",
+  "395e8a379944ad45": "Device approval not installed",
+  "4ff486deb82a7398": "Device approval installed",
+  "ad95b6bd6f30044e": "Device approval enrolled",
+  "3186606d722369bc": "GUI session",
+  "d557be90543d4ce5": ["GPU: ", ["gpu"]],
+  "3d66d3a4f1a26e64": ["Virtualization: ", ["kinds"]],
+  "9e41c0bae5f34947": ["Runtimes: ", ["runtimes"]],
   "eef2e73fa6620cea": "vom Markdown-Fork festgelegt",
   "5da8957fc626070a": ["in ", ["module"], " eingebunden"],
   "eb98e651a49c646d": "bundled native library",
   "ef54905141390481": "bundled on Android",
+  "0a3a27e8d9c10225": ["Linked ", ["target"], " back to ", ["source"], "."],
+  "6a00861e89b9cadf": ["Could not link ", ["target"], " back: ", ["reason"]],
+  "e2df8f4185d8c5d5": ["Only a link with full access can ask ", ["target"], " to link back."],
+  "fde30f5058c2ccdb": [["target"], " needs a newer version of ", ["product"], " to link back."],
+  "0f7e6a79e431c3a1": [
+    ["target"],
+    " refused: Linked environments is off there, or its policy does not allow linking."
+  ],
+  "1cff9fa20bf9d6b1": ["Could not link ", ["target"], " back: it is not answering."],
+  "2a51b46c9aff6857": [
+    "Could not link ",
+    ["target"],
+    " back: ",
+    ["source"],
+    " knows no address it can be reached at."
+  ],
   "6ab64ac5ef3524e8": "Der gescannte QR-Code enthielt keine Kopplungs-URL.",
   "7437bb452487e077": [["branch"], " · from origin"],
   "dacb40d170b2af7d": "Jeden Tag",
@@ -3806,11 +3864,12 @@
   ],
   "522b0a03d2b2eae6": "Was Agenten von hier dort tun dürfen",
   "fde8fd880acb2505": "Choose folder…",
-  "39b198b273068df8": "Wird verknüpft…",
   "08b6c2cfe79acd94": "Wird verschoben…",
   "2fe2e8bfed08e676": "Seite nicht verfügbar",
   "cbb0ab0547a749c5": "Nur lesen",
   "9240bd2df689ab30": "Projekte und Threads lesen. Kann nichts starten, keine Nachrichten senden und nichts ändern.",
+  "d26de7a81846b0bf": "Did not link back: another machine was linked.",
+  "77d78340d2d4b9bd": ["Linking ", ["target"], " back…"],
   "a6acbdd310cb0a6e": "Einen Rechner mit dieser Umgebung verknüpfen",
   "3b9e74970ae903b3": [["target"], " mit dieser Umgebung verknüpfen"],
   "6f9afd26b0a99540": "Rechner wählen…",
@@ -3848,7 +3907,7 @@
   ],
   "90b84919bd5cb1a2": "Ein Agent von hier bekommt dort ebenfalls nie mehr als seinen eigenen Modus hier. Threads, die er dort startet, können die eigenen Threads, Projekte oder Einstellungen dieser Umgebung nicht ändern.",
   "27c5912abdd81aef": "Diesen Link verwenden",
-  "b99a1372e730f8ce": "Verknüpfen",
+  "6cb06b0b48367329": ["Also link ", ["target"], " back to ", ["source"]],
   "3736b4f57bef5d72": "Einschalten",
   "1ea17acfdb86b419": "Stattdessen einen Kopplungscode verwenden",
   "f5416717675d12c3": "Verknüpft",
@@ -11623,6 +11682,16 @@
   ],
   "ca4c9a2f87404e30": "Rechner",
   "84612fadbee54841": "Verknüpft",
+  "83c0d59db1e338a7": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [0, " machine"],
+        "other": [0, " machines"]
+      }
+    ]
+  ],
   "dbc792cc6573e39b": [
     [
       "linked",
@@ -11652,20 +11721,46 @@
   "b550d04490078bda": "Agenten hier können dann auf jedem ausgewählten Rechner Threads starten, ihnen Nachrichten senden und auf sie warten. Jede Verknüpfung erscheint unter „Autorisierte Clients“ in „Freigabe & Zugriff“ des jeweiligen Rechners und kann dort widerrufen werden.",
   "c2553b323479499a": "Diese App kennt keine anderen Rechner. Füge sie zuerst unter „Umgebungen“ hinzu.",
   "03860d65c4052ab5": "Es wird geprüft, welche Rechner bereits verknüpft sind…",
-  "78258a630e2c20fe": ["Verknüpft von ", ["environment"]],
-  "795a90347cecb382": "Abgelaufen. Verknüpfe es erneut mit einem neuen Kopplungscode.",
-  "5b60debdda719afc": "Antwortet gerade nicht.",
-  "03620c7b7897054d": [
-    [
-      "count",
-      "plural",
-      {
-        "one": ["Läuft in ", ["count"], " Tag ab"],
-        "other": ["Läuft in ", ["count"], " Tagen ab"]
-      }
-    ]
+  "18534bfd898748ca": ["Checking whether ", ["target"], " already links back…"],
+  "62630d494c5f2efe": [
+    "Connect this app to ",
+    ["target"],
+    " to link it back, or give this link full access so ",
+    ["source"],
+    " can ask it."
   ],
-  "b76bd86598f18228": "Erreichbar",
+  "617fd3cb1252685d": ["Link ", ["target"], " back"],
+  "650fb65cb3fbecc9": "Link back",
+  "057bea3fb5a52024": [
+    "Agents on ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " can then work on ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " too. The link from ",
+    {
+      "i": 3,
+      "v": "v"
+    },
+    " stays as it is."
+  ],
+  "bda637e1e0aaa12a": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " asks ",
+    {
+      "i": 2,
+      "v": "v"
+    },
+    " over their link, with a pairing code it creates for this."
+  ],
   "4c6b2d924da2c94d": "Noch keine Umgebungen verbunden.",
   "28494052dfb4647a": [
     "Tippe auf ",
@@ -12432,6 +12527,10 @@
   "ebecc712208e02ad": [["address"], " · automatisch gefunden"],
   "5a6ecd53c23f1ef1": [["address"], " · direkt gekoppelt"],
   "369d06ab8037283f": "Gilt für die als „In Verwendung“ markierte Route. Andere Routen können andere Berechtigungen haben und wurden nicht geprüft.",
+  "92edc0b5b449b42c": "No tags",
+  "d7c0a292ce1a19d2": "This connection cannot change this environment's settings.",
+  "99a646af07e96ea9": "Save tags",
+  "e556621bdff56831": "Detected on this machine. Agents use it to choose where to run work.",
   "09b131a81b2a523b": "Die Anmeldung bei OpenRouter konnte nicht gestartet werden. Versuche es erneut.",
   "02157f2744ed96c4": "OpenRouter hat diese Anmeldung nicht akzeptiert. Melde dich erneut an.",
   "293d38ac52586556": "OpenRouter ist nicht erreichbar. Versuche es erneut.",
@@ -12972,6 +13071,7 @@
   "8ecb601325fea12b": [["title"], " öffnen"],
   "d9209e3f3cade31a": [["title"], " neu laden"],
   "12f0890f800baa7a": "Seite nicht verfügbar",
+  "ba237325fda0dfed": "the machine",
   "481373fbd4042755": "Nur eine Sitzung, die hier den Zugriff verwaltet, kann darauf antworten.",
   "a5df4321e1820773": "Agenten hier können dort dann Threads starten, ihnen Nachrichten senden und auf sie warten. Sie erscheint unter „Autorisierte Clients“ in „Freigabe & Zugriff“ dieses Rechners und kann dort widerrufen werden.",
   "9cab5bd6475291cf": "Diese Adresse prüfen",

@@ -8,6 +8,7 @@ import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { isThreadManagementError, threadManagementFailure } from "../../OrchestratorMcpService.ts";
+import * as DelegatedCheckoutService from "../../../peer/DelegatedCheckoutService.ts";
 import {
   assertSendableThread,
   dispatchFailure,
@@ -128,7 +129,8 @@ export const layer = McpToolAccess.toLayer(
                       code: "orchestration_error",
                       message: error.message,
                     })
-                  : isThreadManagementError(error)
+                  : isThreadManagementError(error) ||
+                      DelegatedCheckoutService.isCheckoutSealedError(error)
                     ? threadManagementFailure(error)
                     : dispatchFailure(error),
               ),

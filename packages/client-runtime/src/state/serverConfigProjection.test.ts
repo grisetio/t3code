@@ -365,6 +365,41 @@ describe("applyServerConfigProjection discoveryUpdated", () => {
     expect(afterClear.shellRevealInFileManagerKind).toBeUndefined();
     expect(afterClear.directEndpoints).toBe(afterEndpoints.directEndpoints);
   });
+
+  it("replaces host capabilities whole and keeps the config when a replay repeats them", () => {
+    const initial = Option.some({
+      config: {
+        settings: DEFAULT_SERVER_SETTINGS,
+        directEndpoints: [{ kind: "lan", httpBaseUrl: "http://192.168.1.10:3773/" }],
+        hostCapabilities: { guiSession: true, gpu: ["apple-silicon"] },
+      } as unknown as ServerConfig,
+      latestEvent: {} as ServerConfigStreamEvent,
+      source: "live" as const,
+    });
+
+    const updated = applyServerConfigProjection(initial, {
+      version: 1,
+      type: "discoveryUpdated",
+      payload: { hostCapabilities: { guiSession: false, runtimes: ["docker"] } },
+    });
+    const afterUpdate = Option.getOrThrow(updated).config;
+    expect(afterUpdate.hostCapabilities).toEqual({ guiSession: false, runtimes: ["docker"] });
+    expect(afterUpdate.directEndpoints).toBe(Option.getOrThrow(initial).config.directEndpoints);
+
+    const replayed = applyServerConfigProjection(updated, {
+      version: 1,
+      type: "discoveryUpdated",
+      payload: { hostCapabilities: { guiSession: false, runtimes: ["docker"] } },
+    });
+    expect(Option.getOrThrow(replayed).config).toBe(afterUpdate);
+
+    const unrelated = applyServerConfigProjection(updated, {
+      version: 1,
+      type: "discoveryUpdated",
+      payload: { availableEditors: ["zed"] },
+    });
+    expect(Option.getOrThrow(unrelated).config.hostCapabilities).toBe(afterUpdate.hostCapabilities);
+  });
 });
 
 describe("applyServerConfigProjection checkStampsUpdated", () => {

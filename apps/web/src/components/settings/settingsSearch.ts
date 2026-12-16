@@ -1540,6 +1540,13 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("tracked folders multi repo workspace code-workspace rescan add folder")],
   },
   {
+    id: "environment-tags",
+    title: msg("Environment tags"),
+    to: "/settings/access",
+    targetId: "connections-environment",
+    searchTerms: [msg("machine labels tags host capabilities agent selection")],
+  },
+  {
     id: "environment-icon",
     title: msg("Environment icon"),
     to: "/settings/access",

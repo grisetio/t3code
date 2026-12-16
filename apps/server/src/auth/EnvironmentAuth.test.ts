@@ -483,6 +483,46 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
+    it.effect("leaves a peer link's expiry alone when a passive read authenticates it", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const day = 24 * 60 * 60 * 1000;
+        const issuedAt = (yield* DateTime.now).epochMilliseconds;
+        const link = yield* serverAuth.issueMcpClientSession({
+          label: "T3 Code · A",
+          access: "auto",
+          peerLink: true,
+          client: requestMetadata,
+        });
+        const passive = serverAuth
+          .authenticateMcpClient(makeBearerRequest(link.token), { renew: false })
+          .pipe(
+            Effect.map((client) => client.linkExpiresAt?.epochMilliseconds ?? null),
+            Effect.catchTags({
+              ServerAuthInvalidCredentialError: () => Effect.succeed("refused" as const),
+            }),
+          );
+        const listedExpiry = serverAuth
+          .listSessions()
+          .pipe(
+            Effect.map(
+              (sessions) =>
+                sessions.find((listed) => listed.sessionId === link.sessionId)?.expiresAt
+                  .epochMilliseconds,
+            ),
+          );
+
+        // Past the renewal step, where an active call would move the expiry out.
+        yield* TestClock.adjust("20 days");
+        expect(yield* passive).toBe(issuedAt + 30 * day);
+        expect(yield* listedExpiry).toBe(issuedAt + 30 * day);
+
+        // Polled the whole time, it still ends 30 days after linking.
+        yield* TestClock.adjust("11 days");
+        expect(yield* passive).toBe("refused");
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
     it.effect("preserves pairing grants after rejecting scopes they do not grant", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

@@ -13,7 +13,7 @@ import {
   type AuthEnvironmentScope,
   mcpClientScopes,
 } from "./auth.ts";
-import { PeerLinkLinkPairingInput } from "./peerLink.ts";
+import { PeerLinkBackInput, PeerLinkLinkPairingInput } from "./peerLink.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
 
@@ -117,6 +117,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.elevationSetPolicy]: AuthEnvironmentMaintainScope,
   [WS_METHODS.peerLinksPairClient]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksPairLink]: AuthAccessWriteScope,
+  [WS_METHODS.peerLinksLinkBack]: AuthAccessWriteScope,
   // Moving a thread ends its work here and starts it on the linked environment.
   [WS_METHODS.threadHandoffStart]: AuthOrchestrationOperateScope,
   // Previewing asks the linked environment to plan a clone; starting one adds the clone itself.
@@ -131,6 +132,7 @@ export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 const decodePrepareThread = Schema.decodeUnknownSync(GitPreparePullRequestThreadInput);
 const decodeStackedAction = Schema.decodeUnknownSync(GitRunStackedActionInput);
 const decodeLinkPairing = Schema.decodeUnknownSync(PeerLinkLinkPairingInput);
+const decodeLinkBack = Schema.decodeUnknownSync(PeerLinkBackInput);
 
 export function clientRpcRequiredScopes(
   method: string,
@@ -152,6 +154,11 @@ export function clientRpcRequiredScopes(
   // Handing out access takes holding it: the caller gets back a credential it can spend itself.
   if (method === WS_METHODS.peerLinksPairLink && input !== undefined) {
     const held = mcpClientScopes(decodeLinkPairing(input).access);
+    return [AuthAccessWriteScope, ...held];
+  }
+  // Linking back mints a code at `access` here for the linked environment to spend.
+  if (method === WS_METHODS.peerLinksLinkBack && input !== undefined) {
+    const held = mcpClientScopes(decodeLinkBack(input).access);
     return [AuthAccessWriteScope, ...held];
   }
   if (method === WS_METHODS.guestShareCreate) {

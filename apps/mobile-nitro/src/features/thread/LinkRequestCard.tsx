@@ -1,4 +1,5 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { type LinkBackOffer, linkBackBlockLabel } from "@t3tools/client-runtime/link-batch";
 import {
   ANOTHER_ADDRESS,
   type LinkableMachine,
@@ -33,15 +34,19 @@ import { msg } from "gt-i18n";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import * as Result from "effect/Result";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { renderRoot, Text, View, ViewController } from "nitro-ui-renderer";
 
 import { m as mNow, type MessageResolver, useMessages } from "../../i18n/messages.ts";
 import { relayEnvironmentDiscovery } from "../../state/cloud.ts";
+import { environmentPresentations } from "../../state/environments.ts";
 import {
+  LINK_BACK_ACCESSES,
+  linkBackFromTarget,
   mintPairingCodeOn,
   peerLinkEnvironment,
   useLinkableMachines,
+  useLinkBackOffers,
 } from "../../state/peerLinks.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import {
@@ -55,7 +60,16 @@ import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { ToggleRow } from "../settings/controls.tsx";
 import { MACHINE_SYMBOLS, reconnectEnvironment } from "../settings/EnvironmentRows.tsx";
+import {
+  expectLinkBack,
+  forgetLinkBack,
+  linkBackOutcomeText,
+  linkBackProgressAtom,
+  linkRequestKey,
+  settleLinkBack,
+} from "../settings/linkBack.ts";
 import {
   Card,
   RequestError,
@@ -117,25 +131,88 @@ export function LinkRequestCard(props: {
   readonly environmentId: EnvironmentId;
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
 }) {
-  const m = useMessages();
   const { item, visibility } = props.projectedItem;
   if (item.type !== "link_request") return null;
-  const display = linkRequestDisplay(item, visibility, (access) => accessLabel(access, m), m);
+  return (
+    <LinkRequestEntry environmentId={props.environmentId} item={item} visibility={visibility} />
+  );
+}
+
+function LinkRequestEntry(props: {
+  readonly environmentId: EnvironmentId;
+  readonly item: LinkRequestItem;
+  readonly visibility: OrchestrationV2ProjectedTurnItem["visibility"];
+}) {
+  const m = useMessages();
+  const { item } = props;
+  const key = linkRequestKey(props.environmentId, item);
+  const { linkStatus, linkedEnvironmentId } = item;
+  // The link back runs from the request's own record, which can arrive after the answer returns.
+  useEffect(() => {
+    void settleLinkBack(key, { linkStatus, linkedEnvironmentId }, linkBackFromTarget);
+  }, [key, linkStatus, linkedEnvironmentId]);
+  const display = linkRequestDisplay(item, props.visibility, (access) => accessLabel(access, m), m);
   if (display.kind === "pending") {
     return <PendingLinkRequest environmentId={props.environmentId} item={item} />;
   }
   return (
+    <>
+      <RequestOutcome
+        icon={
+          display.kind === "pending-elsewhere"
+            ? "link"
+            : display.outcome === "linked"
+              ? "checkmark"
+              : display.outcome === "failed"
+                ? "xmark"
+                : "minus"
+        }
+        label={display.label}
+      />
+      <LinkBackOutcome
+        itemKey={key}
+        sourceId={props.environmentId}
+        targetId={item.linkedEnvironmentId ?? null}
+      />
+    </>
+  );
+}
+
+function useEnvironmentLabel(id: EnvironmentId | null) {
+  return useAtomValue(environmentPresentations.presentationsAtom, (presentations) =>
+    id === null ? undefined : presentations.get(id)?.entry.target.label,
+  );
+}
+
+/** How the link back asked for beside the request went, under the request's own outcome. */
+function LinkBackOutcome(props: {
+  readonly itemKey: string;
+  readonly sourceId: EnvironmentId;
+  readonly targetId: EnvironmentId | null;
+}) {
+  const m = useMessages();
+  const progress = useAtomValue(linkBackProgressAtom(props.itemKey));
+  const names = {
+    source: useEnvironmentLabel(props.sourceId) ?? "",
+    target: useEnvironmentLabel(props.targetId) ?? "",
+  };
+  if (progress === null) return null;
+  return (
     <RequestOutcome
       icon={
-        display.kind === "pending-elsewhere"
-          ? "link"
-          : display.outcome === "linked"
-            ? "checkmark"
-            : display.outcome === "failed"
-              ? "xmark"
-              : "minus"
+        progress.kind === "linked"
+          ? "checkmark"
+          : progress.kind === "waiting" || progress.kind === "linking"
+            ? "link"
+            : "xmark"
       }
-      label={display.label}
+      label={
+        progress.kind === "linked" || progress.kind === "failed"
+          ? linkBackOutcomeText(progress, names, m)
+          : progress.kind === "other_machine"
+            ? m(msg("Did not link back: another machine was linked."))
+            : m(msg`Linking ${{ target: names.target }} back…`)
+      }
     />
   );
 }
@@ -301,6 +378,8 @@ function LinkRequestSheet(props: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mintFailed, setMintFailed] = useState<ReadonlySet<EnvironmentId>>(new Set());
+  const [linkBack, setLinkBack] = useState(false);
+  const [backAccess, setBackAccess] = useState<AuthMcpClientAccess>("approval-required");
   // Submit then a tap can both run before a re-render; this guard is synchronous.
   const inFlight = useRef(false);
   const selected = choice ?? linkRequestInitialMachine(item, machines);
@@ -312,6 +391,19 @@ function LinkRequestSheet(props: {
         ? null
         : linkDestination(item.url);
   const targetId = target.kind === "machine" ? target.environmentId : null;
+  const backOffers = useLinkBackOffers(
+    props.environmentId,
+    targetId === null ? [] : [targetId],
+    targetId !== null,
+  );
+  const backOffer = backOffers.offerFor(targetId);
+  const backSource = backOffers.source;
+  const wantsBack =
+    linkBack &&
+    backOffer.kind === "offered" &&
+    backSource !== null &&
+    targetId !== null &&
+    backOffers.mintable.has(backAccess);
   const prepared = useAtomValue(
     targetId === null
       ? NO_PREPARED_CONNECTION
@@ -350,7 +442,9 @@ function LinkRequestSheet(props: {
   const useExisting = target.kind === "machine" && target.linked;
   const ready =
     target.kind !== "none" &&
-    (useExisting || ((!needsAddress || address.trim().length > 0) && (canMint || hasCode)));
+    (useExisting || ((!needsAddress || address.trim().length > 0) && (canMint || hasCode))) &&
+    // The toggle is on, so the link back's access must be one this session can mint.
+    (!linkBack || backOffer.kind !== "offered" || backOffers.mintable.has(backAccess));
 
   const prepareAnswer = async () => {
     if (target.kind === "none") return null;
@@ -378,22 +472,36 @@ function LinkRequestSheet(props: {
     });
   };
 
+  const requestKey = linkRequestKey(props.environmentId, item);
   const submit = async () => {
     if (inFlight.current || target.kind === "none") return;
     inFlight.current = true;
     setBusy(true);
     setError(null);
     const input = await prepareAnswer();
-    const result =
-      input === null
-        ? null
-        : await runAtomCommand(
-            appAtomRegistry,
-            peerLinkEnvironment.answerRequest,
-            { environmentId: props.environmentId, input },
-            // The failure cause holds the request, and with it the code; keep it out of the console.
-            declineOptions,
-          );
+    let result = null;
+    if (input !== null) {
+      // Registered before the answer: the request's record can arrive before the answer returns.
+      if (wantsBack) {
+        expectLinkBack(requestKey, {
+          source: {
+            environmentId: backSource.environmentId,
+            label: backSource.label,
+            urls: backSource.urls,
+          },
+          targetId,
+          access: backAccess,
+        });
+      }
+      result = await runAtomCommand(
+        appAtomRegistry,
+        peerLinkEnvironment.answerRequest,
+        { environmentId: props.environmentId, input },
+        // The failure cause holds the request, and with it the code; keep it out of the console.
+        declineOptions,
+      );
+      if (result._tag !== "Success") forgetLinkBack(requestKey);
+    }
     inFlight.current = false;
     setBusy(false);
     if (result === null) return;
@@ -566,6 +674,18 @@ function LinkRequestSheet(props: {
           </RequestNote>
         </>
       )}
+      {target.kind === "machine" && backOffer.kind !== "hidden" ? (
+        <LinkBackChoice
+          offer={backOffer}
+          names={{ source: backSource?.label ?? "", target: target.label }}
+          enabled={linkBack}
+          access={backAccess}
+          mintable={backOffers.mintable}
+          disabled={busy}
+          onToggle={setLinkBack}
+          onAccess={setBackAccess}
+        />
+      ) : null}
       <RequestError message={error} />
       <View layout={{ gap: 8 }}>
         <Button
@@ -590,6 +710,61 @@ function LinkRequestSheet(props: {
         />
       </View>
     </ScrollPage>
+  );
+}
+
+/**
+ * The optional link back: the target's agents working on this environment too. Its access is its
+ * own, since what agents there may do here is not what agents here may do there.
+ */
+function LinkBackChoice(props: {
+  readonly offer: Exclude<LinkBackOffer, { readonly kind: "hidden" }>;
+  readonly names: { readonly source: string; readonly target: string };
+  readonly enabled: boolean;
+  readonly access: AuthMcpClientAccess;
+  readonly mintable: ReadonlySet<AuthMcpClientAccess>;
+  readonly disabled: boolean;
+  readonly onToggle: (enabled: boolean) => void;
+  readonly onAccess: (access: AuthMcpClientAccess) => void;
+}) {
+  const m = useMessages();
+  const { offer, names } = props;
+  if (offer.kind === "blocked") {
+    return <RequestNote>{linkBackBlockLabel(offer.reason, names, m)}</RequestNote>;
+  }
+  return (
+    <>
+      <GroupedSection>
+        <ToggleRow
+          title={m(msg`Also link ${{ target: names.target }} back to ${{ source: names.source }}`)}
+          description={m(
+            msg`Agents on ${{ target: names.target }} can then work on ${{ source: names.source }} too.`,
+          )}
+          value={props.enabled}
+          disabled={props.disabled}
+          onChange={props.onToggle}
+        />
+      </GroupedSection>
+      {props.enabled ? (
+        <GroupedSection title={m(msg("What agents there may do here"))}>
+          {LINK_BACK_ACCESSES.flatMap((access) => {
+            const option = LINK_ACCESS_CHOICES.find((choice) => choice.access === access);
+            return option === undefined
+              ? []
+              : [
+                  <ChoiceRow
+                    key={option.access}
+                    title={m(option.label)}
+                    subtitle={m(option.description)}
+                    selected={option.access === props.access}
+                    disabled={props.disabled || !props.mintable.has(option.access)}
+                    onPress={() => props.onAccess(option.access)}
+                  />,
+                ];
+          })}
+        </GroupedSection>
+      ) : null}
+    </>
   );
 }
 

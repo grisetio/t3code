@@ -1,3 +1,4 @@
+import * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
 import {
   backgroundWorkHoldsCompletion,
   isPullRequestWatchTask,
@@ -329,6 +330,7 @@ export const make = Effect.gen(function* () {
     quietOpenReadAt.clear();
   });
   const terminals = yield* TerminalManager.TerminalManager;
+  const checkouts = yield* DelegatedCheckoutService.makeAdmission;
   const projectScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   // Repeated thread.settled retains settledAt; run the action only once per settlement.
   const settleActionRunAt = new Map<ThreadId, number>();
@@ -780,7 +782,8 @@ export const make = Effect.gen(function* () {
       const queued = yield* projections.getThread(threadId);
       if (queued.deletedAt !== null || queued.settledOverride !== "settled") return yield* dequeue;
       const worktreePath = queued.worktreePath;
-      if (worktreePath === null) return yield* dequeue;
+      if (worktreePath === null || (yield* checkouts.lookup(threadId, worktreePath)))
+        return yield* dequeue;
       if (!(yield* fileSystem.exists(worktreePath))) {
         yield* dequeue;
         // A settle script that tears something down would otherwise be skipped with no trace.

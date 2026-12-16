@@ -19,10 +19,19 @@ import { useId, useRef, useState } from "react";
 
 import { useEnvironments } from "~/state/environments";
 import { mintPairingCodeOn } from "~/state/peerPairingCode";
-import { peerLinkEnvironment, useLinkableMachines, useLinkBackOffers } from "~/state/peerLinks";
+import {
+  LINK_BACK_ACCESS,
+  peerLinkEnvironment,
+  useLinkableMachines,
+  useLinkBackAccess,
+  useLinkBackOffers,
+  useLinkOnTarget,
+} from "~/state/peerLinks";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentsWithScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
+import { accessConfig } from "../auth/ConnectAgentSurface";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -110,11 +119,8 @@ export function LinkSeveralEnvironmentsDialog({
     label: "link several environments",
     ...quiet,
   });
-  // Each machine links back once, so each refreshes its own list.
-  const linkOn = useAtomCommand(peerLinkEnvironment.link, {
-    label: "link environment back",
-    ...quiet,
-  });
+  const linkOn = useLinkOnTarget();
+  const backAccess = useLinkBackAccess(environmentId, access);
   const [alsoLinkBack, setAlsoLinkBack] = useState(false);
   const candidates = linkBatchCandidates(machines, writable, linksState);
   const selectable = candidates.flatMap(({ machine, blocked }) =>
@@ -129,7 +135,9 @@ export function LinkSeveralEnvironmentsDialog({
   const canLinkBack = (machine: { readonly environmentId: EnvironmentId }) =>
     linkBack.offerFor(machine.environmentId).kind === "offered";
   const backOffered = linkBack.source !== null && selectable.some(canLinkBack);
-  const oneWayOnly = chosen.filter((machine) => !canLinkBack(machine)).length;
+  const targets = new Set(chosen.filter(canLinkBack).map((machine) => machine.environmentId));
+  const wantsBack = alsoLinkBack && targets.size > 0;
+  const ready = chosen.length > 0 && (!wantsBack || backAccess.allowed);
   const busy = linking.size > 0;
   const summary = linkBatchSummary(outcomes);
   const backFailed = [...outcomes.values()].filter(
@@ -147,6 +155,7 @@ export function LinkSeveralEnvironmentsDialog({
       setOutcomes(NO_OUTCOMES);
       setAccess("approval-required");
       setAlsoLinkBack(false);
+      backAccess.reset();
     }
   };
   const toggle = (id: EnvironmentId, checked: boolean) =>
@@ -157,7 +166,7 @@ export function LinkSeveralEnvironmentsDialog({
       return next;
     });
   const submit = async () => {
-    if (inFlight.current || chosen.length === 0) return;
+    if (inFlight.current || !ready) return;
     inFlight.current = true;
     setLinking(new Set(chosen.map((machine) => machine.environmentId)));
     const results = await runLinkBatch({
@@ -170,17 +179,15 @@ export function LinkSeveralEnvironmentsDialog({
           ? Result.succeed(result.value)
           : Result.fail(squashAtomCommandFailure(result));
       },
-      ...(alsoLinkBack && linkBack.source !== null
+      ...(wantsBack && linkBack.source !== null && backAccess.value !== null
         ? {
             back: {
               source: linkBack.source,
-              targets: new Set(chosen.filter(canLinkBack).map((machine) => machine.environmentId)),
-              link: async (targetId, input) => {
-                const result = await linkOn({ environmentId: targetId, input });
-                return result._tag === "Success"
-                  ? Result.succeed(result.value)
-                  : Result.fail(squashAtomCommandFailure(result));
-              },
+              targets,
+              access: backAccess.value,
+              // A mixed batch must protect every capable target. Older servers ignore the flag.
+              ifUnlinked: true,
+              link: linkOn,
             },
           }
         : {}),
@@ -392,30 +399,14 @@ export function LinkSeveralEnvironmentsDialog({
             ) : null}
             <LinkAccessPicker value={access} onChange={setAccess} disabled={busy} />
             {backOffered && sourceLabel !== undefined ? (
-              <label className="flex cursor-pointer items-start gap-2.5 text-sm has-data-disabled:cursor-default">
-                <Checkbox
-                  checked={alsoLinkBack}
-                  disabled={busy}
-                  onCheckedChange={setAlsoLinkBack}
-                />
-                <span className="min-w-0 space-y-0.5">
-                  <span className="block font-medium text-foreground">
-                    {gt`Also link each machine back to ${{ source: sourceLabel }}`}
-                  </span>
-                  <span className="block text-xs text-muted-foreground">
-                    {gt`Agents there can then work on ${{ source: sourceLabel }} too.`}
-                    {alsoLinkBack && oneWayOnly > 0
-                      ? ` ${gt`${plural(
-                          { count: oneWayOnly },
-                          {
-                            one: part`${n} machine stays one-way.`,
-                            other: part`${n} machines stay one-way.`,
-                          },
-                        )}`}`
-                      : null}
-                  </span>
-                </span>
-              </label>
+              <AlsoLinkBack
+                source={sourceLabel}
+                oneWayOnly={chosen.length - targets.size}
+                checked={alsoLinkBack}
+                onCheckedChange={setAlsoLinkBack}
+                picker={backAccess}
+                disabled={busy}
+              />
             ) : null}
           </form>
         </DialogPanel>
@@ -424,7 +415,7 @@ export function LinkSeveralEnvironmentsDialog({
             {outcomes.size > 0 ? gt`Done` : gt`Cancel`}
           </DialogClose>
           {outcomes.size > 0 && !busy && chosen.length === 0 ? null : (
-            <Button form={formId} type="submit" disabled={busy || chosen.length === 0}>
+            <Button form={formId} type="submit" disabled={busy || !ready}>
               {busy
                 ? gt`Linking…`
                 : gt`${plural(
@@ -439,5 +430,112 @@ export function LinkSeveralEnvironmentsDialog({
         </DialogFooter>
       </DialogPopup>
     </Dialog>
+  );
+}
+
+type BackPicker = ReturnType<typeof useLinkBackAccess>;
+
+export function LinkBackAccessPicker({
+  picker,
+  source,
+  disabled,
+}: {
+  readonly picker: BackPicker;
+  readonly source: string;
+  readonly disabled: boolean;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const labelId = useId();
+  const selected = picker.value === null ? null : accessConfig[picker.value];
+  return (
+    <div className="space-y-1.5">
+      <span id={labelId} className="block text-xs font-medium">
+        {gt`Access on ${{ source }}`}
+      </span>
+      <Select
+        value={picker.value}
+        disabled={disabled}
+        onValueChange={(value) => {
+          if (value !== null) picker.onChange(value);
+        }}
+      >
+        <SelectTrigger aria-labelledby={labelId}>
+          <SelectValue placeholder={gt`Choose access`}>
+            {selected === null ? null : (
+              <span className="flex items-center gap-2">
+                <selected.icon aria-hidden className="size-4" />
+                {m(selected.label)}
+              </span>
+            )}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectPopup alignItemWithTrigger={false}>
+          {LINK_BACK_ACCESS.map((level) => (
+            <SelectItem key={level} value={level}>
+              {m(accessConfig[level].label)}
+            </SelectItem>
+          ))}
+        </SelectPopup>
+      </Select>
+      {selected === null ? null : picker.allowed ? (
+        <p className="text-xs text-muted-foreground">{m(selected.description)}</p>
+      ) : (
+        <p role="alert" className="text-xs text-destructive">
+          {gt`Your session on ${{ source }} cannot grant this level of access.`}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function AlsoLinkBack({
+  source,
+  target,
+  checked,
+  onCheckedChange,
+  picker,
+  disabled,
+  oneWayOnly = 0,
+}: {
+  readonly source: string;
+  readonly target?: string;
+  readonly checked: boolean;
+  readonly onCheckedChange: (checked: boolean) => void;
+  readonly picker: BackPicker;
+  readonly disabled: boolean;
+  readonly oneWayOnly?: number;
+}) {
+  const gt = useGT();
+  return (
+    <div className="space-y-2.5">
+      <label className="flex cursor-pointer items-start gap-2.5 text-sm has-data-disabled:cursor-default">
+        <Checkbox checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
+        <span className="min-w-0 space-y-0.5">
+          <span className="block font-medium text-foreground">
+            {target === undefined
+              ? gt`Also link each machine back to ${{ source }}`
+              : gt`Also link ${{ target }} back to ${{ source }}`}
+          </span>
+          <span className="block text-xs text-muted-foreground">
+            {target === undefined
+              ? gt`Agents there can then work on ${{ source }} too.`
+              : gt`Agents on ${{ target }} can then work on ${{ source }} too.`}
+            {checked && oneWayOnly > 0
+              ? ` ${gt`${plural(
+                  { count: oneWayOnly },
+                  {
+                    one: part`${n} machine stays one-way.`,
+                    other: part`${n} machines stay one-way.`,
+                  },
+                )}`}`
+              : null}
+          </span>
+        </span>
+      </label>
+      {checked ? (
+        <LinkBackAccessPicker picker={picker} source={source} disabled={disabled} />
+      ) : null}
+    </div>
   );
 }

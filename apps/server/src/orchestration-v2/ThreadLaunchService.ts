@@ -1,3 +1,4 @@
+import * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -325,6 +326,7 @@ const make = Effect.gen(function* () {
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
+  const checkouts = yield* DelegatedCheckoutService.makeAdmission;
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -370,6 +372,11 @@ const make = Effect.gen(function* () {
     input: PreparationInput,
     threadId: ThreadId,
   ) {
+    const worktree =
+      input.workspaceStrategy.type === "existing_worktree"
+        ? input.workspaceStrategy.worktreePath
+        : null;
+    if (yield* checkouts.lookup(threadId, worktree)) return "request-not-permitted" as const;
     if (input.askedByAgent === undefined)
       return TaskFolders.projectCommandsForLink(input.linkOrigin);
     const live = (id: ThreadId) =>

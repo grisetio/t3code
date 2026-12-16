@@ -1649,6 +1649,7 @@ describe("ThreadSettlementServiceV2 terminals", () => {
       const logger = Logger.make(({ logLevel, message }) => {
         if (logLevel === "Warn") warnings.push(JSON.stringify(message));
       });
+      const shipped = appThread("thread:shipped", "settled", "/worktrees/delegated-shipped");
       const shared = appThread("shared-checkout-thread", "settled");
       const missing = appThread("removed-worktree-thread", "settled", "/worktrees/removed");
       const worktree = appThread("worktree-thread", "settled", "/worktrees/thread");
@@ -1667,8 +1668,8 @@ describe("ThreadSettlementServiceV2 terminals", () => {
       } as const;
       const fixture = yield* makeHarness({
         snapshot: makeSnapshot([], [{ ...makeProject(), scripts: [teardown] }, scriptless]),
-        currentThreads: [shared, missing, missingScriptless, worktree],
-        existingWorktreePaths: ["/worktrees/thread"],
+        currentThreads: [shared, missing, missingScriptless, worktree, shipped],
+        existingWorktreePaths: ["/worktrees/thread", "/worktrees/delegated-shipped"],
       });
 
       yield* Effect.gen(function* () {
@@ -1676,6 +1677,11 @@ describe("ThreadSettlementServiceV2 terminals", () => {
         yield* startHarness(service, fixture.activation, fixture.snapshotReads);
         yield* fixture.publishEvent(settledEvent(shared));
         yield* fixture.publishEvent(settledEvent(missing));
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO delegated_ephemeral_checkouts
+      (id,caller_session_id,launch_key,project_id,repo_root,worktree_path,thread_id,mode,status,created_at,updated_at)
+      VALUES ('checkout','laptop','request','project','/repo','/worktrees/delegated-shipped','thread:shipped','head','launching',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`;
+        yield* fixture.publishEvent(settledEvent(shipped));
         yield* fixture.publishEvent(settledEvent(missingScriptless));
         yield* fixture.publishEvent(settledEvent(worktree));
         const run = yield* Queue.take(fixture.scriptRuns);

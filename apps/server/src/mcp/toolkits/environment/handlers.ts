@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as HostCapabilities from "../../../environment/HostCapabilities.ts";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
@@ -306,6 +307,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
     Effect.gen(function* () {
       const { descriptor, settings } = yield* access;
       const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
+      const hostCapabilities = yield* HostCapabilities.HostCapabilities;
       return {
         environmentId: descriptor.environmentId,
         label: descriptor.label,
@@ -313,6 +315,8 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         platform: descriptor.platform,
         preferences: preferences(current),
         machine: yield* machine,
+        hostCapabilities: yield* hostCapabilities.get,
+        ...(current.environmentTags.length === 0 ? {} : { tags: current.environmentTags }),
       };
     }),
   ),

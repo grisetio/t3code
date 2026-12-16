@@ -1,5 +1,6 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
+  linkBackBlockLabel,
   linkBatchBlockLabel,
   linkBatchCandidates,
   linkBatchFailureLabel,
@@ -14,10 +15,11 @@ import {
   AuthAccessWriteScope,
   type AuthMcpClientAccess,
   type EnvironmentId,
+  type PeerLinkCreateInput,
 } from "@t3tools/contracts";
 import * as Result from "effect/Result";
 import { T, useGT, useMessages, plural, part, n } from "gt-react-native";
-import { useMemo, useRef, useState } from "react";
+import { useContext, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -29,16 +31,20 @@ import { ListChoiceRow } from "../../components/ui/ListChoiceRow";
 import { Sheet } from "../../components/ui/Sheet";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
-import { peerLinkEnvironment, useLinkableMachines } from "../../state/peerLinks";
+import { peerLinkEnvironment, useLinkableMachines, useLinkBackOffers } from "../../state/peerLinks";
 import { mintPairingCodeOn } from "../../state/peerPairingCode";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsSection } from "../settings/components/SettingsSection";
-import { LINK_ACCESS_CHOICES } from "../threads/LinkRequestCard";
+import { LINK_ACCESS_CHOICES, LinkBackChoice } from "../threads/LinkRequestCard";
+import { linkBackOutcomeText } from "./linkBack";
 
 const NO_MACHINES: ReadonlySet<EnvironmentId> = new Set();
 const NO_OUTCOMES: ReadonlyMap<EnvironmentId, LinkBatchOutcome> = new Map();
+
+const scopedIds = (scoped: ReadonlyArray<{ readonly environmentId: EnvironmentId }>) =>
+  scoped.map((entry) => entry.environmentId);
 
 /** Offers a batch link from `environmentId` once this app has two other machines saved. */
 export function LinkSeveralEnvironmentsAction(props: {
@@ -59,7 +65,11 @@ export function LinkSeveralEnvironmentsAction(props: {
         fullWidth
       />
       {open ? (
-        <LinkSeveralSheet environmentId={props.environmentId} onClose={() => setOpen(false)} />
+        <LinkSeveralSheet
+          environmentId={props.environmentId}
+          environmentLabel={props.environmentLabel}
+          onClose={() => setOpen(false)}
+        />
       ) : null}
     </View>
   );
@@ -71,8 +81,10 @@ export function LinkSeveralEnvironmentsAction(props: {
  */
 function LinkSeveralSheet(props: {
   readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
   readonly onClose: () => void;
 }) {
+  const registry = useContext(RegistryContext);
   const gt = useGT();
   const m = useMessages();
   const insets = useSafeAreaInsets();
@@ -94,6 +106,8 @@ function LinkSeveralSheet(props: {
   const writable = useEnvironmentsWithScope(scoped, AuthAccessWriteScope);
   const [selected, setSelected] = useState(NO_MACHINES);
   const [access, setAccess] = useState<AuthMcpClientAccess>("approval-required");
+  const [alsoLinkBack, setAlsoLinkBack] = useState(false);
+  const [backAccess, setBackAccess] = useState<AuthMcpClientAccess>("approval-required");
   const [outcomes, setOutcomes] = useState(NO_OUTCOMES);
   const [linking, setLinking] = useState(NO_MACHINES);
   // Two taps can both run before a re-render; this guard is synchronous.
@@ -112,6 +126,19 @@ function LinkSeveralSheet(props: {
   const busy = linking.size > 0;
   const summary = linkBatchSummary(outcomes);
   const allChosen = selectable.length > 0 && chosen.length === selectable.length;
+  const linkBack = useLinkBackOffers(props.environmentId, scopedIds(scoped), true);
+  const backSource = linkBack.source;
+  const sourceLabel = backSource?.label ?? props.environmentLabel;
+  const backOffered = chosen.filter(
+    (machine) => linkBack.offerFor(machine.environmentId).kind === "offered",
+  );
+  // One switch for the batch: offered while any picked machine could link back.
+  const backOffer =
+    backOffered.length > 0 ? ({ kind: "offered" } as const) : ({ kind: "hidden" } as const);
+  const backTargets =
+    alsoLinkBack && backSource !== null && linkBack.mintable.has(backAccess)
+      ? new Set(backOffered.map((machine) => machine.environmentId))
+      : NO_MACHINES;
 
   const toggle = (id: EnvironmentId) =>
     setSelected((current) => {
@@ -133,7 +160,29 @@ function LinkSeveralSheet(props: {
           ? Result.succeed(result.value)
           : Result.fail(squashAtomCommandFailure(result));
       },
-      refreshLinks: links.refresh,
+      ...(backSource !== null && backTargets.size > 0
+        ? {
+            back: {
+              source: backSource,
+              targets: backTargets,
+              access: backAccess,
+              ifUnlinked: true,
+              link: async (environmentId: EnvironmentId, input: PeerLinkCreateInput) => {
+                const result = await link({ environmentId, input });
+                return result._tag === "Success"
+                  ? Result.succeed(result.value)
+                  : Result.fail(squashAtomCommandFailure(result));
+              },
+            },
+          }
+        : {}),
+      refreshLinks: () => {
+        links.refresh();
+        // Each link back lives on its machine, so that machine's list is the one that changed.
+        for (const id of backTargets) {
+          registry.refresh(peerLinkEnvironment.list({ environmentId: id, input: {} }));
+        }
+      },
       onOutcome: (id, outcome) => {
         setOutcomes((current) => new Map(current).set(id, outcome));
         setLinking((current) => {
@@ -214,6 +263,17 @@ function LinkSeveralSheet(props: {
                       : blocked === null
                         ? null
                         : linkBatchBlockLabel(blocked, m);
+                const names = { source: sourceLabel, target: machine.label };
+                const rowOffer = linkBack.offerFor(id);
+                // Said beside the link's own status, which it never replaces.
+                const backStatus =
+                  outcome?.kind === "linked" && outcome.back !== undefined
+                    ? linkBackOutcomeText(outcome.back, names, m)
+                    : linking.has(id) || outcome !== undefined
+                      ? null
+                      : checked && rowOffer.kind === "blocked"
+                        ? linkBackBlockLabel(rowOffer.reason, names, m)
+                        : null;
                 return (
                   <Pressable
                     key={id}
@@ -254,6 +314,17 @@ function LinkSeveralSheet(props: {
                           }
                         >
                           {status}
+                        </Text>
+                      )}
+                      {backStatus === null ? null : (
+                        <Text
+                          className={
+                            outcome?.kind === "linked" && outcome.back?.kind === "failed"
+                              ? "text-sm text-danger-foreground"
+                              : "text-sm text-foreground-muted"
+                          }
+                        >
+                          {backStatus}
                         </Text>
                       )}
                     </View>
@@ -298,6 +369,25 @@ function LinkSeveralSheet(props: {
             />
           ))}
         </SettingsSection>
+        <LinkBackChoice
+          offer={backOffer}
+          names={{
+            source: sourceLabel,
+            target:
+              backOffered.length === 1
+                ? (backOffered[0]?.label ?? "")
+                : gt`${plural(
+                    { count: backOffered.length },
+                    { one: part`${n} machine`, other: part`${n} machines` },
+                  )}`,
+          }}
+          enabled={alsoLinkBack}
+          onEnabledChange={setAlsoLinkBack}
+          access={backAccess}
+          onAccessChange={setBackAccess}
+          mintable={linkBack.mintable}
+          disabled={busy}
+        />
         {outcomes.size > 0 && !busy ? (
           <Text
             accessibilityLiveRegion="polite"

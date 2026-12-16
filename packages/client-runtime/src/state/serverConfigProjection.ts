@@ -331,6 +331,15 @@ export function applyServerConfigProjection(
             ),
           };
         }
+        if (payload.hostCapabilities !== undefined) {
+          next = {
+            ...next,
+            hostCapabilities: reuseUnchanged(
+              projection.config.hostCapabilities,
+              payload.hostCapabilities,
+            ),
+          };
+        }
         return {
           config: reuseUnchanged(projection.config, next),
           latestEvent: event,

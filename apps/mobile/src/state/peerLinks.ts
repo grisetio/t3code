@@ -1,15 +1,29 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
+  type LinkAttemptOutcome,
+  linkBackOffer,
+  type LinkBackOffer,
+  linkWithMintedCode,
+} from "@t3tools/client-runtime/link-batch";
+import {
+  type LinkableMachine,
   linkableMachines,
   linkedEnvironmentNames,
   offersLinkedEnvironments,
 } from "@t3tools/client-runtime/link-request";
 import { createPeerLinkEnvironmentAtoms } from "@t3tools/client-runtime/state/peerLinks";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import {
+  AuthAccessWriteScope,
+  type AuthMcpClientAccess,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
+import * as Result from "effect/Result";
 import { useContext, useEffect, useEffectEvent, useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "./atom-registry";
 import { useEnvironments } from "./environments";
 import {
   connectedEnvironmentIdsAtom,
@@ -17,7 +31,9 @@ import {
   environmentPresentations,
 } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
+import { mintPairingCodeOn } from "./peerPairingCode";
 import { useEnvironmentQuery } from "./query";
+import { useEnvironmentsWithScope, useMintableLinkAccess } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
@@ -118,5 +134,118 @@ export function useLinkableMachines(environmentId: EnvironmentId, enabled: boole
     threadEnvironmentId: environmentId,
     links: links.data?.links ?? [],
     connect: discovery.environments,
+  });
+}
+
+/** The access levels a link back may be given: what agents on the linked machine may do here. */
+export const LINK_BACK_ACCESSES: ReadonlyArray<AuthMcpClientAccess> = [
+  "approval-required",
+  "auto",
+  "full-access",
+];
+
+/** Each environment's link list, in the order of the ids, `\n`-joined. */
+const peerLinkListsAtom = Atom.family((key: string) =>
+  Atom.make((get) =>
+    key === ""
+      ? []
+      : (key.split("\n") as EnvironmentId[]).map((environmentId) =>
+          get(peerLinkEnvironment.list({ environmentId, input: {} })),
+        ),
+  ).pipe(Atom.withLabel(`mobile-peer-links:lists:${key}`)),
+);
+
+const NOT_OFFERED: LinkBackOffer = { kind: "hidden" };
+
+/**
+ * Whether linking `sourceId` to each of `targetIds` can also link that machine back, the source
+ * as the link back names it, and the access levels this app may give a link back to it. Only
+ * machines that could link back are asked for their links, and only while `enabled`: listing
+ * asks every machine they link to whether it answers.
+ */
+export function useLinkBackOffers(
+  sourceId: EnvironmentId,
+  targetIds: ReadonlyArray<EnvironmentId>,
+  enabled: boolean,
+) {
+  const { environments } = useEnvironments();
+  const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
+  const writable = useEnvironmentsWithScope(environments, AuthAccessWriteScope);
+  const mintable = useMintableLinkAccess(sourceId);
+  const source = linkableMachines({
+    environments,
+    threadEnvironmentId: null,
+    links: [],
+    connect: discovery.environments,
+  }).find((machine) => machine.environmentId === sourceId);
+  const wanted = new Set(targetIds);
+  const targets = environments.filter((environment) => wanted.has(environment.environmentId));
+  const listed = targets
+    .filter(
+      (target) =>
+        enabled &&
+        target.connection.phase === "connected" &&
+        offersLinkedEnvironments(target.serverConfig) &&
+        writable.has(target.environmentId),
+    )
+    .map((target) => target.environmentId);
+  const lists = useAtomValue(peerLinkListsAtom(listed.join("\n")));
+  const offers = new Map<EnvironmentId, LinkBackOffer>();
+  for (const target of targets) {
+    if (source === undefined) break;
+    const list = lists[listed.indexOf(target.environmentId)];
+    offers.set(
+      target.environmentId,
+      linkBackOffer({
+        source: {
+          environmentId: sourceId,
+          connected: source.connected,
+          // The level is picked after the offer; choices this session cannot mint are disabled.
+          writable: LINK_BACK_ACCESSES.some((access) => mintable.has(access)),
+          urls: source.urls,
+        },
+        target: {
+          connected: target.connection.phase === "connected",
+          offersLinks: offersLinkedEnvironments(target.serverConfig),
+          writable: writable.has(target.environmentId),
+          links: list?._tag === "Success" ? list.value.links : null,
+        },
+      }),
+    );
+  }
+  return {
+    source: source ?? null,
+    mintable,
+    offerFor: (targetId: EnvironmentId | null): LinkBackOffer =>
+      (targetId === null ? undefined : offers.get(targetId)) ?? NOT_OFFERED,
+  };
+}
+
+/**
+ * Links `targetId` back to `source`: a code minted on the source with this app's session there,
+ * spent by a link this app creates on the target. An active link back is kept as it is.
+ */
+export function linkBackFromTarget(input: {
+  readonly source: Pick<LinkableMachine, "environmentId" | "label" | "urls">;
+  readonly targetId: EnvironmentId;
+  readonly access: AuthMcpClientAccess;
+}): Promise<LinkAttemptOutcome> {
+  return linkWithMintedCode({
+    machine: input.source,
+    access: input.access,
+    mint: mintPairingCodeOn,
+    ifUnlinked: true,
+    link: async (create) => {
+      const result = await runAtomCommand(
+        appAtomRegistry,
+        peerLinkEnvironment.link,
+        { environmentId: input.targetId, input: create },
+        // The failure cause holds the request, and with it the code; keep it out of the console.
+        { reportFailure: false, reportDefect: false },
+      );
+      return result._tag === "Success"
+        ? Result.succeed(result.value)
+        : Result.fail(squashAtomCommandFailure(result));
+    },
   });
 }

@@ -16852,6 +16852,7 @@
   "2b382086196fdd96": "Standarddistribution",
   "dd2ebe5b11195240": "Ändringar av nätverksexponering startar om backenden och måste styras där serverprocessen startas.",
   "a7f525695195f5b3": "Byt namn…",
+  "5e689ee2ca420c15": "Redigera taggar…",
   "5efa21c55ba2ac54": "Den här anslutningen kan skapa åtkomstlänkar men kan inte visa auktoriserade klienter.",
   "40335d08877bc746": "Tillämpar…",
   "84fc63fcbcce915e": "Inaktivera Tailscale HTTPS?",
@@ -17175,6 +17176,23 @@
   "621b9cb6cfa5b290": "Parkoppla direkt",
   "219bc3612d646a01": "Ta bort rutt",
   "e2095f820dbc3072": ["via ", ["route"]],
+  "528eec918f725b01": "Anslut till den här miljön för att redigera taggarna.",
+  "82ac57acba71727f": "Uppdatera T3 Code i den här miljön för att redigera taggarna.",
+  "3f195dd504d65f70": [
+    "Ogiltig tagg ”",
+    ["tag"],
+    "”. Börja med en bokstav eller siffra. Använd högst 32 bokstäver, siffror, punkter, understreck eller bindestreck."
+  ],
+  "d4c00b7fa0c7b005": "Använd högst 16 taggar.",
+  "57884db7bf759d3a": ["Till exempel ", ["examples"]],
+  "2e21182ff3bf3893": "Taggar hjälper agenter att välja den här maskinen. Avgränsa taggar med kommatecken eller mellanslag. Taggar sparas med små bokstäver.",
+  "c1fdf153780cfba3": ["Ta bort taggen ", ["tag"]],
+  "8501f97c304168e8": "Enhetsgodkännande",
+  "4ff486deb82a7398": "Enhetsgodkännande installerat",
+  "a249757d04399b26": "Miljöns taggar",
+  "fc05d4fb26dd6f1a": "Taggar",
+  "77c643fa62b03f28": "Plattform",
+  "fe3950a5a487ed9d": "Funktioner",
   "b6c07ff58fac32f9": "Den här webbläsaren",
   "8d7e603e04935522": "Skift-klicka eller Skift-dra för att välja flera",
   "fd4641ee78daf931": "Hitta en maskin på kartan",
@@ -17443,7 +17461,6 @@
     ]
   ],
   "68e242fbb4e1a37a": "länkar till",
-  "dcc6b032569c1cb0": "Länka tillbaka…",
   "27f71c8c19d5b9e2": "Glömmer…",
   "fe2704928c9f0189": "Glöm",
   "01e73558dca53712": "Åtkomst",
@@ -17866,18 +17883,6 @@
       }
     ]
   ],
-  "c604e6989b8bf55c": ["Länka även varje dator tillbaka till ", ["source"]],
-  "5a8ca4ebed2d794c": ["Agenter där kan då också arbeta på ", ["source"], "."],
-  "54aec45464f14415": [
-    [
-      "count",
-      "plural",
-      {
-        "one": [0, " maskin förblir länkad åt ett håll."],
-        "other": [0, " maskiner förblir länkade åt ett håll."]
-      }
-    ]
-  ],
   "d0b7b6ce548dcd16": [
     [
       "count",
@@ -17888,12 +17893,37 @@
       }
     ]
   ],
+  "f5507fadc6fed5a1": ["Åtkomst på ", ["source"]],
+  "d7045dac12007be9": "Välj åtkomst",
+  "2ad32f59c832cfcf": ["Din session på ", ["source"], " kan inte bevilja den här åtkomstnivån."],
+  "c604e6989b8bf55c": ["Länka även varje dator tillbaka till ", ["source"]],
+  "6cb06b0b48367329": ["Länka även ", ["target"], " tillbaka till ", ["source"]],
+  "5a8ca4ebed2d794c": ["Agenter där kan då också arbeta på ", ["source"], "."],
+  "0af6c0790a164197": ["Agenter på ", ["target"], " kan då också arbeta på ", ["source"], "."],
+  "54aec45464f14415": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [0, " maskin förblir länkad åt ett håll."],
+        "other": [0, " maskiner förblir länkade åt ett håll."]
+      }
+    ]
+  ],
   "8e3378b526d615f4": "Länka flera…",
   "b550d04490078bda": "Agenter här kan sedan starta, skicka meddelanden till och vänta på trådar på varje dator du väljer. Varje länk visas under Auktoriserade klienter i den datorns Delning och åtkomst, där den kan återkallas.",
   "e1c2c3bd84d7bcd7": "Den här appen är inte ansluten till någon av datorerna du valde.",
   "c2553b323479499a": "Den här appen känner inte till några andra datorer. Lägg först till dem under Miljöer.",
   "18b1d4d42b945b34": "Datorer",
   "03860d65c4052ab5": "Kontrollerar vilka datorer som redan är länkade…",
+  "1b3c01d717e311cd": "Endast en länk med full åtkomst kan begära en länk tillbaka.",
+  "4d0f9a85897847a9": "Uppdatera T3 Code i den länkade miljön för att länka tillbaka.",
+  "678b512ec36a5ba4": "Den länkade miljön avvisade begäran. Kontrollera dess länkinställningar och policy.",
+  "08b3012d44e47e14": "Det går inte att nå den länkade miljön.",
+  "73208d9da91f26cd": "Den här miljön saknar en adress som den länkade maskinen kan nå.",
+  "e439ac426369a66e": [["target"], " länkar redan till ", ["source"]],
+  "be1a182fabe9aacd": ["Länkade ", ["target"], " tillbaka till ", ["source"]],
+  "f9d267be945341da": ["Kunde inte länka ", ["target"], " tillbaka till ", ["source"]],
   "6ae265d3fb660da8": "Kunde inte läsa in länkade miljöer",
   "0b6c86f601844b68": "Inga länkade miljöer",
   "d50466100b38d76a": "Länka en annan dator som kör T3 Code, till exempel en VPS, så att agenter här kan starta och styra trådar där.",
@@ -17902,7 +17932,6 @@
   "0e731b3862330fb5": "Kunde inte länka miljön",
   "97f7b4eb0cb13847": ["Länkade ", ["source"], " och ", ["target"], " åt båda håll"],
   "eb9b861bbe2728a8": ["Länkade ", ["label"]],
-  "f9d267be945341da": ["Kunde inte länka ", ["target"], " tillbaka till ", ["source"]],
   "e01e1cfb9b6fd380": ["Länka ", ["source"], " till ", ["target"]],
   "bda91b2c8428f104": [
     ["via"],
@@ -17911,8 +17940,6 @@
     " med full åtkomst och hämtar därför parkopplingskoden. Ingen kod att klistra in."
   ],
   "d7417ba9f3a49bf5": "Från Delning och åtkomst där, eller t3 pair",
-  "6cb06b0b48367329": ["Länka även ", ["target"], " tillbaka till ", ["source"]],
-  "0af6c0790a164197": ["Agenter på ", ["target"], " kan då också arbeta på ", ["source"], "."],
   "390b19792f7b1601": [
     "Glöm ",
     ["label"],
@@ -17927,9 +17954,12 @@
     " för att avsluta sessionen där också."
   ],
   "135dc50eb50cd920": "Kunde inte glömma länken",
+  "dcc6b032569c1cb0": "Länka tillbaka…",
+  "0ef81801f003d9d7": ["Länka ", ["target"], " tillbaka till ", ["source"]],
   "130e51beb6cf5aad": "Länka en miljö",
   "122c3e355699e69d": "Agenter här kan sedan starta, skicka meddelanden till och vänta på trådar där. Den visas under Auktoriserade klienter i miljöns Delning och åtkomst, där den kan återkallas.",
   "dc9a0b68d101e904": "Redan länkad. Om du länkar igen förnyas den med den åtkomst du väljer.",
+  "d85697655ddf8922": "Den befintliga länken behåller sin åtkomst.",
   "9920fdb274a59504": "Föredra",
   "ca272a649715dd4d": "Normal",
   "796905c02c52d80b": "Mer sällan",
@@ -21477,7 +21507,6 @@
   "6cc80e231e32f6d3": "Kortkommandon",
   "c1d65ff684515b18": "Schemalagda uppgifter",
   "6d094f19f872ffda": "Verktyg",
-  "8501f97c304168e8": "Enhetsgodkännande",
   "d539069ef50b4453": "Versionshantering och ärenden",
   "e3c934558953f8ae": "Delning och åtkomst",
   "cb42df13dee0dc91": "Hemligheter",
@@ -21672,6 +21701,8 @@
   "2188f8c4a49df39f": "pull request pr guidad granskning guide inställningar smak prompt anpassad",
   "461a015c5a76d153": "kommandon skript konfiguration kör dev-server utcheckning worktree t3.json importera",
   "fa837fdbe5649031": "spårade mappar multi repo arbetsyta code-workspace skanna om lägg till mapp",
+  "224247c367b53e9d": "Miljöns taggar",
+  "7b6818971c2992e4": "maskin etiketter taggar värd funktioner val agent",
   "56530cce23d87a06": "Miljöns ikon",
   "1101a5eddb2993e3": "dator symbol sidofält mac mini studio laptop skrivbord server moln vm",
   "5c848638dd4603b3": "stäng av slå på inaktivera aktivera lokal server agenter bara fjärr starta om",
