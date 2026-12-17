@@ -50,7 +50,7 @@ export function buildCodexAdditionalContext(
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {
     ...Object.fromEntries(
-      t3CodeOrchestrationSections(availability.nativeSubagents, {
+      t3CodeOrchestrationSections(availability.nativeSubagents === false ? "none" : "codex", {
         themeRouting: true,
         deviceApproval: availability.deviceApproval,
       }).map((section, index) => [

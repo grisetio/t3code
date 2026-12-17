@@ -797,6 +797,39 @@ describe("AntigravityAdapterV2 silent compaction", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("routes subagents through delegate_task instead of native subagent wording", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-antigravity-checkpoint"),
+        threadId: ThreadId.make("thread-antigravity-checkpoint"),
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-checkpoint"),
+        providerInstanceId: ProviderInstanceId.make("antigravity-checkpoint-test"),
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer antigravity-checkpoint-token",
+        browserToolsAvailable: false,
+      });
+      const opened = yield* openCheckpointSession({
+        onPrompt: (_index, appendSteps) =>
+          Effect.sync(() => appendSteps([USER_INPUT_STEP, PLANNER_STEP])),
+      });
+      yield* opened.startTurn(1, "first");
+      yield* opened.throughTerminal;
+      const [prompt = ""] = opened.prompts;
+      const start = prompt.indexOf("## T3 Code orchestration");
+      assert.isAtLeast(start, 0);
+      const orchestration = prompt.slice(start, prompt.indexOf("### Visuals and preview", start));
+      assert.include(
+        orchestration,
+        "Use `delegate_task` for subagents, including when the child uses your provider and model.",
+      );
+      assert.include(orchestration, "Never switch unasked or fall back to CLIs.");
+      for (const nativeTool of ["`Agent`", "spawn_agent", "native tool", "Monitor", "Workflow"]) {
+        assert.notInclude(orchestration, nativeTool);
+      }
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   // agy 1.5.11 answers a steered prompt once the next one arrives.
   it.effect("keeps a checkpoint written before a steer", () =>
     Effect.gen(function* () {

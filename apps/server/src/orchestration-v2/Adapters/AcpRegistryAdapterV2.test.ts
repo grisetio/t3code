@@ -3707,4 +3707,67 @@ describe("AcpRegistryAdapterV2", () => {
       assert.equal(spawned, restarts ? 2 : 1);
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "injects delegate-only orchestration instructions for registry antigravity-acp and scoped variants for other agents",
+    () =>
+      Effect.gen(function* () {
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("env-acp-registry-subagents"),
+          threadId: ThreadId.make("thread-claude-lifecycle"),
+          providerSessionId: "session-acp-registry-subagents",
+          providerInstanceId: ProviderInstanceId.make("claude-lifecycle"),
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer registry-subagents-token",
+          browserToolsAvailable: false,
+        });
+        const promptFor = (agentId: string) =>
+          Effect.gen(function* () {
+            const session = yield* openClaudeReplaySession(
+              [
+                ...claudeFrames.open,
+                ...claudeFrames.prompt(1),
+                claudeFrames.idle("end_turn"),
+                claudeFrames.closeRequest,
+                claudeFrames.closed,
+              ],
+              undefined,
+              false,
+              agentId,
+            );
+            yield* session.runtime.startTurn(session.turnInput(1));
+            yield* session.terminal;
+            const frames = yield* Queue.takeAll(session.outgoing);
+            const promptFrame = frames.find(
+              (
+                frame,
+              ): frame is {
+                readonly method?: string;
+                readonly params?: { readonly prompt?: ReadonlyArray<{ readonly text?: string }> };
+              } =>
+                typeof frame === "object" &&
+                frame !== null &&
+                "method" in frame &&
+                frame.method === "session/prompt",
+            );
+            return promptFrame?.params?.prompt?.map((block) => block.text ?? "").join("\n") ?? "";
+          });
+
+        const antigravity = yield* promptFor("antigravity-acp");
+        assert.include(
+          antigravity,
+          "Use `delegate_task` for subagents, including when the child uses your provider and model.",
+        );
+        assert.notInclude(antigravity, "native tool");
+        assert.notInclude(antigravity, "`Agent`");
+
+        const claude = yield* promptFor("claude-acp");
+        assert.include(claude, "use your native `Agent` (`run_in_background:false`)");
+
+        const gemini = yield* promptFor("gemini");
+        assert.include(gemini, "use your native tool (if available)");
+        assert.notInclude(gemini, "`Agent`");
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

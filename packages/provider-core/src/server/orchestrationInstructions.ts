@@ -6,50 +6,70 @@ import type { McpToolExposureMode } from "./mcpSession.ts";
 const THEME_ROUTING = `- A user who asks by name to restyle T3 Code itself means the app they run: \`t3_theme_read\`, then \`t3_theme_set\`. One who says they are working on T3 Code's source, or on a project's own styles, wants a file edit.
 `;
 
+/** The native subagent tool the model can reach; `"generic"` names no specific tool. */
+export type OrchestrationNativeSubagents = "none" | "generic" | "claude" | "codex";
+
+const SUBAGENT_ROUTING: Record<OrchestrationNativeSubagents, string> = {
+  claude: `Subagents: use your native \`Agent\` (\`run_in_background:false\`) when the child uses your provider, a model it offers and no settings beyond yours. Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.`,
+  codex: `Subagents: use your native \`spawn_agent\` (then wait) when the child uses your provider, a model it offers and no settings beyond yours. Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. Background agent: \`delegate_task\`.`,
+  generic: `Subagents: use your native tool (if available) when the child uses your provider, a model it offers and no settings beyond yours; otherwise use \`delegate_task\`. Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. Background agent: \`delegate_task\`.`,
+  none: `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`,
+};
+
+const FALLBACK_LIMIT: Record<OrchestrationNativeSubagents, string> = {
+  claude: "Never switch unasked or fall back to native tools, Workflow or CLIs.",
+  codex: "Never switch unasked or fall back to native tools or CLIs.",
+  generic: "Never switch unasked or fall back to native tools or CLIs.",
+  none: "Never switch unasked or fall back to CLIs.",
+};
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 /** `deviceApproval` drops the password-based sudo recipe, which contradicts device-approved sudo. */
 export const t3CodeOrchestrationSections = (
-  nativeSubagents = true,
+  nativeSubagents: boolean | OrchestrationNativeSubagents = "generic",
   {
     themeRouting = false,
     deviceApproval = false,
   }: { readonly themeRouting?: boolean; readonly deviceApproval?: boolean | undefined } = {},
-): ReadonlyArray<string> => [
-  `## T3 Code orchestration
+): ReadonlyArray<string> => {
+  const subagents =
+    nativeSubagents === false ? "none" : nativeSubagents === true ? "generic" : nativeSubagents;
+  return [
+    `## T3 Code orchestration
 
 Ordinary coding tasks need no T3 tools.
 
-- ${
-    nativeSubagents
-      ? `Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`.`
-      : `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`
-  } Workflow only when asked.
-- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
+- ${SUBAGENT_ROUTING[subagents]}
+- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. ${FALLBACK_LIMIT[subagents]} Never make a child's checkout in the shell or in \`task\`.
 - Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
-- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
+- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, scheduled wakeups). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to. Only the top-level thread is user-facing: never call \`html_render\` (return file paths or data to your parent).`,
-  `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
+    `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
 - Another machine: \`t3_environment_links\` lists linked machines with \`platform\`, \`hostCapabilities\`, and \`tags\`. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools. Continuing this thread there: \`t3_thread_handoff\`, not a delegate.
 - Remote \`delegate_task\` uses that machine's checkout. To send your work, set \`target.environmentId\`, \`isolation:"worktree"\` and \`syncCheckout:"head"\` for unpublished commits or \`"working-tree"\` to include uncommitted and non-ignored untracked files too. The temporary checkout is removed when work ends.
 - Unlinked ("delegate this to my vps"): \`t3_environment_link\` with a \`hint\` from the user's words, never a pairing code in chat.
 - In your reply, mention a thread by its \`link\`, verbatim, never a plain title or bare id.
 - ${
-    deviceApproval
-      ? `A login, token, PIN or pairing code only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have.`
-      : `A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument.`
-  } Asked only to schedule: \`schedule_task\` without running its prompt.
+      deviceApproval
+        ? `A login, token, PIN or pairing code only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have.`
+        : `A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument.`
+    } Asked only to schedule: \`schedule_task\` without running its prompt.
 - Adding or changing an MCP server for T3 Code's agents: \`t3_mcp_server_update\`, never settings.json.
 ${themeRouting ? THEME_ROUTING : ""}- T3 tools may load late. Try the name once before you call it absent.`,
-  `### Visuals and preview
+    `### Visuals and preview
 
 - Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
 - Use \`preview_*\` when asked to check a local app's appearance or behavior, capture it, or work in a T3 tab. These tools work even without a browser CLI. On external sites use the environment's web tools unless the user asks to see the page in T3. Never preview your own edits unasked or repeat earlier preview calls. Close tabs you opened before replying unless the user requested or uses them.`,
-];
+  ];
+};
 
-export const t3CodeOrchestrationInstructions = (deviceApproval = false) => `
+export const t3CodeOrchestrationInstructions = (
+  deviceApproval = false,
+  nativeSubagents: OrchestrationNativeSubagents = "generic",
+) => `
 
-${t3CodeOrchestrationSections(true, { deviceApproval }).join("\n\n")}
+${t3CodeOrchestrationSections(nativeSubagents, { deviceApproval }).join("\n\n")}
 `;
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstructions();
@@ -102,6 +122,7 @@ export interface T3AcpInstructionState {
   readonly hasBrowserTools: boolean;
   readonly toolExposure?: McpToolExposureMode | undefined;
   readonly deviceApproval?: boolean | undefined;
+  readonly nativeSubagents?: OrchestrationNativeSubagents | undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -118,7 +139,9 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
     input.previousState.toolExposure === input.state.toolExposure &&
-    input.previousState.deviceApproval === input.state.deviceApproval
+    input.previousState.deviceApproval === input.state.deviceApproval &&
+    (input.previousState.nativeSubagents ?? "generic") ===
+      (input.state.nativeSubagents ?? "generic")
   ) {
     return input.prompt;
   }
@@ -130,7 +153,10 @@ export function t3AcpPromptWithInstructions(input: {
       ? [
           ...(input.state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          t3CodeOrchestrationInstructions(input.state.deviceApproval).trim(),
+          t3CodeOrchestrationInstructions(
+            input.state.deviceApproval,
+            input.state.nativeSubagents ?? "generic",
+          ).trim(),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),

@@ -219,6 +219,114 @@ describe("T3 orchestration instructions with device approval", () => {
   });
 });
 
+describe("T3 orchestration subagent routing", () => {
+  const variants = ["none", "generic", "claude", "codex"] as const;
+  const routingSection = (nativeSubagents: (typeof variants)[number]) =>
+    t3CodeOrchestrationSections(nativeSubagents)[0]!;
+
+  it("names only the native subagent tool the provider exposes", () => {
+    const claude = routingSection("claude");
+    assert.include(claude, "use your native `Agent` (`run_in_background:false`)");
+    assert.include(claude, "never a background `Agent`. Workflow only when asked.");
+    assert.include(claude, "fall back to native tools, Workflow or CLIs.");
+    assert.notInclude(claude, "spawn_agent");
+
+    const codex = routingSection("codex");
+    assert.include(codex, "use your native `spawn_agent` (then wait)");
+    assert.include(codex, "fall back to native tools or CLIs.");
+
+    const generic = routingSection("generic");
+    assert.include(generic, "use your native tool (if available)");
+    assert.include(generic, "otherwise use `delegate_task`");
+    assert.include(generic, "fall back to native tools or CLIs.");
+
+    const none = routingSection("none");
+    assert.include(
+      none,
+      "Use `delegate_task` for subagents, including when the child uses your provider and model.",
+    );
+    assert.include(none, "Never switch unasked or fall back to CLIs.");
+    assert.notInclude(none, "native");
+
+    for (const text of [codex, generic, none]) {
+      assert.notInclude(text, "`Agent`");
+      assert.notInclude(text, "Workflow");
+    }
+    for (const text of [generic, none]) assert.notInclude(text, "spawn_agent");
+  });
+
+  it("keeps the polling rule free of provider tool names", () => {
+    for (const variant of variants) {
+      const text = routingSection(variant);
+      assert.include(text, "Don't poll it (`task_status`, `sleep`, watchers, scheduled wakeups).");
+      assert.notInclude(text, "Monitor");
+      assert.notInclude(text, "ScheduleWakeup");
+    }
+  });
+
+  it("maps the boolean form and defaults to generic", () => {
+    assert.deepEqual(t3CodeOrchestrationSections(), t3CodeOrchestrationSections("generic"));
+    assert.deepEqual(t3CodeOrchestrationSections(true), t3CodeOrchestrationSections("generic"));
+    assert.deepEqual(t3CodeOrchestrationSections(false), t3CodeOrchestrationSections("none"));
+    assert.equal(
+      T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+      t3CodeOrchestrationInstructions(false, "generic"),
+    );
+  });
+
+  it("keeps every variant's sections under Codex's 4,000-byte entry cap", () => {
+    for (const variant of variants) {
+      for (const deviceApproval of [false, true]) {
+        for (const section of t3CodeOrchestrationSections(variant, {
+          themeRouting: true,
+          deviceApproval,
+        })) {
+          assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+        }
+      }
+    }
+  });
+
+  it("injects the ACP agent's variant and resends only when it changes", () => {
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      hasBrowserTools: false,
+    } as const;
+    assert.include(
+      t3AcpPromptWithInstructions({ prompt: "Hi.", state: { ...state, nativeSubagents: "none" } }),
+      routingSection("none"),
+    );
+    assert.include(
+      t3AcpPromptWithInstructions({ prompt: "Hi.", state }),
+      routingSection("generic"),
+    );
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "Again.",
+        state: { ...state, nativeSubagents: "generic" },
+        previousState: state,
+      }),
+      "Again.",
+    );
+    const switched = t3AcpPromptWithInstructions({
+      prompt: "Again.",
+      state: { ...state, nativeSubagents: "none" },
+      previousState: { ...state, nativeSubagents: "generic" },
+    });
+    assert.include(switched, routingSection("none"));
+    assert.include(
+      t3AcpPromptWithInstructions({
+        prompt: "Again.",
+        state,
+        previousState: { ...state, nativeSubagents: "none" },
+      }),
+      routingSection("generic"),
+    );
+  });
+});
+
 it("distinguishes committed and dirty uploads for remote delegates", () => {
   for (const field of [
     "hostCapabilities",

@@ -27,4 +27,26 @@ describe("buildCodexAdditionalContext", () => {
       },
     );
   });
+
+  it("names spawn_agent only when Codex keeps its native subagents", () => {
+    const orchestration = (nativeSubagents?: boolean) =>
+      buildCodexAdditionalContext(
+        { model: "gpt-6.1-sol" },
+        {
+          browser: false,
+          device: false,
+          ...(nativeSubagents === undefined ? {} : { nativeSubagents }),
+        },
+      ).t3_code_orchestration_01?.value ?? "";
+    for (const native of [orchestration(), orchestration(true)]) {
+      NodeAssert.match(native, /use your native `spawn_agent` \(then wait\)/);
+      NodeAssert.doesNotMatch(native, /`Agent`|Workflow|Monitor/);
+    }
+    const shared = orchestration(false);
+    NodeAssert.match(
+      shared,
+      /Use `delegate_task` for subagents, including when the child uses your provider and model\./,
+    );
+    NodeAssert.doesNotMatch(shared, /spawn_agent|native tool/);
+  });
 });
