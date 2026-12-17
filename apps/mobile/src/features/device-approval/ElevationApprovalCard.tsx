@@ -38,7 +38,7 @@ import { useNavigation } from "@react-navigation/native";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { useEffect, useRef, useState } from "react";
-import { Pressable, View } from "react-native";
+import { Pressable, ScrollView, View } from "react-native";
 import Animated, { FadeIn, FadeOut, LinearTransition } from "react-native-reanimated";
 
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -312,12 +312,16 @@ function ElevationCommandLine(props: {
         <Animated.View
           entering={FadeIn.duration(140)}
           exiting={FadeOut.duration(120)}
-          className="gap-2 pb-1"
+          className="pb-1"
         >
-          <Text selectable className="font-mono text-sm text-foreground-muted">
-            {display.lines.join("\n")}
-          </Text>
-          <ElevationRequestFacts facts={props.facts} warnings={props.warnings} />
+          <ScrollView style={{ maxHeight: 240 }} nestedScrollEnabled>
+            <View className="gap-2">
+              <Text selectable className="font-mono text-sm text-foreground-muted">
+                {display.lines.join("\n")}
+              </Text>
+              <ElevationRequestFacts facts={props.facts} warnings={props.warnings} />
+            </View>
+          </ScrollView>
         </Animated.View>
       ) : null}
     </Animated.View>

@@ -14,7 +14,7 @@ import { ProviderDriverKind } from "./providerInstance.ts";
 // Formats are specified in docs/internals/device-approval.md; the shared test
 // vectors in packages/contracts/test-vectors/device-approval.json pin them.
 
-const ELEVATION_PAYLOAD_MAX_BYTES = 16384;
+const ELEVATION_PAYLOAD_MAX_BYTES = 65536;
 
 /** Signatures over a `sudo` payload cover the ASCII bytes of this context, then the payload bytes. */
 export const ELEVATION_SIGNATURE_CONTEXT = "t3-elevation-v1\0";

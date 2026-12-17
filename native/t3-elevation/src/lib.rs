@@ -37,7 +37,7 @@ pub const SIGNATURE_CONTEXT: &[u8; 16] = b"t3-elevation-v1\0";
 /// Bytes that verification finds in the module file without loading it.
 pub const PROTOCOL_MARKER: &[u8] = b"\0t3-elevation-module protocol=1\0";
 
-pub const MAX_PAYLOAD_BYTES: usize = 16384;
+pub const MAX_PAYLOAD_BYTES: usize = 65536;
 pub const MAX_LINE_BYTES: usize = 262_144;
 pub const MAX_SOCKET_PATH_BYTES: usize = 100;
 

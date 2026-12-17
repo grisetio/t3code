@@ -382,13 +382,12 @@ function CommandDisclosure(props: {
   const [open, setOpen] = useState(false);
   const full = command.lines.join("\n");
   const expandable = full !== command.short || props.facts.length > 0 || props.warnings.length > 0;
-  const line = (
-    <code className="line-clamp-2 min-w-0 font-mono wrap-anywhere">{command.short}</code>
-  );
   if (!expandable) {
     return (
       <p aria-label="Command" className="flex min-w-0 text-xs text-muted-foreground">
-        {line}
+        <code className="max-h-72 min-w-0 overflow-y-auto font-mono wrap-anywhere">
+          {command.short}
+        </code>
       </p>
     );
   }
@@ -400,14 +399,14 @@ function CommandDisclosure(props: {
         className="flex max-w-full min-w-0 items-center gap-1 self-start text-left hover:text-foreground"
         onClick={() => setOpen((current) => !current)}
       >
-        {line}
+        <code className="line-clamp-2 min-w-0 font-mono wrap-anywhere">{command.short}</code>
         <DisclosureChevron open={open} />
       </button>
       {open ? (
-        <>
+        <div className="flex max-h-72 flex-col gap-1.5 overflow-y-auto">
           <code className="block font-mono break-all whitespace-pre-wrap">{full}</code>
           <ElevationRequestFactLines facts={props.facts} warnings={props.warnings} />
-        </>
+        </div>
       ) : null}
     </div>
   );
