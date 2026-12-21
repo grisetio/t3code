@@ -25,7 +25,12 @@ const NOW = Date.parse("2026-10-05T12:00:00.000Z");
 
 function harness(
   respond: (request: HttpClientRequest.HttpClientRequest) => Response,
-  options?: { readonly appToken?: string; readonly account?: string },
+  options?: {
+    readonly appToken?: string;
+    readonly account?: string;
+    /** Hands out a latch lease that only this proxy accepts. */
+    readonly latchProxy?: string;
+  },
 ) {
   const requests: Array<HttpClientRequest.HttpClientRequest> = [];
   let invalidations = 0;
@@ -35,7 +40,9 @@ function harness(
         Effect.succeed({
           host,
           token: Redacted.make("secret"),
-          source: "gh" as const,
+          ...(options?.latchProxy === undefined
+            ? { source: "gh" as const }
+            : { source: "latch" as const, reverseProxyBaseUrl: options.latchProxy }),
           ...(options?.account === undefined ? {} : { account: options.account }),
           fingerprint: `${host}:secret`,
         }),
@@ -146,6 +153,30 @@ describe("GitHubGraphQlAuth", () => {
       }).pipe(Effect.provide(layer));
     },
   );
+
+  it.effect("sends a latch lease to latchd's proxy, in a batch or on its own", () => {
+    const { layer, requests } = harness(
+      // One answer serves the batched (aliased) and the single lookup alike.
+      () =>
+        json({
+          data: { _0_repository: { pullRequest: stats }, repository: { pullRequest: stats } },
+        }),
+      { latchProxy: "http://127.0.0.1:918/github-read" },
+    );
+    return Effect.gen(function* () {
+      // A resolver fixes its batch's URL before the middleware picks the credential.
+      yield* readStats("github.com");
+      yield* callStats();
+      expect(requests.map((request) => request.url)).toEqual([
+        "http://127.0.0.1:918/github-read/graphql",
+        "http://127.0.0.1:918/github-read/graphql",
+      ]);
+      expect(requests.map((request) => request.headers["authorization"])).toEqual([
+        "Bearer secret",
+        "Bearer secret",
+      ]);
+    }).pipe(Effect.provide(layer));
+  });
 
   it.effect("pauses the host on a RATE_LIMITED answer sent with HTTP 200", () => {
     const reset = Math.floor(NOW / 1000) + 600;

@@ -122,7 +122,11 @@ export const make = Effect.gen(function* () {
   const send = Effect.fn("GitHubRest.send")(function* (input: {
     readonly host: string;
     readonly operation: string;
-    readonly request: HttpClientRequest.HttpClientRequest;
+    readonly method: string;
+    /** Relative to the API root, including query string. */
+    readonly path: string;
+    /** The request against an API root. */
+    readonly request: (apiRoot: string) => HttpClientRequest.HttpClientRequest;
     readonly maxResponseBytes: number;
     readonly timeout?: Duration.Input | undefined;
     readonly allowReserve: boolean;
@@ -130,11 +134,13 @@ export const make = Effect.gen(function* () {
     readonly discardSuccessBody: boolean;
   }) {
     const host = normalizeHost(input.host);
-    // Query strings can expose SHAs or branches in traces.
+    const githubRoot = gitHubApiUrls(host).rest;
+    // Query strings can expose SHAs or branches in traces. The path is GitHub's own, whichever
+    // root the credential sends it through.
     yield* Effect.annotateCurrentSpan({
       "github.kind": "rest",
-      "http.request.method": input.request.method,
-      "url.path": new URL(input.request.url).pathname,
+      "http.request.method": input.method,
+      "url.path": new URL(`${githubRoot}/${input.path}`).pathname,
     });
     return yield* policy.request(
       {
@@ -145,11 +151,12 @@ export const make = Effect.gen(function* () {
         allowReserve: input.allowReserve,
         timeout: input.timeout,
       },
-      (headers) =>
+      (headers, held) =>
         Effect.gen(function* () {
           const client = input.discardSuccessBody ? scopedClient : httpClient;
+          const request = input.request(held.reverseProxyBaseUrl ?? githubRoot);
           const response: HttpClientResponse.HttpClientResponse = yield* client
-            .execute(input.request.pipe(HttpClientRequest.setHeaders(headers)))
+            .execute(request.pipe(HttpClientRequest.setHeaders(headers)))
             .pipe(
               // Client spans expose SHAs and branches through url.full/url.query.
               Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
@@ -191,23 +198,27 @@ export const make = Effect.gen(function* () {
   });
 
   const rest: GitHubRest["Service"]["rest"] = (input) => {
-    const url = `${gitHubApiUrls(input.host).rest}/${input.path.replace(/^\/+/, "")}`;
-    const base = HttpClientRequest.make(input.method ?? "GET")(url).pipe(
-      HttpClientRequest.setHeader("accept", input.accept ?? "application/vnd.github+json"),
-    );
-    const withEtag =
-      input.ifNoneMatch === undefined
-        ? base
-        : base.pipe(HttpClientRequest.setHeader("if-none-match", input.ifNoneMatch));
-    const request =
-      input.body === undefined
+    const path = input.path.replace(/^\/+/, "");
+    const method = input.method ?? "GET";
+    const request = (apiRoot: string) => {
+      const base = HttpClientRequest.make(method)(`${apiRoot}/${path}`).pipe(
+        HttpClientRequest.setHeader("accept", input.accept ?? "application/vnd.github+json"),
+      );
+      const withEtag =
+        input.ifNoneMatch === undefined
+          ? base
+          : base.pipe(HttpClientRequest.setHeader("if-none-match", input.ifNoneMatch));
+      return input.body === undefined
         ? withEtag
         : withEtag.pipe(HttpClientRequest.bodyJsonUnsafe(input.body));
+    };
     return SourceControlRateLimit.Interactive.pipe(
       Effect.flatMap((interactive) =>
         send({
           host: input.host,
           operation: input.operation,
+          method,
+          path,
           request,
           maxResponseBytes: input.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES,
           timeout: input.timeout,

@@ -146,6 +146,9 @@ export const make = Effect.gen(function* () {
 
   return Effect.fn("GitHubMediaFetch.fetchMedia")(function* (request: SourceControlMediaRequest) {
     const signedIn = yield* credential;
+    // A latch lease is only for latchd's proxy, so media hosts get no bearer token from it; an
+    // upload can still be rendered into a signed URL through the API, which goes via the proxy.
+    const bearer = signedIn === null || signedIn.source === "latch" ? null : signedIn.token;
     const repository = signedIn === null ? undefined : uploadRepository(request);
     const cacheKey =
       signedIn === null || repository === undefined
@@ -161,18 +164,10 @@ export const make = Effect.gen(function* () {
       if (response?.status !== 403) return response;
     } else {
       if (cacheKey !== null) signedUrls.delete(cacheKey);
-      response = yield* fetchFollowingRedirects(
-        request.url,
-        request.headers,
-        signedIn?.token ?? null,
-      );
+      response = yield* fetchFollowingRedirects(request.url, request.headers, bearer);
       const lfsUrl = gitHubLfsMediaUrl(request.url);
       if (lfsUrl !== null && response !== null && contentTypeOf(response) === "text/plain") {
-        const lfs = yield* fetchFollowingRedirects(
-          lfsUrl,
-          request.headers,
-          signedIn?.token ?? null,
-        );
+        const lfs = yield* fetchFollowingRedirects(lfsUrl, request.headers, bearer);
         if (
           lfs?.status === 304 ||
           ((lfs?.status === 200 || lfs?.status === 206) &&

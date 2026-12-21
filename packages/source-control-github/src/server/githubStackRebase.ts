@@ -48,9 +48,20 @@ export const cascadeRebaseStack = Effect.fn("cascadeRebaseStack")(function* (inp
   const { process } = yield* SourceControlHost.SourceControlHost;
   const fileSystem = yield* FileSystem.FileSystem;
   // A push takes one credential up front, so it must be one that reaches the repository.
-  const { token } = yield* appAccess.credentialFor(input.host, input.repository);
+  const credential = yield* appAccess.credentialFor(input.host, input.repository);
   const first = input.layers[0];
   if (first === undefined) return 0;
+  // Git talks to the host directly, and only latchd's proxy accepts a lease.
+  if (credential.reverseProxyBaseUrl !== undefined) {
+    return yield* new GitHubStackRebaseGitError({
+      step: "preparing",
+      number: first.number,
+      completed: 0,
+      cause: new Error(
+        "Stack rebase needs a direct GitHub credential; a latch lease only works through latchd's proxy, so it cannot be sent to Git over HTTPS.",
+      ),
+    });
+  }
   const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-stack-rebase-" }).pipe(
     Effect.mapError(
       (cause) =>
@@ -64,7 +75,7 @@ export const cascadeRebaseStack = Effect.fn("cascadeRebaseStack")(function* (inp
   );
   // Keep the token in this process's header, outside URLs, argv and git config.
   const remote = input.remote ?? remoteUrl(input.host, input.repository);
-  const authorization = `AUTHORIZATION: basic ${Base64.encode(`x-access-token:${Redacted.value(token)}`)}`;
+  const authorization = `AUTHORIZATION: basic ${Base64.encode(`x-access-token:${Redacted.value(credential.token)}`)}`;
   const env = {
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_COUNT: "3",

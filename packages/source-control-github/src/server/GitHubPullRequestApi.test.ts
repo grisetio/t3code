@@ -744,6 +744,82 @@ it.effect(
     }),
 );
 
+it.effect("keeps a pinned latch lease on latchd's proxy", () =>
+  Effect.gen(function* () {
+    const urls: Array<string> = [];
+    const credentials = Layer.succeed(
+      GitHubCredentials.GitHubCredentials,
+      GitHubCredentials.GitHubCredentials.of({
+        get: (host) =>
+          Effect.succeed({
+            host,
+            token: Redacted.make("lease"),
+            source: "latch" as const,
+            account: "github.read",
+            reverseProxyBaseUrl: "http://127.0.0.1:918/github-read",
+            fingerprint: `${host}:latch`,
+          }),
+        saved: () => Effect.succeedNone,
+        fingerprint: (host, token) => Effect.succeed(`${host}:${token}`),
+        invalidate: () => Effect.void,
+      }),
+    );
+    const http = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.sync(() => {
+          urls.push(request.url);
+          const body = request.url.endsWith("/user")
+            ? { id: 123, login: "octocat" }
+            : request.url.includes("/actions/runs")
+              ? { total_count: 0, workflow_runs: [] }
+              : {
+                  data: {
+                    repository: { pullRequest: { id: "PR_1" } },
+                    addComment: { clientMutationId: null },
+                  },
+                };
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(encodeJson(body), { headers: { "content-type": "application/json" } }),
+          );
+        }),
+      ),
+    );
+    const cli = yield* GitHubPullRequestApi.make.pipe(
+      Effect.provide(
+        GitHubAppAccess.layer.pipe(
+          Layer.provideMerge(GitHubRest.layer),
+          Layer.provideMerge(Layer.mergeAll(credentials, http, appSignedOut)),
+          Layer.provideMerge(GitHubQuota.layer),
+          Layer.provideMerge(SourceControlRateLimit.layer),
+          Layer.merge(TestSourceControlHost.layer()),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    );
+    const input = { cwd: "/repo", host: "github.com" };
+    yield* cli.withVerifiedCredential(input, () =>
+      Effect.gen(function* () {
+        expect(yield* cli.getViewerLogin(input)).toBe("octocat");
+        yield* cli.commentOnPullRequest({
+          ...input,
+          repository: "owner/repo",
+          number: 1,
+          body: "comment",
+        });
+      }),
+    );
+    yield* cli.listUnfinishedWorkflowRuns({
+      ...input,
+      repository: "owner/repo",
+      headSha: "f".repeat(40),
+    });
+    expect(urls.length).toBeGreaterThanOrEqual(4);
+    expect(urls.filter((url) => !url.startsWith("http://127.0.0.1:918/github-read/"))).toEqual([]);
+  }),
+);
+
 layer("GitHubPullRequestApi.layer", (it) => {
   it.effect("tails Actions job logs and re-runs a run's failed jobs together", () =>
     Effect.gen(function* () {

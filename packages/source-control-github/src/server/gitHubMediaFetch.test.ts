@@ -12,7 +12,10 @@ import * as GitHubRest from "./GitHubRest.ts";
 const PR_REPOSITORY = "enterprise/private";
 
 /** An SSO organization: the upload URL answers with a sign-in page, a rendered signed URL with bytes. */
-const makeSsoFixture = (uploadUrl: string) => {
+const makeSsoFixture = (
+  uploadUrl: string,
+  source: GitHubCredentials.GitHubCredentialSource = "gh",
+) => {
   const state = { account: "account-a", expired: new Set<string>() };
   const rendered: Array<GitHubRest.GitHubRestInput> = [];
   const signedUrls: Array<string> = [];
@@ -22,7 +25,7 @@ const makeSsoFixture = (uploadUrl: string) => {
       host,
       token: Redacted.make(state.account),
       fingerprint: state.account,
-      source: "gh" as const,
+      source,
     }));
   const layer = Layer.mergeAll(
     Layer.mock(GitHubCredentials.GitHubCredentials)({ get: credential }),
@@ -60,6 +63,12 @@ const makeSsoFixture = (uploadUrl: string) => {
               new Response("<html>Sign in with SSO</html>", {
                 headers: { "content-type": "text/html; charset=utf-8" },
               }),
+            );
+          }
+          if (request.url.startsWith("https://raw.githubusercontent.com/")) {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(null, { headers: { "content-type": "image/png" } }),
             );
           }
           expect(signedUrls).toContain(request.url);
@@ -172,6 +181,25 @@ describe("GitHubMediaFetch", () => {
         }),
       ),
     );
+  });
+
+  it.effect("never sends a latch lease to GitHub's media hosts, only through the API", () => {
+    const upload = "https://github.com/user-attachments/assets/latch-upload";
+    const raw = "https://raw.githubusercontent.com/owner/repo/main/shot.png";
+    const fixture = makeSsoFixture(upload, "latch");
+    return Effect.gen(function* () {
+      const fetchMedia = yield* GitHubMediaFetch.make;
+      expect((yield* fetchMedia({ url: raw, headers: {} }))?.status).toBe(200);
+      const media = yield* fetchMedia({ url: upload, headers: {}, repository: PR_REPOSITORY });
+      expect(media?.status).toBe(200);
+      // The render goes through GitHubRest, which carries the lease to latchd's proxy.
+      expect(fixture.rendered).toHaveLength(1);
+      expect(fixture.requests).toEqual([
+        { url: raw },
+        { url: upload },
+        { url: fixture.signedUrls[0] },
+      ]);
+    }).pipe(Effect.provide(fixture.layer));
   });
 
   it.effect(

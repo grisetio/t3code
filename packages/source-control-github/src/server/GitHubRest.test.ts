@@ -18,8 +18,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { ChildProcessSpawner } from "effect/process";
 import { VcsProcessTimeoutError } from "@t3tools/contracts";
-import { HttpClient, HttpClientResponse, HttpClientRequest } from "effect/http";
-import { GraphQLClient } from "effect/graphql";
+import { FetchHttpClient, HttpClient, HttpClientResponse, HttpClientRequest } from "effect/http";
+import { GraphQLClient, GraphQLResolver } from "effect/graphql";
 
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
@@ -27,6 +27,7 @@ import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import * as FakeLatchd from "./fakeLatchd.ts";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubHttpClient from "./GitHubHttpClient.ts";
@@ -369,6 +370,141 @@ describe("GitHubRest", () => {
         Effect.provideService(HostProcess.Environment, {}),
       );
     }),
+  );
+
+  it.live("sends REST and GraphQL with a latch lease through latchd's proxy", () =>
+    Effect.gen(function* () {
+      const refused = new Set<string>();
+      const artifacts = yield* FakeLatchd.reverseProxy(() => ({ status: 200, body: "zip" }));
+      const proxy = yield* FakeLatchd.reverseProxy((request) =>
+        refused.has(request.authorization ?? "")
+          ? { status: 401, body: { message: "Bad credentials" } }
+          : request.path === "/github-read/repos/acme/web/actions/artifacts/1/zip"
+            ? {
+                status: 302,
+                body: "",
+                headers: { location: `http://${artifacts.address}/blob?sig=1` },
+              }
+            : request.path === "/github-read/graphql"
+              ? {
+                  status: 200,
+                  body: {
+                    data: {
+                      _0_repository: { pullRequest: { additions: 3, deletions: 1 } },
+                    },
+                  },
+                }
+              : { status: 200, body: { login: "proxy-user" } },
+      );
+      const latchd = yield* FakeLatchd.socket(
+        FakeLatchd.granting({
+          proxyAddress: proxy.address,
+          tokens: ["lease-1", "lease-2", "lease-3"],
+        }),
+      );
+      // gh is signed out, and its unused socket must not carry plain HTTP to latchd's proxy.
+      const host = TestSourceControlHost.layer({
+        process: {
+          run: (input) =>
+            input.args[0] === "config"
+              ? Effect.succeed(
+                  TestSourceControlHost.processOutput(
+                    input.args[2] === "http_unix_socket" ? `${latchd.socketPath}.gh\n` : "",
+                  ),
+                )
+              : Effect.succeed(
+                  TestSourceControlHost.processOutput("", {
+                    exitCode: ChildProcessSpawner.ExitCode(1),
+                  }),
+                ),
+        },
+      });
+      const offLoopback: Array<string> = [];
+      const loopbackOnly = Layer.effect(
+        HttpClient.HttpClient,
+        Effect.gen(function* () {
+          const client = yield* HttpClient.HttpClient;
+          return HttpClient.make((request, url) => {
+            if (url.hostname === "127.0.0.1") return client.execute(request);
+            offLoopback.push(url.href);
+            return Effect.succeed(HttpClientResponse.fromWeb(request, json({}, { status: 599 })));
+          });
+        }),
+      ).pipe(Layer.provide(FetchHttpClient.layer));
+      const layer = GitHubRest.layerWithDependencies.pipe(
+        Layer.provideMerge(GitHubHttpClient.layer),
+        Layer.provide(
+          Layer.mergeAll(
+            host,
+            loopbackOnly,
+            NodeServices.layer,
+            NodeCrypto.layer,
+            SourceControlRateLimit.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const rest = yield* GitHubRest.GitHubRest;
+        const client = yield* GraphQLClient.make(
+          PullRequestBatchesGraphQLGroup.middleware(GitHubGraphQlClient.GitHubGraphQlAuth),
+        ).pipe(Effect.provide(GitHubGraphQlClient.layer));
+        const resolver = GraphQLResolver.aliased(client.PullRequestStats, {
+          batchKey: GitHubGraphQlClient.batchKey,
+        });
+        const user = rest.rest({ host: "github.com", operation: "user", path: "user?per_page=1" });
+        const stats = GraphQLResolver.request(
+          { owner: "acme", name: "web", number: 7 },
+          resolver,
+        ).pipe(
+          Effect.provideService(GitHubGraphQlClient.GitHubGraphQlTarget, {
+            host: "github.com",
+            operation: "stats",
+          }),
+        );
+
+        expect(JSON.parse((yield* user).body)).toEqual({ login: "proxy-user" });
+        expect(yield* stats).toEqual({
+          repository: { pullRequest: { additions: 3, deletions: 1 } },
+        });
+        expect(proxy.requests).toMatchObject([
+          { method: "GET", path: "/github-read/user?per_page=1", authorization: "Bearer lease-1" },
+          { method: "POST", path: "/github-read/graphql", authorization: "Bearer lease-1" },
+        ]);
+
+        // A redirect off the proxy keeps its signed URL and loses the lease.
+        const zip = yield* rest.rest({
+          host: "github.com",
+          operation: "artifact",
+          path: "repos/acme/web/actions/artifacts/1/zip",
+        });
+        expect(zip.status).toBe(200);
+        expect(artifacts.requests).toMatchObject([
+          { path: "/blob?sig=1", authorization: undefined },
+        ]);
+
+        // latchd restarted: its old leases are refused, and each refusal leases afresh.
+        refused.add("Bearer lease-1");
+        expect((yield* Effect.flip(stats))._tag).toBe("GitHubApiAuthenticationError");
+        refused.add("Bearer lease-2");
+        expect((yield* Effect.flip(user))._tag).toBe("GitHubApiAuthenticationError");
+        expect(JSON.parse((yield* user).body)).toEqual({ login: "proxy-user" });
+        expect(proxy.requests.slice(-3).map((request) => request.authorization)).toEqual([
+          "Bearer lease-1",
+          "Bearer lease-2",
+          "Bearer lease-3",
+        ]);
+        expect(latchd.requests.filter((request) => request.op === "request_approval")).toHaveLength(
+          3,
+        );
+        expect(offLoopback).toEqual([]);
+      }).pipe(
+        Effect.provide(layer.pipe(Layer.provideMerge(FeatureFlags.layerTest()))),
+        Effect.provideService(HostProcess.Environment, {
+          LATCH_AGENT_SOCKET: latchd.socketPath,
+          T3CODE_LATCH_GITHUB_CAP: "github.read",
+        }),
+      );
+    }).pipe(Effect.scoped),
   );
 
   it.effect.each(["", "unavailable"])(

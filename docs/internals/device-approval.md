@@ -454,6 +454,17 @@ rule) with these keys:
   world-writable. A per-user default, which another user could bind first,
   must also be owned by the server's uid; a configured path or the shared
   `/run/latch/agent.sock` may belong to latchd's own account.
+- A server with no GitHub credential of its own can lease one. With
+  `T3CODE_LATCH_GITHUB_CAP` and `LATCH_AGENT_SOCKET` set, a github.com request
+  that no saved token, `GH_TOKEN` or gh login serves (and no account picked in
+  Settings) asks latchd for `status`, then `request_approval` on that
+  capability with verb `http`, under the fixed session `t3-server-github`.
+  Never a thread's session: settling a thread must not revoke the server's
+  background GitHub access. The lease is a bearer credential for latchd's
+  loopback reverse proxy alone, so REST and GraphQL go to
+  `http://<reverse_proxy_addr>/<capability with dots as dashes>/…`, a proxy
+  address off loopback is refused, and media fetches never send the lease to
+  GitHub's own hosts (`latchGitHub.ts`).
 
 Vectors:
 [`packages/contracts/test-vectors/capability-approval.json`](../../packages/contracts/test-vectors/capability-approval.json),

@@ -1,5 +1,6 @@
 import { normalizeHost } from "@t3tools/source-control-core/server/pullRequestUtils";
 import * as Cache from "effect/Cache";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Duration from "effect/Duration";
@@ -24,6 +25,7 @@ import {
 
 import * as GitHubClient from "../shared/definition.ts";
 import { makeGhProcess } from "./gitHubCliProcess.ts";
+import { latchGitHubConfig, leaseGitHub } from "./latchGitHub.ts";
 
 /**
  * Every gh run on the server shares this. A burst of them (a status poll across many checkouts)
@@ -33,8 +35,11 @@ export const GH_PROCESS_CONCURRENCY = { key: "gh", limit: 4 } as const;
 
 const TOKEN_TTL = Duration.minutes(5);
 const MISSING_TTL = Duration.seconds(10);
+/** A lease is dropped this long before latchd expires it, so no request carries a dead one. */
+const LEASE_EXPIRY_MARGIN_MS = 60_000;
+const LEASE_MIN_TTL_MS = 30_000;
 
-export const GitHubCredentialSource = Schema.Literals(["settings", "app", "env", "gh"]);
+export const GitHubCredentialSource = Schema.Literals(["settings", "app", "env", "gh", "latch"]);
 export type GitHubCredentialSource = typeof GitHubCredentialSource.Type;
 
 export interface GitHubCredential {
@@ -44,6 +49,9 @@ export interface GitHubCredential {
   /** The gh login the token belongs to, when gh named it. */
   readonly account?: string;
   readonly fingerprint: string;
+  /** latchd's loopback proxy, which alone accepts a `latch` lease; requests go there, not to GitHub. */
+  readonly reverseProxyBaseUrl?: string;
+  readonly expiresAtMs?: number;
 }
 
 const SETTINGS = "Settings → Source control & issues";
@@ -78,6 +86,8 @@ export function credentialAccessHint(input: {
       return `T3 Code used the server's environment token for ${host}${as}, which outranks the account picked in ${SETTINGS}. If another account can see it, change or unset that token.`;
     case "app":
       return `T3 Code used its ${GitHubClient.APP_SIGN_IN.appName} sign-in for ${host}${as}, which reaches only repositories where the app is installed. Change how T3 Code signs in under ${SETTINGS}.`;
+    case "latch":
+      return `T3 Code used a latch lease for ${host}${as}, which reaches what latchd's capability token can see. If another account can see it, change that token in latchd, or configure a GitHub account in ${SETTINGS}.`;
     case undefined:
       return `If another GitHub account can see it, pick that account in ${SETTINGS}.`;
   }
@@ -184,6 +194,19 @@ export function environmentToken(
     if (value) return value;
   }
   return null;
+}
+
+/**
+ * How long to reuse a lease that expires at `expiresAtMs`: never past a minute before then, and
+ * for a short lease no more than half of what is left.
+ */
+function leaseTtl(expiresAtMs: number, now: number): Duration.Duration {
+  const remaining = expiresAtMs - now;
+  if (remaining <= 0) return Duration.zero;
+  const floor = Math.min(LEASE_MIN_TTL_MS, remaining / 2);
+  return Duration.millis(
+    Math.min(Duration.toMillis(TOKEN_TTL), Math.max(floor, remaining - LEASE_EXPIRY_MARGIN_MS)),
+  );
 }
 
 /** @public */
@@ -311,34 +334,102 @@ export const make = Effect.gen(function* () {
   const cacheKey = (host: string, account: string | undefined) =>
     account === undefined ? host : `${host}\u0000${account}`;
 
+  const fromGhLogin = (
+    host: string,
+    { token, account }: { readonly token: string; readonly account: string | undefined },
+  ) =>
+    fingerprintOf(host, token).pipe(
+      Effect.map((fingerprint): GitHubCredential => ({
+        host,
+        token: Redacted.make(token),
+        source: "gh",
+        ...(account === undefined ? {} : { account }),
+        fingerprint,
+      })),
+    );
+
+  const latch = latchGitHubConfig(environment);
+
+  /**
+   * A latch lease for a server gh cannot serve, else gh's own error: latch being locked or away
+   * must not turn "sign in with gh" into a stranger failure.
+   */
+  const fromLatch = <E extends GitHubCliMissingError | GitHubNotSignedInError>(
+    host: string,
+    error: E,
+  ) =>
+    latch === null || host !== "github.com"
+      ? Effect.fail(error)
+      : Effect.zipWith(
+          leaseGitHub(latch).pipe(
+            Effect.tapError((cause) =>
+              Effect.logWarning("latch did not lease a GitHub credential", {
+                reason: cause.reason,
+                ...(cause.code === undefined ? {} : { code: cause.code }),
+              }),
+            ),
+            Effect.mapError(() => error),
+          ),
+          // The capability, not the lease: a fresh lease is the same identity.
+          fingerprintOf(host, `latch:${latch.capability}`),
+          (lease, fingerprint): GitHubCredential => ({
+            host,
+            token: Redacted.make(lease.token),
+            source: "latch",
+            account: latch.capability,
+            reverseProxyBaseUrl: lease.reverseProxyBaseUrl,
+            ...(lease.expiresAtMs === undefined ? {} : { expiresAtMs: lease.expiresAtMs }),
+            fingerprint,
+          }),
+        );
+
   const lookup = Effect.fn("GitHubCredentials.lookup")(function* (key: string) {
     const [host = key, choice] = key.split("\u0000");
     const fromEnv = environmentToken(host, environment);
-    const { token, account } =
-      fromEnv !== null
-        ? { token: fromEnv, account: undefined }
-        : choice === undefined
-          ? yield* fromActive(host)
-          : yield* fromGh(host, choice).pipe(
-              Effect.map((token) => ({ token, account: choice as string | undefined })),
-              Effect.catchTags({ GitHubNotSignedInError: () => fromActive(host) }),
-            );
-    return {
-      host,
-      token: Redacted.make(token),
-      source: fromEnv !== null ? "env" : "gh",
-      ...(account === undefined ? {} : { account }),
-      fingerprint: yield* fingerprintOf(host, token),
-    } satisfies GitHubCredential;
+    if (fromEnv !== null) {
+      return {
+        host,
+        token: Redacted.make(fromEnv),
+        source: "env",
+        fingerprint: yield* fingerprintOf(host, fromEnv),
+      } satisfies GitHubCredential;
+    }
+    if (choice === undefined) {
+      return yield* fromActive(host).pipe(
+        Effect.flatMap((login) => fromGhLogin(host, login)),
+        Effect.catchTags({
+          GitHubCliMissingError: (error) => fromLatch(host, error),
+          GitHubNotSignedInError: (error) => fromLatch(host, error),
+        }),
+      );
+    }
+    return yield* fromGh(host, choice).pipe(
+      Effect.map((token) => ({ token, account: choice as string | undefined })),
+      Effect.catchTags({ GitHubNotSignedInError: () => fromActive(host) }),
+      Effect.flatMap((login) => fromGhLogin(host, login)),
+    );
   });
 
-  const cache = yield* Cache.makeWith(lookup, {
+  /** Each credential with how long to reuse it, read when it was fetched. */
+  const timedLookup = (key: string) =>
+    lookup(key).pipe(
+      Effect.flatMap((credential) => {
+        const { expiresAtMs } = credential;
+        return expiresAtMs === undefined
+          ? Effect.succeed({ credential, ttl: TOKEN_TTL })
+          : Clock.currentTimeMillis.pipe(
+              Effect.map((now) => ({ credential, ttl: leaseTtl(expiresAtMs, now) })),
+            );
+      }),
+    );
+
+  const cache = yield* Cache.makeWith(timedLookup, {
     capacity: 32,
     // A timeout is remembered like a missing login: a gh that hangs once (e.g. on a stuck
     // keyring) hangs for the next reader too, and each retry holds a gh slot for the full timeout.
     timeToLive: (exit) =>
       Exit.isSuccess(exit)
-        ? TOKEN_TTL
+        ? exit.value.ttl
         : Exit.findErrorOption(exit).pipe(
               Option.exists((error) => error._tag === "GitHubCliFailedError"),
             )
@@ -367,7 +458,8 @@ export const make = Effect.gen(function* () {
       const host = normalizeHost(rawHost);
       const fromSettings = yield* saved(host);
       if (Option.isSome(fromSettings)) return fromSettings.value;
-      return yield* Cache.get(cache, cacheKey(host, (yield* hostChoice(host))?.account));
+      return (yield* Cache.get(cache, cacheKey(host, (yield* hostChoice(host))?.account)))
+        .credential;
     }),
     saved,
     fingerprint: fingerprintOf,

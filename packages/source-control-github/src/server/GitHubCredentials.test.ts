@@ -2,7 +2,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient } from "effect/http";
@@ -12,11 +14,14 @@ import {
   DEFAULT_SERVER_SETTINGS,
   SecretProviderId,
   SecretProviderKind,
+  VcsProcessExitError,
+  VcsProcessSpawnError,
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as FakeLatchd from "./fakeLatchd.ts";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 
 const TOKEN_VARIABLES = [
@@ -24,6 +29,8 @@ const TOKEN_VARIABLES = [
   "GITHUB_TOKEN",
   "GH_ENTERPRISE_TOKEN",
   "GITHUB_ENTERPRISE_TOKEN",
+  "LATCH_AGENT_SOCKET",
+  "T3CODE_LATCH_GITHUB_CAP",
 ] as const;
 
 const ENTERPRISE_TOKEN_VARIABLES = ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] as const;
@@ -41,6 +48,7 @@ function harness(
   tokens: Record<string, string> = {},
   activeLogin: string | null = "personal",
   tokenTimesOut = false,
+  gh: "signed-in" | "signed-out" | "missing" = "signed-in",
 ) {
   const calls: Array<ReadonlyArray<string>> = [];
   const answer: SourceControlHost.SourceControlHost["Service"]["process"]["run"] = (input) =>
@@ -94,18 +102,43 @@ function harness(
       };
     });
   const run: typeof answer = (input) =>
-    tokenTimesOut && input.args[0] === "auth"
+    gh !== "signed-in" && input.args[0] === "auth"
       ? Effect.sync(() => calls.push(input.args)).pipe(
           Effect.andThen(
-            new VcsProcessTimeoutError({
-              operation: input.operation,
-              command: "gh",
-              cwd: "/",
-              timeoutMs: 10_000,
-            }),
+            Effect.fail<VcsProcessExitError | VcsProcessSpawnError>(
+              gh === "missing"
+                ? new VcsProcessSpawnError({
+                    operation: input.operation,
+                    command: "gh",
+                    cwd: "/",
+                    cause: PlatformError.systemError({
+                      _tag: "NotFound",
+                      module: "ChildProcess",
+                      method: "spawn",
+                    }),
+                  })
+                : new VcsProcessExitError({
+                    operation: input.operation,
+                    command: "gh",
+                    cwd: "/",
+                    exitCode: 1,
+                    detail: "no oauth token found for github.com",
+                  }),
+            ),
           ),
         )
-      : answer(input);
+      : tokenTimesOut && input.args[0] === "auth"
+        ? Effect.sync(() => calls.push(input.args)).pipe(
+            Effect.andThen(
+              new VcsProcessTimeoutError({
+                operation: input.operation,
+                command: "gh",
+                cwd: "/",
+                timeoutMs: 10_000,
+              }),
+            ),
+          )
+        : answer(input);
   const layer = GitHubCredentials.layer.pipe(
     Layer.provideMerge(
       TestSourceControlHost.layer({
@@ -295,4 +328,225 @@ describe("GitHubCredentials", () => {
       expect(calls).toEqual([]);
     }).pipe(Effect.provide(layer));
   });
+});
+
+describe("GitHubCredentials with latch", () => {
+  beforeEach(() => {
+    for (const name of TOKEN_VARIABLES) vi.stubEnv(name, "");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const PROXY = "127.0.0.1:918";
+  const grant = FakeLatchd.granting({ proxyAddress: PROXY, tokens: ["lease-1", "lease-2"] });
+
+  /** latchd answering with `answer`, configured for this server before its credentials start. */
+  const withLatch = (
+    answer: Parameters<typeof FakeLatchd.socket>[0],
+    options?: { readonly capability?: string; readonly mode?: number },
+  ) =>
+    Effect.gen(function* () {
+      const latchd = yield* FakeLatchd.socket(answer, options);
+      vi.stubEnv("LATCH_AGENT_SOCKET", latchd.socketPath);
+      vi.stubEnv("T3CODE_LATCH_GITHUB_CAP", options?.capability ?? " github.read ");
+      return latchd;
+    });
+
+  it.effect.each(["signed-out", "missing"] as const)("leases through latch when gh is %s", (gh) =>
+    Effect.gen(function* () {
+      const latchd = yield* withLatch(grant);
+      const { layer } = harness({}, [], {}, "personal", false, gh);
+      const credential = yield* Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        return yield* credentials.get("github.com");
+      }).pipe(Effect.provide(layer));
+      expect(Redacted.value(credential.token)).toBe("lease-1");
+      expect(credential).toMatchObject({
+        source: "latch",
+        account: "github.read",
+        reverseProxyBaseUrl: "http://127.0.0.1:918/github-read",
+        expiresAtMs: 900_000,
+      });
+      expect(credential.fingerprint).toMatch(/^github\.com:[0-9a-f]{64}$/);
+      expect(GitHubCredentials.credentialAccessHint(credential)).toContain(
+        "a latch lease for github.com (account github.read)",
+      );
+      // Its own session, never a thread's, so thread revocation cannot reach it.
+      expect(latchd.requests).toEqual([
+        { v: 1, id: expect.any(String), session_id: "t3-server-github", op: "status" },
+        {
+          v: 1,
+          id: expect.any(String),
+          session_id: "t3-server-github",
+          op: "request_approval",
+          cap_id: "github.read",
+          verb: "http",
+          purpose: "T3 Code GitHub API",
+        },
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { name: "a token saved in Settings", source: "settings" },
+    { name: "GH_TOKEN", source: "env" },
+    { name: "a gh login", source: "gh" },
+  ] as const)("prefers $name over latch", ({ source }) =>
+    Effect.gen(function* () {
+      const latchd = yield* withLatch(grant);
+      if (source === "env") vi.stubEnv("GH_TOKEN", "env-token");
+      const { layer } = harness(
+        {},
+        [],
+        source === "settings" ? { "github.com": "saved-token" } : {},
+        "personal",
+        false,
+        source === "gh" ? "signed-in" : "signed-out",
+      );
+      const credential = yield* Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        return yield* credentials.get("github.com");
+      }).pipe(Effect.provide(layer));
+      expect(credential.source).toBe(source);
+      expect(credential.reverseProxyBaseUrl).toBeUndefined();
+      expect(latchd.requests).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { name: "an account picked in Settings", hosts: { "github.com": { account: "work" } } },
+    { name: "an enterprise host", host: "ghe.corp.example" },
+    { name: "an invalid capability", capability: "GitHub Read" },
+    { name: "a capability with an empty segment", capability: "github..read" },
+    { name: "a capability past 128 characters", capability: `github.${"r".repeat(122)}` },
+  ])("leaves latch alone for $name", (scenario) =>
+    Effect.gen(function* () {
+      const latchd = yield* withLatch(
+        grant,
+        scenario.capability === undefined ? {} : { capability: scenario.capability },
+      );
+      const { layer } = harness(scenario.hosts ?? {}, [], {}, "personal", false, "signed-out");
+      const error = yield* Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        return yield* Effect.flip(credentials.get(scenario.host ?? "github.com"));
+      }).pipe(Effect.provide(layer));
+      expect(error._tag).toBe("GitHubNotSignedInError");
+      expect(latchd.requests).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    {
+      name: "locked",
+      answer: (request: FakeLatchd.LatchRequest) =>
+        request.op === "status"
+          ? FakeLatchd.statusReply(PROXY, { locked: true })
+          : { code: "broker_down" },
+    },
+    {
+      name: "answering status with another kind of payload",
+      answer: (request: FakeLatchd.LatchRequest) =>
+        request.op === "status"
+          ? FakeLatchd.statusReply(PROXY, { kind: "lease_granted" })
+          : grant(request, 0),
+    },
+    {
+      name: "serving its proxy off loopback",
+      answer: FakeLatchd.granting({ proxyAddress: "10.0.0.5:918", tokens: ["lease"] }),
+    },
+    {
+      name: "serving its proxy on port 0",
+      answer: FakeLatchd.granting({ proxyAddress: "127.0.0.1:0", tokens: ["lease"] }),
+    },
+    {
+      name: "naming a host that only resolves to loopback",
+      answer: FakeLatchd.granting({ proxyAddress: "localhost:918", tokens: ["lease"] }),
+    },
+    ...["broker_down", "needs_approval", "denied", "no_capability", "forbidden"].map((code) => ({
+      name: `answering ${code}`,
+      answer: (request: FakeLatchd.LatchRequest) =>
+        request.op === "status" ? grant(request, 0) : { code },
+    })),
+    {
+      name: "granting a token that could split a header",
+      answer: FakeLatchd.granting({ proxyAddress: PROXY, tokens: ["lease\r\nx-evil: 1"] }),
+    },
+    {
+      name: "granting a lease that already expired",
+      answer: FakeLatchd.granting({
+        proxyAddress: PROXY,
+        tokens: ["lease"],
+        lease: { remaining_ttl_secs: 0 },
+      }),
+    },
+    { name: "hanging up without a reply", answer: () => "hang-up" as const },
+    { name: "on a world-writable socket", answer: grant, mode: 0o666 },
+  ])("keeps gh's own error when latchd is $name", (scenario) =>
+    Effect.gen(function* () {
+      yield* withLatch(scenario.answer, scenario.mode === undefined ? {} : { mode: scenario.mode });
+      const { layer } = harness({}, [], {}, "personal", false, "signed-out");
+      const error = yield* Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        return yield* Effect.flip(credentials.get("github.com"));
+      }).pipe(Effect.provide(layer));
+      expect(error._tag).toBe("GitHubNotSignedInError");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("gives up on a latchd that never answers after five seconds", () =>
+    Effect.gen(function* () {
+      const latchd = yield* withLatch(() => "silent");
+      const { layer } = harness({}, [], {}, "personal", false, "missing");
+      yield* Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        const pending = yield* Effect.forkChild(Effect.flip(credentials.get("github.com")));
+        yield* latchd.received(1);
+        yield* TestClock.adjust("5 seconds");
+        expect((yield* Fiber.join(pending))._tag).toBe("GitHubCliMissingError");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("leases again after a refused lease is invalidated", () =>
+    Effect.gen(function* () {
+      const latchd = yield* withLatch(grant);
+      const { layer } = harness({}, [], {}, "personal", false, "signed-out");
+      yield* Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        const first = yield* credentials.get("github.com");
+        expect(Redacted.value((yield* credentials.get("github.com")).token)).toBe("lease-1");
+        expect(latchd.requests).toHaveLength(2);
+
+        yield* credentials.invalidate("github.com");
+        const second = yield* credentials.get("github.com");
+        expect(Redacted.value(second.token)).toBe("lease-2");
+        // Same capability, same identity: a new lease does not look like an account switch.
+        expect(second.fingerprint).toBe(first.fingerprint);
+        expect(latchd.requests).toHaveLength(4);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("drops a lease a minute before latchd expires it", () =>
+    Effect.gen(function* () {
+      yield* withLatch(
+        FakeLatchd.granting({
+          proxyAddress: PROXY,
+          tokens: ["lease-1", "lease-2"],
+          lease: { remaining_ttl_secs: 150 },
+        }),
+      );
+      const { layer } = harness({}, [], {}, "personal", false, "signed-out");
+      yield* Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        const token = () => credentials.get("github.com").pipe(Effect.map((c) => c.token));
+        expect((yield* credentials.get("github.com")).expiresAtMs).toBe(150_000);
+        yield* TestClock.adjust("89 seconds");
+        expect(Redacted.value(yield* token())).toBe("lease-1");
+        yield* TestClock.adjust("2 seconds");
+        expect(Redacted.value(yield* token())).toBe("lease-2");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
+  );
 });

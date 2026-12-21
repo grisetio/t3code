@@ -37,6 +37,8 @@ export const layer = Layer.effect(
     );
     return HttpClient.make((initialRequest, initialUrl) =>
       Effect.gen(function* () {
+        // gh's socket carries GitHub's HTTPS APIs. A plain HTTP URL is latchd's loopback proxy.
+        if (initialUrl.protocol === "http:") return yield* fallback.execute(initialRequest);
         let request = initialRequest;
         let originalUrl = initialUrl;
         for (let redirects = 0; ; redirects++) {

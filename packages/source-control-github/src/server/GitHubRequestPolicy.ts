@@ -30,6 +30,7 @@ export const PinnedGitHubCredential = Context.Reference<{
   readonly credentialFingerprint: string;
   readonly source?: GitHubCredentials.GitHubCredentialSource;
   readonly account?: string;
+  readonly reverseProxyBaseUrl?: string;
 } | null>("@t3tools/source-control-github/server/GitHubRequestPolicy/PinnedGitHubCredential", {
   defaultValue: () => null,
 });
@@ -246,14 +247,14 @@ export class GitHubRequestPolicy extends Context.Service<
   GitHubRequestPolicy,
   {
     /**
-     * send receives auth/version headers and where the credential they carry came from; its
-     * failures pass through unchanged.
+     * send receives auth/version headers, where the credential they carry came from and where it
+     * must be sent; its failures pass through unchanged.
      */
     readonly request: <A, E, R>(
       input: GitHubRequest,
       send: (
         headers: Readonly<Record<string, string>>,
-        held: GitHubCredentialOrigin,
+        held: GitHubSendCredential,
       ) => Effect.Effect<GitHubAnswer<A>, E, R>,
     ) => Effect.Effect<A, E | GitHubApiError, R>;
     /**
@@ -282,9 +283,20 @@ const originOf = (held: GitHubCredentialOrigin): GitHubCredentialOrigin => ({
   ...(held.account === undefined ? {} : { account: held.account }),
 });
 
-export interface GitHubHeldCredential {
-  readonly source?: GitHubCredentials.GitHubCredentialSource;
-  readonly account?: string;
+/** A credential's origin and the API root that accepts it, when that is not GitHub's own. */
+export interface GitHubSendCredential extends GitHubCredentialOrigin {
+  /** latchd's loopback proxy: a `latch` lease is worthless anywhere else. */
+  readonly reverseProxyBaseUrl?: string;
+}
+
+const sendOf = (held: GitHubSendCredential): GitHubSendCredential => ({
+  ...originOf(held),
+  ...(held.reverseProxyBaseUrl === undefined
+    ? {}
+    : { reverseProxyBaseUrl: held.reverseProxyBaseUrl }),
+});
+
+export interface GitHubHeldCredential extends GitHubSendCredential {
   readonly token: Redacted.Redacted<string>;
   readonly fingerprint: string;
 }
@@ -326,7 +338,7 @@ export const make = Effect.gen(function* () {
       Effect.map((held): ChosenCredential => ({
         token: held.token,
         fingerprint: held.fingerprint,
-        ...originOf(held),
+        ...sendOf(held),
         fromApp: false,
       })),
     );
@@ -352,7 +364,7 @@ export const make = Effect.gen(function* () {
       return {
         token: pinned.token,
         fingerprint: pinned.credentialFingerprint,
-        ...originOf(pinned),
+        ...sendOf(pinned),
         fromApp: false,
       } satisfies ChosenCredential;
     }
@@ -380,7 +392,7 @@ export const make = Effect.gen(function* () {
       Effect.map((held) => ({
         token: held.token,
         fingerprint: held.fingerprint,
-        ...originOf(held),
+        ...sendOf(held),
       })),
     );
 
@@ -389,7 +401,7 @@ export const make = Effect.gen(function* () {
     input: GitHubRequest,
     send: (
       headers: Readonly<Record<string, string>>,
-      held: GitHubCredentialOrigin,
+      held: GitHubSendCredential,
     ) => Effect.Effect<GitHubAnswer<A>, E, R>,
   ) {
     const host = normalizeHost(input.host);
@@ -472,7 +484,7 @@ export const make = Effect.gen(function* () {
             // stalls must not hold a shared slot for undici's own five-minute body timeout.
             const answer = yield* send(
               { ...REQUEST_HEADERS, authorization: `Bearer ${Redacted.value(held.token)}` },
-              originOf(held),
+              sendOf(held),
             ).pipe(
               Effect.timeoutOrElse({
                 duration: input.timeout ?? DEFAULT_TIMEOUT,

@@ -1,6 +1,12 @@
 import { ServerSettings, SourceControlProviderKind } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -12,6 +18,8 @@ import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSour
 import * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 
 import * as GitHubCredentials from "./GitHubCredentials.ts";
+import * as GitHubHttpClient from "./GitHubHttpClient.ts";
+import * as FakeLatchd from "./fakeLatchd.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubSourceControlProvider from "./GitHubSourceControlProvider.ts";
@@ -183,4 +191,194 @@ it.effect.each([
     );
     assert.include(Option.getOrThrow(item.auth.detail), scenario.detail);
   }),
+);
+
+const latchCredential = (host: string) =>
+  Effect.succeed({
+    token: Redacted.make("lease"),
+    fingerprint: `${host}:latch`,
+    source: "latch" as const,
+    account: "github.read",
+    reverseProxyBaseUrl: "http://127.0.0.1:918/github-read",
+  });
+
+it.effect.each([
+  { name: "gh is missing", gh: "missing", credential: "latch", status: "authenticated" },
+  { name: "gh is signed out", gh: "signed-out", credential: "latch", status: "authenticated" },
+  {
+    name: "github.com is turned off",
+    gh: "signed-out",
+    credential: "latch",
+    status: "unauthenticated",
+    disabled: true,
+  },
+  { name: "latch is not set up", gh: "signed-out", credential: "none", status: "unauthenticated" },
+  {
+    name: "latch is not set up and gh is missing",
+    gh: "missing",
+    credential: "none",
+    status: "unknown",
+  },
+] as const)("reports GitHub through a latch lease when $name", (scenario) =>
+  Effect.gen(function* () {
+    const asked: Array<{ readonly host: string; readonly personal: boolean }> = [];
+    const paths: Array<string> = [];
+    const discovery = yield* GitHubSourceControlProvider.makeDiscovery.pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(GitHubRest.GitHubRest)({
+            credential: (host, options) => {
+              asked.push({ host, personal: options?.personal === true });
+              return scenario.credential === "latch"
+                ? latchCredential(host)
+                : Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host }));
+            },
+            rest: (input) => {
+              paths.push(input.path);
+              return Effect.succeed({
+                status: 200,
+                headers: {},
+                body: JSON.stringify({ login: "octocat" }),
+                truncated: false,
+                invalidUtf8: false,
+              });
+            },
+          }),
+          Layer.mock(GitHubAppSignIn.GitHubAppSignIn)({ enabled: false }),
+          FileSystem.layerNoop({}),
+          TestSourceControlHost.layer({
+            settings: decodeSettings(
+              "disabled" in scenario
+                ? {
+                    sourceControlHosts: { github: { hosts: { "github.com": { enabled: false } } } },
+                  }
+                : {},
+            ),
+            process: {
+              run: (input) =>
+                Effect.succeed(
+                  input.args[0] === "--version"
+                    ? TestSourceControlHost.processOutput("gh version 2.90.0\n")
+                    : TestSourceControlHost.processOutput('{"hosts":{}}', {
+                        exitCode: ChildProcessSpawner.ExitCode(1),
+                      }),
+                ),
+            },
+          }),
+        ),
+      ),
+      Effect.provideService(HostProcess.Environment, {}),
+    );
+    if (discovery.type !== "managed-cli") return assert.fail("expected a managed CLI");
+    const item = yield* discovery
+      .probe("/repo")
+      .pipe(
+        Effect.provideService(SpawnExecutableResolution, () =>
+          scenario.gh === "missing" ? undefined : "/usr/bin/gh",
+        ),
+      );
+    assert.strictEqual(item.auth.status, scenario.status);
+    if (scenario.status === "authenticated") {
+      assert.strictEqual(item.status, "available");
+      assert.deepStrictEqual(item.auth.account, Option.some("octocat"));
+      assert.deepStrictEqual(item.auth.host, Option.some("github.com"));
+      assert.include(Option.getOrThrow(item.auth.detail), "latch");
+    }
+    assert.deepStrictEqual(
+      asked,
+      "disabled" in scenario ? [] : [{ host: "github.com", personal: true }],
+    );
+    assert.deepStrictEqual(paths, scenario.status === "authenticated" ? ["user"] : []);
+  }),
+);
+
+it.live("checks a latch lease with GitHub through latchd's proxy before reporting it", () =>
+  Effect.gen(function* () {
+    let answer: { readonly status: number; readonly body: unknown } = {
+      status: 200,
+      body: { login: "octocat" },
+    };
+    const proxy = yield* FakeLatchd.reverseProxy(() => answer);
+    const latchd = yield* FakeLatchd.socket(
+      FakeLatchd.granting({ proxyAddress: proxy.address, tokens: ["lease"] }),
+    );
+    const offLoopback: Array<string> = [];
+    const loopbackOnly = Layer.effect(
+      HttpClient.HttpClient,
+      Effect.gen(function* () {
+        const client = yield* HttpClient.HttpClient;
+        return HttpClient.make((request, url) => {
+          if (url.hostname === "127.0.0.1") return client.execute(request);
+          offLoopback.push(url.href);
+          return Effect.die(`Unexpected request to ${url.href}`);
+        });
+      }),
+    ).pipe(Layer.provide(FetchHttpClient.layer));
+    // gh is installed but signed out of every host.
+    const host = TestSourceControlHost.layer({
+      process: {
+        run: (input) =>
+          Effect.succeed(
+            input.args[0] === "--version"
+              ? TestSourceControlHost.processOutput("gh version 2.90.0\n")
+              : TestSourceControlHost.processOutput(
+                  input.args[1] === "status" ? '{"hosts":{}}' : "",
+                  { exitCode: ChildProcessSpawner.ExitCode(1) },
+                ),
+          ),
+      },
+    });
+    const layer = GitHubRest.layerWithDependencies.pipe(
+      Layer.provideMerge(GitHubHttpClient.layer),
+      Layer.provideMerge(
+        Layer.mergeAll(
+          host,
+          loopbackOnly,
+          NodeServices.layer,
+          NodeCrypto.layer,
+          SourceControlRateLimit.layer,
+          FeatureFlags.layerTest(),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const discovery = yield* GitHubSourceControlProvider.makeDiscovery;
+      if (discovery.type !== "managed-cli") return assert.fail("expected a managed CLI");
+      const probe = discovery
+        .probe("/repo")
+        .pipe(Effect.provideService(SpawnExecutableResolution, () => "/usr/bin/gh"));
+
+      const verified = yield* probe;
+      assert.strictEqual(verified.auth.status, "authenticated");
+      assert.deepStrictEqual(verified.auth.account, Option.some("octocat"));
+      assert.include(Option.getOrThrow(verified.auth.detail), "latch lease");
+
+      // A token revoked behind latchd.
+      answer = { status: 401, body: { message: "Bad credentials" } };
+      const revoked = yield* probe;
+      assert.strictEqual(revoked.auth.status, "unauthenticated");
+      assert.include(Option.getOrThrow(revoked.auth.detail), "GitHub refused the latch lease");
+
+      answer = { status: 502, body: { message: "Bad gateway" } };
+      const transient = yield* probe;
+      assert.strictEqual(transient.auth.status, "unknown");
+      assert.include(Option.getOrThrow(transient.auth.detail), "Could not check the latch lease:");
+
+      assert.deepStrictEqual(
+        proxy.requests.map((request) => `${request.path} ${request.authorization}`),
+        [
+          "/github-read/user Bearer lease",
+          "/github-read/user Bearer lease",
+          "/github-read/user Bearer lease",
+        ],
+      );
+      assert.deepStrictEqual(offLoopback, []);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(HostProcess.Environment, {
+        LATCH_AGENT_SOCKET: latchd.socketPath,
+        T3CODE_LATCH_GITHUB_CAP: "github.read",
+      }),
+    );
+  }).pipe(Effect.scoped),
 );

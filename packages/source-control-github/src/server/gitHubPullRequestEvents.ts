@@ -137,10 +137,19 @@ export const make = Effect.gen(function* () {
     Stream.unwrap(
       Effect.gen(function* () {
         const held = yield* rest.credential(host, { personal });
+        let url = eventsUrl;
+        // A latch lease is good only at latchd's proxy, which forwards GitHub's API paths.
+        if (held.reverseProxyBaseUrl !== undefined) {
+          const parsed = URL.parse(eventsUrl);
+          if (parsed === null || parsed.origin !== API_ORIGIN) {
+            return Stream.succeed<Ending>("stop");
+          }
+          url = `${held.reverseProxyBaseUrl}${parsed.pathname}${parsed.search}`;
+        }
         const response = yield* (
           httpClient
             .execute(
-              HttpClientRequest.get(eventsUrl).pipe(
+              HttpClientRequest.get(url).pipe(
                 HttpClientRequest.setHeaders({
                   accept: "text/event-stream",
                   "x-github-api-version": "2022-11-28",

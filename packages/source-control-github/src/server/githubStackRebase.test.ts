@@ -205,3 +205,46 @@ it.layer(layer)("cascadeRebaseStack", (it) => {
     }),
   );
 });
+
+it.effect("refuses a latch lease before running git, since only latchd's proxy accepts it", () => {
+  const runs: Array<string> = [];
+  return Effect.gen(function* () {
+    const error = yield* Effect.flip(
+      cascadeRebaseStack({
+        host: "github.com",
+        repository: "acme/web",
+        base: "main",
+        layers: [{ number: 7, headBranch: "feat/answer", headSha: "abc123" }],
+      }),
+    );
+    expect(error).toMatchObject({
+      _tag: "GitHubStackRebaseGitError",
+      step: "preparing",
+      number: 7,
+      completed: 0,
+    });
+    expect(runs).toEqual([]);
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.mock(GitHubAppAccess.GitHubAppAccess)({
+          credentialFor: () =>
+            Effect.succeed({
+              token: Redacted.make("lease_token"),
+              fingerprint: "fp",
+              source: "latch",
+              reverseProxyBaseUrl: "http://127.0.0.1:918/github-read",
+            }),
+        }),
+        TestSourceControlHost.layer({
+          process: {
+            run: (input) => {
+              runs.push(input.command);
+              return Effect.die(`Unexpected ${input.command} run.`);
+            },
+          },
+        }),
+      ).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  );
+});

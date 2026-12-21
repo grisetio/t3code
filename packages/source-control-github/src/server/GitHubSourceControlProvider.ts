@@ -274,8 +274,19 @@ export const makeDiscovery = Effect.gen(function* () {
         : signedIn
           ? `the ${appName} sign-in`
           : variable;
-      if (tokenSource === null || settings.hosts["github.com"]?.enabled === false) {
-        return offerAppSignIn(cli);
+      if (settings.hosts["github.com"]?.enabled === false) return offerAppSignIn(cli);
+      const leased = tokenSource === null;
+      if (leased) {
+        if (cli.status === "available" && cli.auth.status !== "unauthenticated") {
+          return offerAppSignIn(cli);
+        }
+        // gh cannot serve github.com, so requests fall back to a latch lease when one is set up.
+        const credential = yield* api
+          .credential("github.com", { personal: true })
+          .pipe(Effect.option);
+        if (Option.isNone(credential) || credential.value.source !== "latch") {
+          return offerAppSignIn(cli);
+        }
       }
       const viewer = yield* api
         .rest({ host: "github.com", operation: "discovery", path: "user" })
@@ -297,13 +308,15 @@ export const makeDiscovery = Effect.gen(function* () {
                   ? "Using the token saved in Settings; it overrides GH_TOKEN and the gh login."
                   : signedIn
                     ? `Signed in with ${appName}.`
-                    : `Using ${variable} from the server environment; it overrides the account chosen in Settings.`,
+                    : leased
+                      ? "Using a latch lease through latchd's local proxy, because gh is not signed in to github.com."
+                      : `Using ${variable} from the server environment; it overrides the account chosen in Settings.`,
               })
             : Result.isFailure(viewer) && viewer.failure._tag !== "GitHubApiAuthenticationError"
               ? providerAuth({
                   status: "unknown",
                   host: "github.com",
-                  detail: `Could not check ${savedToken || signedIn ? tokenSource : `the token in ${tokenSource}`}: ${viewer.failure.message}`,
+                  detail: `Could not check ${leased ? "the latch lease" : savedToken || signedIn ? tokenSource : `the token in ${tokenSource}`}: ${viewer.failure.message}`,
                 })
               : providerAuth({
                   status: "unauthenticated",
@@ -312,7 +325,9 @@ export const makeDiscovery = Effect.gen(function* () {
                     ? "GitHub refused the token saved in Settings. Replace or remove it in Settings → Source control & issues."
                     : signedIn
                       ? `GitHub refused the ${appName} sign-in. Sign in again in Settings → Source control & issues.`
-                      : `GitHub refused the token in ${tokenSource}. Replace it, or unset it to use \`gh auth login\`.`,
+                      : leased
+                        ? "GitHub refused the latch lease. Check the token in latchd, or configure a GitHub account in Settings → Source control & issues."
+                        : `GitHub refused the token in ${tokenSource}. Replace it, or unset it to use \`gh auth login\`.`,
                 })),
           ...accounts,
         },
