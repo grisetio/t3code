@@ -154,6 +154,23 @@ describe("Pi device approval guidance", () => {
   });
 });
 
+describe("Pi thread role guidance", () => {
+  it("gives the child-only rule to delegated children and never to top-level threads", async () => {
+    for (const deviceApproval of [true, false]) {
+      for (const subagent of [true, false]) {
+        const bridge = await loadMcpBridge({ deviceApproval, subagent });
+        const result = await bridge.handlers.get("before_agent_start")!(
+          { systemPrompt: "base" },
+          { ui: { notify: assert.fail } },
+        );
+        assert.include(result!.systemPrompt, "orchestrator_capabilities");
+        assert.equal(result!.systemPrompt.includes("As a subagent or child"), subagent);
+        assert.equal(result!.systemPrompt.includes("sudo -S"), !deviceApproval);
+      }
+    }
+  });
+});
+
 describe("Pi image media types", () => {
   it("relabels a mislabelled image already in history before each model call", async () => {
     const handlers = (await loadHooks()) as Map<

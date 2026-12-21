@@ -80,6 +80,7 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
       const handoff = yield* service.prepareLegacyImport({
+        threadRole: "top-level",
         threadId: ThreadId.make("thread:legacy-context"),
         targetRunId: RunId.make("run:first-v2"),
         toProviderThreadId: ProviderThreadId.make("provider-thread:first-v2"),
@@ -107,6 +108,7 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
       const handoff = yield* service.prepareLegacyImport({
+        threadRole: "top-level",
         threadId: ThreadId.make("thread:legacy-context"),
         targetRunId: RunId.make("run:first-v2"),
         toProviderThreadId: ProviderThreadId.make("provider-thread:first-v2"),
@@ -135,6 +137,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
       const replyText = "Detailed plan.\n".repeat(1_400);
       const handoff = yield* service.prepareProviderHandoff({
+        threadRole: "top-level",
         threadId: ThreadId.make("thread:legacy-context"),
         targetRunId: RunId.make("run:handoff"),
         transferId: null,

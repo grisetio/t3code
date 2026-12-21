@@ -193,6 +193,24 @@ describe("CodexAdapterV2 runtime policy", () => {
       }),
   );
 
+  it.effect("sends the child-only rule only to delegated children", () =>
+    Effect.gen(function* () {
+      for (const subagent of [undefined, false, true]) {
+        const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-thread-role",
+          codexInput: [{ type: "text", text: "test" }],
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          hasT3Mcp: true,
+          ...(subagent === undefined ? {} : { subagent }),
+        });
+        const orchestration = params.additionalContext?.t3_code_orchestration_01?.value ?? "";
+        assert.include(orchestration, "delegate_task");
+        assert.equal(orchestration.includes("As a subagent or child"), subagent === true);
+      }
+    }),
+  );
+
   it.effect("derives concrete Codex turn policies from every T3 runtime mode", () =>
     Effect.gen(function* () {
       const build = (

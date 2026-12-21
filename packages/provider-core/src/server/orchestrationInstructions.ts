@@ -23,14 +23,26 @@ const FALLBACK_LIMIT: Record<OrchestrationNativeSubagents, string> = {
   none: "Never switch unasked or fall back to CLIs.",
 };
 
+const SUBAGENT_ROLE = `
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to. Only the top-level thread is user-facing: never call \`html_render\` (return file paths or data to your parent).`;
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-/** `deviceApproval` drops the password-based sudo recipe, which contradicts device-approved sudo. */
+/**
+ * `deviceApproval` drops the password-based sudo recipe, which contradicts device-approved sudo.
+ * `subagent` marks a delegated child; top-level threads omit the child-only rule so they never
+ * read themselves as one.
+ */
 export const t3CodeOrchestrationSections = (
   nativeSubagents: boolean | OrchestrationNativeSubagents = "generic",
   {
     themeRouting = false,
     deviceApproval = false,
-  }: { readonly themeRouting?: boolean; readonly deviceApproval?: boolean | undefined } = {},
+    subagent = false,
+  }: {
+    readonly themeRouting?: boolean;
+    readonly deviceApproval?: boolean | undefined;
+    readonly subagent?: boolean | undefined;
+  } = {},
 ): ReadonlyArray<string> => {
   const subagents =
     nativeSubagents === false ? "none" : nativeSubagents === true ? "generic" : nativeSubagents;
@@ -42,8 +54,7 @@ Ordinary coding tasks need no T3 tools.
 - ${SUBAGENT_ROUTING[subagents]}
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. ${FALLBACK_LIMIT[subagents]} Never make a child's checkout in the shell or in \`task\`.
 - Every new delegate review or re-check is a new \`delegate_task\` (brief, findings, objections), never a \`t3_thread_send\`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, \`task_cancel\` the extras. Start no replacement.
-- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, scheduled wakeups). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
-- As a subagent or child, do the work yourself. Start no subagents unless your task says to. Only the top-level thread is user-facing: never call \`html_render\` (return file paths or data to your parent).`,
+- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, scheduled wakeups). Stop a delegate run you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.${subagent ? SUBAGENT_ROLE : ""}`,
     `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
 - Another machine: \`t3_environment_links\` lists linked machines with \`platform\`, \`hostCapabilities\`, and \`tags\`. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools. Continuing this thread there: \`t3_thread_handoff\`, not a delegate.
@@ -67,9 +78,10 @@ ${themeRouting ? THEME_ROUTING : ""}- T3 tools may load late. Try the name once 
 export const t3CodeOrchestrationInstructions = (
   deviceApproval = false,
   nativeSubagents: OrchestrationNativeSubagents = "generic",
+  subagent = false,
 ) => `
 
-${t3CodeOrchestrationSections(nativeSubagents, { deviceApproval }).join("\n\n")}
+${t3CodeOrchestrationSections(nativeSubagents, { deviceApproval, subagent }).join("\n\n")}
 `;
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstructions();
@@ -123,6 +135,7 @@ export interface T3AcpInstructionState {
   readonly toolExposure?: McpToolExposureMode | undefined;
   readonly deviceApproval?: boolean | undefined;
   readonly nativeSubagents?: OrchestrationNativeSubagents | undefined;
+  readonly subagent?: boolean | undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -141,7 +154,8 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.toolExposure === input.state.toolExposure &&
     input.previousState.deviceApproval === input.state.deviceApproval &&
     (input.previousState.nativeSubagents ?? "generic") ===
-      (input.state.nativeSubagents ?? "generic")
+      (input.state.nativeSubagents ?? "generic") &&
+    (input.previousState.subagent === true) === (input.state.subagent === true)
   ) {
     return input.prompt;
   }
@@ -156,6 +170,7 @@ export function t3AcpPromptWithInstructions(input: {
           t3CodeOrchestrationInstructions(
             input.state.deviceApproval,
             input.state.nativeSubagents ?? "generic",
+            input.state.subagent === true,
           ).trim(),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
@@ -171,8 +186,9 @@ const orchestrationInstructions = (
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
   deviceApproval = false,
+  subagent = false,
 ) =>
-  t3CodeOrchestrationInstructions(deviceApproval) +
+  t3CodeOrchestrationInstructions(deviceApproval, "generic", subagent) +
   (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : "") +
   (hasDeviceTools ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : "");
 
@@ -193,6 +209,7 @@ export function t3OrchestrationPrompt(input: {
   readonly providerInstructions?: string;
   readonly providerInstructionsDelivered?: boolean;
   readonly deviceApproval?: boolean;
+  readonly subagent?: boolean;
 }): string {
   if (!input.hasT3Mcp) return input.prompt;
   const instructions = [
@@ -210,6 +227,7 @@ export function t3OrchestrationPrompt(input: {
             input.hasDeviceTools,
             input.hasBrowserTools,
             input.deviceApproval,
+            input.subagent === true,
           ),
         ]),
     input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
@@ -224,8 +242,9 @@ export function t3OrchestrationSystemPrompt(
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
   deviceApproval = false,
+  subagent = false,
 ): string | undefined {
   return hasT3Mcp
-    ? orchestrationInstructions(hasDeviceTools, hasBrowserTools, deviceApproval)
+    ? orchestrationInstructions(hasDeviceTools, hasBrowserTools, deviceApproval, subagent)
     : undefined;
 }

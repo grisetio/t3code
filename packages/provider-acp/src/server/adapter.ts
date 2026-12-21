@@ -33,6 +33,7 @@ import {
   type RuntimeRequestId,
   type ThreadTokenUsageSnapshot,
   type ThreadId,
+  isDelegatedAppThread,
   isRuntimeModeAbove,
   parseGoalCommand,
   type TurnTokenUsage,
@@ -11724,6 +11725,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(toolExposure === undefined ? {} : { toolExposure }),
             deviceApproval: deviceApproval.enabled(),
             nativeSubagents: flavor.nativeSubagents ?? "generic",
+            subagent: isDelegatedAppThread(turnInput.appThread) || mcpSession?.subagent === true,
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined

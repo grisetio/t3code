@@ -206,16 +206,107 @@ describe("T3 orchestration instructions with device approval", () => {
       "Install it.",
     );
   });
+});
 
-  it("tell subagents only the top-level thread is user-facing and keep sections under 4,000 bytes", () => {
-    const sections = t3CodeOrchestrationSections(true, { deviceApproval: true });
-    assert.include(
-      sections[0],
-      "Only the top-level thread is user-facing: never call `html_render` (return file paths or data to your parent).",
-    );
-    for (const section of sections) {
-      assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+describe("T3 orchestration thread role", () => {
+  const childRule =
+    "- As a subagent or child, do the work yourself. Start no subagents unless your task says to. Only the top-level thread is user-facing: never call `html_render` (return file paths or data to your parent).";
+  const variants = ["none", "generic", "claude", "codex"] as const;
+
+  it("gives the child-only rule to delegated children and never to top-level threads", () => {
+    for (const variant of variants) {
+      for (const deviceApproval of [false, true]) {
+        for (const themeRouting of [false, true]) {
+          const topLevel = t3CodeOrchestrationSections(variant, { deviceApproval, themeRouting });
+          const child = t3CodeOrchestrationSections(variant, {
+            deviceApproval,
+            themeRouting,
+            subagent: true,
+          });
+          assert.deepEqual(
+            topLevel,
+            t3CodeOrchestrationSections(variant, {
+              deviceApproval,
+              themeRouting,
+              subagent: false,
+            }),
+          );
+          assert.notInclude(topLevel.join("\n"), "As a subagent or child");
+          assert.notInclude(topLevel.join("\n"), "return file paths or data to your parent");
+          assert.include(child[0], childRule);
+          assert.equal(child[0], `${topLevel[0]}\n${childRule}`);
+          for (const section of child) {
+            assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+          }
+        }
+      }
+      assert.notInclude(t3CodeOrchestrationInstructions(false, variant), childRule);
+      assert.include(t3CodeOrchestrationInstructions(false, variant, true), childRule);
     }
+  });
+
+  it("reaches every prompt helper only for delegated children", () => {
+    for (const subagent of [false, true]) {
+      const texts = [
+        t3OrchestrationSystemPrompt(true, false, false, false, subagent)!,
+        t3OrchestrationPrompt({
+          prompt: "Hi.",
+          hasT3Mcp: true,
+          hasDeviceTools: false,
+          hasBrowserTools: false,
+          orchestrationDelivered: false,
+          deviceInstructionsDelivered: false,
+          browserInstructionsDelivered: false,
+          subagent,
+        }),
+        t3AcpPromptWithInstructions({
+          prompt: "Hi.",
+          state: {
+            interactionMode: "default",
+            hasT3Mcp: true,
+            hasDeviceTools: false,
+            hasBrowserTools: false,
+            subagent,
+          },
+        }),
+      ];
+      for (const text of texts) assert.equal(text.includes(childRule), subagent);
+    }
+    assert.notInclude(t3OrchestrationSystemPrompt(true, false, false)!, childRule);
+    assert.notInclude(T3_CODE_ORCHESTRATION_INSTRUCTIONS, childRule);
+  });
+
+  it("resends ACP instructions when the thread role changes", () => {
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      hasBrowserTools: false,
+    } as const;
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "Again.",
+        state: { ...state, subagent: false },
+        previousState: state,
+      }),
+      "Again.",
+    );
+    assert.include(
+      t3AcpPromptWithInstructions({
+        prompt: "Again.",
+        state: { ...state, subagent: true },
+        previousState: state,
+      }),
+      childRule,
+    );
+    assert.notInclude(
+      t3AcpPromptWithInstructions({
+        prompt: "Again.",
+        state,
+        previousState: { ...state, subagent: true },
+      }),
+      "As a subagent or child",
+    );
   });
 });
 

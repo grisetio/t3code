@@ -1031,6 +1031,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly deviceToolsAvailable?: boolean;
     /** Sent with or without the T3 MCP: any Codex turn may run sudo. */
     readonly deviceApproval?: boolean;
+    /** A delegated child; top-level threads never get the child-only rule. */
+    readonly subagent?: boolean;
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
@@ -1077,6 +1079,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               device: input.deviceToolsAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
               deviceApproval: input.deviceApproval === true,
+              subagent: input.subagent === true,
             },
           )
         : undefined;
@@ -8947,6 +8950,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               deviceApproval: deviceApproval.enabled(),
+              subagent: isDelegatedAppThread(turnInput.appThread) || mcpSession?.subagent === true,
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),

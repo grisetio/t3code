@@ -17,6 +17,8 @@ export interface T3CodeToolAvailability {
   readonly nativeSubagents?: boolean;
   /** Drops the password-based sudo recipe; the approval text itself is a separate entry. */
   readonly deviceApproval?: boolean;
+  /** A delegated child gets the child-only rule; top-level threads never see it. */
+  readonly subagent?: boolean;
 }
 
 const normalizeAvailability = (
@@ -53,6 +55,7 @@ export function buildCodexAdditionalContext(
       t3CodeOrchestrationSections(availability.nativeSubagents === false ? "none" : "codex", {
         themeRouting: true,
         deviceApproval: availability.deviceApproval,
+        subagent: availability.subagent,
       }).map((section, index) => [
         `t3_code_orchestration_${String(index + 1).padStart(2, "0")}`,
         { kind: "application" as const, value: section },

@@ -1,4 +1,5 @@
 import {
+  type MessageThreadRole,
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
   type OrchestrationV2TurnItem,
@@ -51,6 +52,7 @@ export type ContextHandoffServiceV2Error = typeof ContextHandoffServiceV2Error.T
 export interface ContextHandoffServiceV2Shape {
   readonly prepareLegacyImport: (input: {
     readonly threadId: ThreadId;
+    readonly threadRole: MessageThreadRole;
     readonly targetRunId: RunId;
     readonly toProviderThreadId: ProviderThreadId;
     readonly toProviderInstanceId: ProviderInstanceId;
@@ -60,6 +62,8 @@ export interface ContextHandoffServiceV2Shape {
   readonly prepareForkDelta: (input: {
     readonly sourceThreadId: ThreadId;
     readonly targetThreadId: ThreadId;
+    /** The target thread's role, which phrases notes on agent-sent messages. */
+    readonly threadRole: MessageThreadRole;
     readonly targetRunId: RunId;
     readonly transferId: OrchestrationV2ContextHandoff["transferId"];
     readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
@@ -72,6 +76,7 @@ export interface ContextHandoffServiceV2Shape {
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   readonly prepareProviderHandoff: (input: {
     readonly threadId: ThreadId;
+    readonly threadRole: MessageThreadRole;
     /** Thread the items came from, when it is not `threadId` (a fork's source). */
     readonly sourceThreadId?: ThreadId;
     readonly targetRunId: RunId;
@@ -380,6 +385,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
     const prepareLegacyImport = Effect.fn("orchestrationV2.contextHandoff.prepareLegacyImport")(
       function* (input: {
         readonly threadId: ThreadId;
+        readonly threadRole: MessageThreadRole;
         readonly targetRunId: RunId;
         readonly toProviderThreadId: ProviderThreadId;
         readonly toProviderInstanceId: ProviderInstanceId;
@@ -407,7 +413,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         const coverage = handoffCoverage({ ...input, coveredRunOrdinals: { from: 1, to: 1 } });
         const selected = selectHistory({
           messages: input.items.flatMap((item) => {
-            const message = historicalMessage(limitCommandOutput(item));
+            const message = historicalMessage(limitCommandOutput(item), {
+              threadRole: input.threadRole,
+            });
             return message === null ? [] : [message];
           }),
           coverage,
@@ -442,6 +450,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       function* (input: {
         readonly sourceThreadId: ThreadId;
         readonly targetThreadId: ThreadId;
+        readonly threadRole: MessageThreadRole;
         readonly targetRunId: RunId;
         readonly transferId: OrchestrationV2ContextHandoff["transferId"];
         readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
@@ -477,7 +486,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         });
         const selected = selectHistory({
           messages: input.deltaItems.flatMap((item) => {
-            const message = historicalMessage(limitCommandOutput(item));
+            const message = historicalMessage(limitCommandOutput(item), {
+              threadRole: input.threadRole,
+            });
             return message === null ? [] : [message];
           }),
           coverage,
@@ -512,6 +523,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       "orchestrationV2.contextHandoff.prepareProviderHandoff",
     )(function* (input: {
       readonly threadId: ThreadId;
+      readonly threadRole: MessageThreadRole;
       readonly sourceThreadId?: ThreadId;
       readonly targetRunId: RunId;
       readonly transferId: OrchestrationV2ContextHandoff["transferId"];
@@ -554,7 +566,9 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       const selected = selectHistory({
         messages: input.items.flatMap((item) => {
           if ("skipped" in item) return [];
-          const message = historicalMessage(limitCommandOutput(item));
+          const message = historicalMessage(limitCommandOutput(item), {
+            threadRole: input.threadRole,
+          });
           return message === null
             ? []
             : [

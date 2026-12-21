@@ -73,6 +73,7 @@ export async function loadMcpBridge(
     readonly runtimeMode?: string;
     readonly inputSchema?: Record<string, unknown>;
     readonly deviceApproval?: boolean;
+    readonly subagent?: boolean;
     readonly bash?: PiBashOptions;
   } = {},
 ) {
@@ -122,6 +123,7 @@ export async function loadMcpBridge(
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
         T3_PI_DEVICE_APPROVAL: options.deviceApproval === true ? "1" : undefined,
+        T3_PI_SUBAGENT: options.subagent === true ? "1" : undefined,
       },
     },
     AbortSignal,

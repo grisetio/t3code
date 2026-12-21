@@ -641,7 +641,47 @@ describe("withMessageSenderNote", () => {
     [{ createdBy: "user", creationSource: "web" }, "Hi", "Hi"],
   ] as const)("labels %j's message %j for the provider", (message, text, expected) => {
     expect(withMessageSenderNote(message, text)).toBe(expected);
+    expect(withMessageSenderNote(message, text, { threadRole: "subagent" })).toBe(expected);
   });
+
+  it.each([
+    [
+      thread,
+      "Hi",
+      '[T3 Code: the agent in T3 thread "t" sent this message to this top-level thread (not a delegated subagent), not the user.]\n\nHi',
+    ],
+    [thread, " /git/review staged", " /git/review staged"],
+    [thread, "$deploy ship it", "$deploy ship it"],
+    [
+      {
+        createdBy: "agent",
+        creationSource: "mcp",
+        linkedSender: {
+          environmentId: EnvironmentId.make("e"),
+          threadId: ThreadId.make("r"),
+          title: "x",
+        },
+      },
+      "Hi",
+      '[T3 Code: the agent in T3 thread "r" on linked environment "e" sent this message to this top-level thread (not a delegated subagent), not the user.]\n\nHi',
+    ],
+    [
+      { createdBy: "user", creationSource: "web", scheduledTaskId: ScheduledTaskId.make("s") },
+      "Hi",
+      '[T3 Code: scheduled task "s" sent this prompt to this top-level thread, not the user typing in this chat.]\n\nHi',
+    ],
+    [
+      { createdBy: "agent", creationSource: "mcp" },
+      "Hi",
+      "[T3 Code: this message came through T3 Code's tools to this top-level thread (not a delegated subagent), not from the user typing in this chat.]\n\nHi",
+    ],
+    [{ createdBy: "user", creationSource: "web" }, "Hi", "Hi"],
+  ] as const)(
+    "tells a top-level thread %j's message %j is not a delegation",
+    (message, text, expected) => {
+      expect(withMessageSenderNote(message, text, { threadRole: "top-level" })).toBe(expected);
+    },
+  );
 });
 
 describe("elevation request turn items", () => {

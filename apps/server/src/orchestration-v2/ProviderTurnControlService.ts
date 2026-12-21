@@ -9,6 +9,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   ThreadId,
+  messageThreadRole,
   withMessageSenderNote,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
@@ -434,6 +435,7 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          const threadRole = messageThreadRole(yield* projections.getThread(input.threadId));
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -452,6 +454,7 @@ export const layer: Layer.Layer<
                     text: message.text,
                     records: message.context?.records ?? [],
                   }),
+                  { threadRole },
                 ),
                 attachments: message.attachments,
                 createdBy: message.createdBy,

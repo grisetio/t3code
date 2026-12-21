@@ -9464,7 +9464,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   );
 
   it.effect.each(["root", "mcp", "subagent", "remote"] as const)(
-    "asks Claude for suggestions only on threads a person drives (%s)",
+    "asks Claude for suggestions and omits the child-only rule only on threads a person drives (%s)",
     (lineage) =>
       Effect.gen(function* () {
         const harness = yield* makeWakeHarnessWithOptions({ promptSuggestions: true });
@@ -9513,6 +9513,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                       },
                     },
                   };
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-claude-suggestion"),
+          threadId: harness.threadId,
+          providerSessionId: "mcp-session-claude-suggestion",
+          providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer secret-claude-token",
+          browserToolsAvailable: false,
+        });
         yield* harness.runtime.startTurn(input);
         yield* Queue.offer(
           harness.sdkMessages,
@@ -9521,6 +9530,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* Queue.take(harness.terminalReceipts);
         // Delegated threads have no one typing, so the SDK is never asked for suggestions.
         assert.equal(harness.getOpenedOptions()?.promptSuggestions, offered);
+        const append =
+          (harness.getOpenedOptions()?.systemPrompt as { readonly append?: string } | undefined)
+            ?.append ?? "";
+        assert.include(append, "orchestrator_capabilities");
+        assert.equal(append.includes("As a subagent or child"), !offered);
         if (!offered) return;
         yield* Queue.offer(
           harness.sdkMessages,
