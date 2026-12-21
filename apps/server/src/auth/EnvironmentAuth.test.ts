@@ -34,9 +34,12 @@ const layerServerConfig = (overrides?: Partial<ServerConfig.ServerConfig["Servic
     }),
   ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-auth-server-test-" })));
 
-const layerEnvironmentAuth = (overrides?: Partial<ServerConfig.ServerConfig["Service"]>) =>
+const layerEnvironmentAuth = (
+  overrides?: Partial<ServerConfig.ServerConfig["Service"]>,
+  policy = ManagedPolicy.layerTest(),
+) =>
   EnvironmentAuth.layer.pipe(
-    Layer.provide(ManagedPolicy.layerTest()),
+    Layer.provide(policy),
     Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ServerEnvironment.layerIdentity),
@@ -333,7 +336,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const wrongKey = yield* refused(renewed.access_token, other.thumbprint);
         expect(wrongKey._tag).toBe("ServerAuthInvalidCredentialError");
         expect(wrongKey).not.toHaveProperty("credentialFailureReason");
-        // Bearer and T3 Connect sessions keep their fixed lifetimes, so unlinking still cuts off.
+        // Narrow bearer and T3 Connect sessions keep their fixed lifetimes, so unlinking still cuts off.
         const bearer = yield* pair();
         const nonRenewableBearer = yield* refused(bearer.access_token, key.thumbprint);
         expect(nonRenewableBearer._tag).toBe("ServerAuthInvalidCredentialError");
@@ -375,6 +378,132 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           credentialFailureReason: "session_expired",
         });
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
+    it.effect(
+      "binds a live management bearer once, recovering a lost response only with the same key",
+      () =>
+        Effect.gen(function* () {
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const pairing = yield* auth.issuePairingCredential({
+            scopes: ["orchestration:read", "access:write"],
+          });
+          const bearer = yield* auth.exchangeBootstrapCredentialForAccessToken(
+            pairing.credential,
+            undefined,
+            requestMetadata,
+          );
+          const { sessionId } = yield* sessions.verify(bearer.access_token);
+          const key = makeDpopKey().thumbprint;
+          const refuse = (token: string, thumbprint = key) =>
+            Effect.flip(
+              auth.renewAccessToken(
+                token,
+                thumbprint,
+                Effect.die("Invalid credentials cannot consume a proof."),
+              ),
+            );
+          yield* TestClock.adjust("1 day");
+          const bound = yield* auth.renewAccessToken(bearer.access_token, key, Effect.void);
+          expect(bound).toMatchObject({
+            token_type: "DPoP",
+            expires_in: 3600,
+            scope: bearer.scope,
+          });
+          expect(yield* sessions.verify(bound.access_token)).toMatchObject({
+            sessionId,
+            method: "dpop-access-token",
+            proofKeyThumbprint: key,
+          });
+          expect(yield* auth.listConnectDevices()).toEqual([]);
+          expect(
+            yield* Effect.flip(
+              auth.authenticateHttpRequest(makeBearerRequest(bearer.access_token)),
+            ),
+          ).not.toHaveProperty("credentialFailureReason");
+          expect(yield* refuse(bearer.access_token, makeDpopKey().thumbprint)).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+          });
+          const retry = yield* auth.renewAccessToken(bearer.access_token, key, Effect.void);
+          expect((yield* sessions.verify(retry.access_token)).sessionId).toBe(sessionId);
+          yield* TestClock.adjust("29 days");
+          // The row is still renewable, but the original bearer is no longer valid for recovery.
+          expect(yield* refuse(bearer.access_token)).toMatchObject({
+            credentialFailureReason: "session_expired",
+          });
+          const renewed = yield* auth.renewAccessToken(retry.access_token, key, Effect.void);
+          expect((yield* sessions.verify(renewed.access_token)).sessionId).toBe(sessionId);
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
+    it.effect("never spends a proof on a revoked, expired, CLI, or non-pairing bearer", () =>
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const refuse = (token: string) =>
+          Effect.flip(
+            auth.renewAccessToken(
+              token,
+              "key",
+              Effect.die("Invalid credentials cannot consume a proof."),
+            ),
+          );
+        const pairing = { subject: "one-time-token", method: "bearer-access-token" } as const;
+        for (const { token } of [
+          yield* auth.issueSession(),
+          yield* auth.issueSession({ subject: pairing.subject }),
+          yield* sessions.issue({ ...pairing, peerLink: true }),
+          yield* sessions.issue({ ...pairing, proofKeyThumbprint: "other" }),
+          yield* sessions.issue({ ...pairing, runtimeModeCeiling: "approval-required" }),
+          yield* sessions.issue({ ...pairing, method: "browser-session-cookie" }),
+          ...(yield* Effect.forEach(
+            ["cloud-connect", "desktop-bootstrap", "administrative-bootstrap", "mcp-client"],
+            (subject) => sessions.issue({ ...pairing, subject }),
+          )),
+        ]) {
+          const error = yield* refuse(token);
+          expect(error._tag).toBe("ServerAuthInvalidCredentialError");
+          expect(error).not.toHaveProperty("credentialFailureReason");
+        }
+        const revoked = yield* sessions.issue(pairing);
+        yield* sessions.revoke(revoked.sessionId);
+        expect(yield* refuse(revoked.token)).toMatchObject({
+          credentialFailureReason: "session_revoked",
+        });
+        const expired = yield* sessions.issue(pairing);
+        yield* TestClock.adjust("30 days");
+        expect(yield* refuse(expired.token)).toMatchObject({
+          credentialFailureReason: "session_expired",
+        });
+      }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
+    it.effect("does not bind a pairing bearer when managed policy excludes remote clients", () =>
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const bearer = yield* sessions.issue({
+          subject: "one-time-token",
+          method: "bearer-access-token",
+        });
+        const error = yield* Effect.flip(
+          auth.renewAccessToken(bearer.token, "key", Effect.die("Proof consumed.")),
+        );
+        expect(error._tag).toBe("ServerAuthInvalidCredentialError");
+        expect((yield* sessions.verify(bearer.token)).method).toBe("bearer-access-token");
+      }).pipe(
+        Effect.provide(
+          layerEnvironmentAuth(
+            undefined,
+            ManagedPolicy.layerTest({
+              schemaVersion: 1,
+              organization: "Example Corp",
+              limits: { clients: ["desktop", "local-browser"] },
+            }),
+          ),
+        ),
+      ),
     );
 
     it.effect("a pairing code bound to a device key pairs only that device, renewably", () =>

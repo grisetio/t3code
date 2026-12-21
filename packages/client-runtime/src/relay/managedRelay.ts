@@ -363,6 +363,8 @@ type RelayHttpRequestError =
 export class ManagedRelayDpopSigner extends Context.Service<
   ManagedRelayDpopSigner,
   {
+    /** Native signers persist their key; browsers may lack durable storage or WebCrypto. */
+    readonly isDurableSupported?: () => boolean;
     readonly thumbprint: Effect.Effect<string, ManagedRelayDpopKeyLoadError>;
     readonly createProof: (
       input: ManagedRelayDpopProofInput,

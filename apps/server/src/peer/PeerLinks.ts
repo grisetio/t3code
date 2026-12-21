@@ -14,6 +14,7 @@ import {
   type PeerLink,
   type PeerLinkCreateInput,
   PeerLinkError,
+  type PeerLinkMetadata,
   type PeerLinkName,
   type PeerLinkSummary,
 } from "@t3tools/contracts";
@@ -69,6 +70,8 @@ const LIST_PROBE_TIMEOUT = Duration.seconds(3);
 const METADATA_TIMEOUT = Duration.seconds(5);
 /** How often listing or using a link asks the peer about its machine again. */
 const METADATA_REFRESH_INTERVAL = Duration.seconds(60);
+const LINK_REJECTED_MESSAGE =
+  "The linked environment no longer accepts this link. It may have been revoked there; link it again.";
 
 /** Node's TLS verification code in a failed request's cause chain, if any. */
 const certificateErrorCode = (error: unknown) => {
@@ -119,7 +122,13 @@ export class PeerLinks extends Context.Service<
     readonly linkUnlessLinked: (
       input: PeerLinkCreateInput,
     ) => Effect.Effect<{ readonly link: PeerLink; readonly alreadyLinked: boolean }, PeerLinkError>;
+    /** Each link's status now; what reachable peers say of themselves is refreshed afterwards. */
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
+    /**
+     * Like `list`, but waits for each reachable peer to say what it is, which renews the link's
+     * session there, so a one-shot check keeps an idle link alive and shows the peer's answer.
+     */
+    readonly listFresh: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
@@ -134,15 +143,21 @@ export class PeerLinks extends Context.Service<
     readonly resolve: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
-    /** Records the outcome of a call, so listing shows whether the peer answered last time. */
+    /**
+     * Records the outcome of a call, so listing shows whether the peer answered last time. With
+     * `secretName`, only while the link still holds that token, so a late answer about a replaced
+     * link never lands on its replacement.
+     */
     readonly recordOutcome: (
       environmentId: EnvironmentId,
       outcome: { readonly error: string | null },
+      secretName?: string,
     ) => Effect.Effect<void>;
     /** Records a later end the peer gives the link's session: using a link renews it there. */
     readonly recordExpiry: (
       environmentId: EnvironmentId,
       expiresAt: DateTime.Utc,
+      secretName?: string,
     ) => Effect.Effect<void>;
   }
 >()("t3/peer/PeerLinks") {}
@@ -163,6 +178,12 @@ interface PeerLinkRow {
 
 /** What a peer last said of its machine. */
 type PeerMetadata = Pick<PeerLink, "platform" | "hostCapabilities" | "tags">;
+
+/** How a peer answered a link's metadata read: refusing the session itself is `rejected`. */
+type MetadataAnswer =
+  | { readonly _tag: "metadata"; readonly metadata: PeerLinkMetadata }
+  | { readonly _tag: "rejected" }
+  | { readonly _tag: "none" };
 
 const decodeMetadataObject = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
@@ -408,43 +429,96 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  /** What the peer at `url` says of its machine to the link's session; none on any failure. */
-  const fetchMetadata = (url: string, token: string, environmentId: EnvironmentId) =>
+  const sameToken = (secretName: string | undefined) =>
+    secretName === undefined ? sql`` : sql`AND secret_name = ${secretName}`;
+
+  const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (
+    environmentId,
+    outcome,
+    secretName,
+  ) =>
+    DateTime.now.pipe(
+      Effect.flatMap((now) =>
+        outcome.error === null
+          ? sql`
+              UPDATE peer_environment_links
+              SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
+              WHERE environment_id = ${environmentId} ${sameToken(secretName)}
+            `
+          : sql`
+              UPDATE peer_environment_links SET last_error = ${outcome.error}
+              WHERE environment_id = ${environmentId} ${sameToken(secretName)}
+            `,
+      ),
+      Effect.asVoid,
+      Effect.ignoreCause({ log: true }),
+    );
+
+  const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (
+    environmentId,
+    expiresAt,
+    secretName,
+  ) =>
+    sql`
+      UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
+      WHERE environment_id = ${environmentId} AND expires_at < ${DateTime.formatIso(expiresAt)}
+        ${sameToken(secretName)}
+    `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
+
+  /**
+   * What the peer at `url` says of its machine to the link's session. `rejected` when it refuses
+   * the session itself; any other failure, such as an older peer without the route, is no answer.
+   */
+  const fetchMetadata = (
+    url: string,
+    token: string,
+    environmentId: EnvironmentId,
+  ): Effect.Effect<MetadataAnswer> =>
     clientFor(url).pipe(
       Effect.flatMap((client) =>
         client.peerLink.metadata({ headers: { authorization: `Bearer ${token}` } }),
       ),
       Effect.timeout(METADATA_TIMEOUT),
-      Effect.map((metadata) =>
-        metadata.environmentId === environmentId ? Option.some(metadata) : Option.none(),
+      Effect.map((metadata): MetadataAnswer =>
+        metadata.environmentId === environmentId
+          ? { _tag: "metadata", metadata }
+          : { _tag: "none" },
       ),
+      Effect.catchTags({
+        EnvironmentHttpUnauthorizedError: () =>
+          Effect.succeed<MetadataAnswer>({ _tag: "rejected" }),
+      }),
       // No cause is logged: it could carry the response.
-      Effect.orElseSucceed(() => Option.none()),
+      Effect.orElseSucceed((): MetadataAnswer => ({ _tag: "none" })),
     );
 
   /**
-   * Takes the platform the peer's descriptor gave and, from a peer that serves it, the rest of
-   * what it says of its machine, then saves what changed. A failed read keeps the saved values.
+   * Saves what the peer says of its machine, the later end its read gave the link's session, or
+   * that it refused the session. A failed read keeps the saved values. Writes land only while the
+   * link still holds the token under `secretName`.
    */
   const refreshMetadata = Effect.fn("PeerLinks.refreshMetadata")(function* (
     link: PeerLink,
     url: string,
     peer: ExecutionEnvironmentDescriptor,
+    secretName: string,
     token: Effect.Effect<Option.Option<string>>,
   ) {
+    // Every version that serves the route says so, so the token never goes to one without it.
     const served =
       peer.capabilities.hostCapabilities === true || peer.capabilities.environmentTags === true;
-    const fetched = served
+    const fetched: MetadataAnswer = served
       ? yield* token.pipe(
           Effect.flatMap(
             Option.match({
-              onNone: () => Effect.succeedNone,
+              onNone: () => Effect.succeed<MetadataAnswer>({ _tag: "none" }),
               onSome: (bearer) => fetchMetadata(url, bearer, link.environmentId),
             }),
           ),
         )
-      : Option.none();
-    const reported: PeerMetadata = Option.isSome(fetched) ? fetched.value : served ? link : {};
+      : { _tag: "none" };
+    const reported: PeerMetadata =
+      fetched._tag === "metadata" ? fetched.metadata : served ? link : {};
     const next = peerMetadata({
       platform: peer.platform,
       hostCapabilities: reported.hostCapabilities,
@@ -456,10 +530,24 @@ const make = Effect.gen(function* () {
     if (Option.isSome(encoded) && !Option.contains(saved, encoded.value)) {
       yield* sql`
         UPDATE peer_environment_links SET metadata_json = ${encoded.value}
-        WHERE environment_id = ${link.environmentId}
+        WHERE environment_id = ${link.environmentId} AND secret_name = ${secretName}
       `.pipe(Effect.ignoreCause({ log: true }));
     }
-    return { ...rest, ...next } satisfies PeerLink;
+    const described = { ...rest, ...next } satisfies PeerLink;
+    if (fetched._tag === "rejected") {
+      yield* recordOutcome(link.environmentId, { error: LINK_REJECTED_MESSAGE }, secretName);
+      return { ...described, lastError: LINK_REJECTED_MESSAGE } satisfies PeerLink;
+    }
+    if (fetched._tag === "none") return described;
+    const renewed = fetched.metadata.expiresAt;
+    if (renewed !== undefined) yield* recordExpiry(link.environmentId, renewed, secretName);
+    yield* recordOutcome(link.environmentId, { error: null }, secretName);
+    return {
+      ...described,
+      expiresAt: renewed === undefined ? link.expiresAt : DateTime.max(link.expiresAt, renewed),
+      lastReachedAt: yield* DateTime.now,
+      lastError: null,
+    } satisfies PeerLink;
   });
 
   /** Refreshes a link's metadata once it is due, without holding up the caller. */
@@ -467,12 +555,16 @@ const make = Effect.gen(function* () {
     link: PeerLink,
     url: string,
     peer: ExecutionEnvironmentDescriptor,
+    secretName: string,
     token: Effect.Effect<Option.Option<string>>,
   ) =>
     metadataDue(link.environmentId).pipe(
       Effect.flatMap((due) =>
         due
-          ? refreshMetadata(link, url, peer, token).pipe(Effect.ignore, Effect.forkIn(scope))
+          ? refreshMetadata(link, url, peer, secretName, token).pipe(
+              Effect.ignore,
+              Effect.forkIn(scope),
+            )
           : Effect.void,
       ),
       Effect.asVoid,
@@ -813,6 +905,7 @@ const make = Effect.gen(function* () {
       { ...linked, ...kept },
       primary,
       peer,
+      secretName,
       Effect.succeedSome(issued.access_token),
     );
     return { link: described, alreadyLinked: false };
@@ -832,11 +925,15 @@ const make = Effect.gen(function* () {
           WHERE environment_id = ${link.environmentId}
         `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
 
-  /** Answers with what is stored; a reachable peer's metadata refreshes after the listing. */
+  /**
+   * Answers with what is stored. A reachable peer's metadata refreshes after the listing, or
+   * before it answers when `fresh`.
+   */
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
     link: PeerLink,
     secretName: string,
     now: DateTime.Utc,
+    fresh: boolean,
   ): Effect.fn.Return<PeerLinkSummary> {
     if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
     // A race over no addresses never settles.
@@ -851,16 +948,22 @@ const make = Effect.gen(function* () {
     ).pipe(Effect.timeoutOption(LIST_PROBE_TIMEOUT), Effect.orElseSucceed(Option.none));
     if (Option.isNone(answered)) return { ...link, status: "unreachable" };
     const { url, peer } = answered.value;
-    yield* refreshMetadataLater(link, url, peer, tokenOf(secretName));
-    return { ...(yield* withLabel(link, peer.label)), status: "reachable" };
+    if (!fresh) {
+      yield* refreshMetadataLater(link, url, peer, secretName, tokenOf(secretName));
+      return { ...(yield* withLabel(link, peer.label)), status: "reachable" };
+    }
+    // Counts as this minute's ask, so an interactive listing right after does not ask again.
+    yield* metadataDue(link.environmentId);
+    const refreshed = yield* refreshMetadata(link, url, peer, secretName, tokenOf(secretName));
+    return { ...(yield* withLabel(refreshed, peer.label)), status: "reachable" };
   });
 
-  const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
+  const listWith = Effect.fn("PeerLinks.list")(function* (fresh: boolean) {
     const rows = yield* readRows;
     const links = yield* Effect.forEach(rows, toLink);
     const now = yield* DateTime.now;
     if (disabled !== undefined) {
-      return links.map((link) => ({
+      return links.map((link): PeerLinkSummary => ({
         ...link,
         status: DateTime.isLessThanOrEqualTo(link.expiresAt, now) ? "expired" : "unreachable",
         lastError: disabled,
@@ -868,10 +971,12 @@ const make = Effect.gen(function* () {
     }
     return yield* Effect.forEach(
       links,
-      (link, index) => statusOf(link, rows[index]!.secret_name, now),
+      (link, index) => statusOf(link, rows[index]!.secret_name, now, fresh),
       { concurrency: "unbounded" },
     );
   });
+  const list: PeerLinks["Service"]["list"] = listWith(false);
+  const listFresh: PeerLinks["Service"]["listFresh"] = listWith(true);
 
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
     const links = yield* Effect.forEach(yield* readRows, toLink);
@@ -1025,7 +1130,13 @@ const make = Effect.gen(function* () {
         });
       }
       const token = new TextDecoder().decode(stored.value);
-      yield* refreshMetadataLater(link, url, peer, Effect.succeedSome(token));
+      yield* refreshMetadataLater(
+        link,
+        url,
+        peer,
+        row.value.secret_name,
+        Effect.succeedSome(token),
+      );
       return {
         link: yield* withLabel(link, peer.label),
         url,
@@ -1035,35 +1146,12 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
-    DateTime.now.pipe(
-      Effect.flatMap((now) =>
-        outcome.error === null
-          ? sql`
-              UPDATE peer_environment_links
-              SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
-              WHERE environment_id = ${environmentId}
-            `
-          : sql`
-              UPDATE peer_environment_links SET last_error = ${outcome.error}
-              WHERE environment_id = ${environmentId}
-            `,
-      ),
-      Effect.asVoid,
-      Effect.ignoreCause({ log: true }),
-    );
-
-  const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (environmentId, expiresAt) =>
-    sql`
-      UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
-      WHERE environment_id = ${environmentId} AND expires_at < ${DateTime.formatIso(expiresAt)}
-    `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
-
   return PeerLinks.of({
     disabled,
     link,
     linkUnlessLinked,
     list,
+    listFresh,
     names,
     get,
     unlink,

@@ -187,24 +187,31 @@ export const preparePairingRegistration = Effect.fn(
   if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
     return yield* compatibilityError;
   }
-  // A key-bound session renews itself, but only on a host that can renew it. The proof is made
-  // before the one-time code is sent, so a device that cannot sign keeps the code for bearer.
   const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
-  const dpopProof =
-    descriptor.capabilities.accessTokenRenewal === true && Option.isSome(signer)
-      ? yield* signer.value
-          .createProof({
-            method: "POST",
-            url: environmentEndpointUrl(target.httpBaseUrl, "/oauth/token"),
-          })
-          .pipe(Effect.option)
-      : Option.none<string>();
-  if (Option.isSome(dpopProof)) {
+  const pairingSigner =
+    descriptor.capabilities.accessTokenRenewal === true ? Option.getOrUndefined(signer) : undefined;
+  if (pairingSigner?.isDurableSupported?.() === false) {
+    yield* Effect.logWarning("Durable DPoP keys are unavailable. Pairing with a bearer session.");
+  } else if (pairingSigner) {
+    // A temporary keychain failure must leave the one-time code unspent.
+    const dpopProof = yield* pairingSigner
+      .createProof({
+        method: "POST",
+        url: environmentEndpointUrl(target.httpBaseUrl, "/oauth/token"),
+      })
+      .pipe(
+        Effect.tapError(() =>
+          Effect.logWarning("Could not sign the pairing request. The code was not sent."),
+        ),
+        Effect.mapError(() =>
+          directPairingError(msg("This device could not sign the pairing request.")),
+        ),
+      );
     const access = yield* exchangeRemoteDpopAccessToken({
       httpBaseUrl: target.httpBaseUrl,
       credential: target.credential,
       clientMetadata: presentation.metadata,
-      dpopProof: dpopProof.value,
+      dpopProof,
     }).pipe(
       // A rejected pairing code carries no DPoP reason; only a reported DPoP failure gets its hint.
       Effect.mapError((error) =>
@@ -213,6 +220,9 @@ export const preparePairingRegistration = Effect.fn(
           : mapRemoteEnvironmentError(error),
       ),
     );
+    if (access.token_type !== "DPoP") {
+      return yield* directPairingError(msg("The environment rejected the authentication request."));
+    }
     return new BearerConnectionRegistration({
       ...route,
       credential: new DpopConnectionCredential({

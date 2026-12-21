@@ -70,6 +70,8 @@ export class PeerClientPairingRefused extends Schema.TaggedError<PeerClientPairi
 export class PeerClientPairingIssuer extends Context.Service<
   PeerClientPairingIssuer,
   {
+    /** Why a managed policy switches links off here; a link's session is then never renewed. */
+    readonly disabled?: string | undefined;
     readonly issue: (
       caller: EnvironmentAuth.McpClientSession,
       request: PeerLinkClientPairingRequest,
@@ -239,6 +241,7 @@ const makeIssuer = Effect.gen(function* () {
       platform: descriptor.platform,
       hostCapabilities: capabilities,
       ...(tags.length === 0 ? {} : { tags }),
+      ...(caller.linkExpiresAt === undefined ? {} : { expiresAt: caller.linkExpiresAt }),
     };
   });
 
@@ -275,7 +278,7 @@ const makeIssuer = Effect.gen(function* () {
     );
   });
 
-  return PeerClientPairingIssuer.of({ issue, metadata, reciprocate });
+  return PeerClientPairingIssuer.of({ disabled, issue, metadata, reciprocate });
 });
 
 export const layerIssuer = Layer.effect(PeerClientPairingIssuer, makeIssuer);

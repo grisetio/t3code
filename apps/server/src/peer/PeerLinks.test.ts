@@ -1,7 +1,13 @@
 import { NodeHttpServer } from "@effect/platform-node";
-import { type ExecutionEnvironmentDescriptor, OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  EnvironmentHttpApi,
+  type ExecutionEnvironmentDescriptor,
+  managedPolicyDeniedMessage,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -22,11 +28,18 @@ import {
   HttpServerRequest,
   HttpServerResponse,
 } from "effect/http";
+import * as HttpApi from "effect/http-api/HttpApi";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as HostCapabilities from "../environment/HostCapabilities.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as PeerHttp from "./http.ts";
+import * as PeerClientPairing from "./PeerClientPairing.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -788,14 +801,34 @@ it.effect("an older peer gives only its platform, and a damaged row keeps what s
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("reading a peer's metadata never renews the link's session there", () =>
+/** Box as a version that serves what it says of its machine to its links. */
+const describedBox = descriptorOf("environment-box", "Box", {
+  hostCapabilities: true,
+  environmentTags: true,
+});
+
+/** Answers the metadata route with not found, as a proxy in front of a peer might. */
+const withoutMetadataRoute = HttpRouter.middleware(
+  (httpEffect) =>
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      return request.url.startsWith("/api/peer-link/metadata")
+        ? HttpServerResponse.empty({ status: 404 })
+        : yield* httpEffect;
+    }),
+  { global: true },
+);
+
+it.effect("a metadata route that is not found is no answer, not a refusal of the link", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const b = yield* serveB(
-        descriptorOf("environment-box", "Box", { hostCapabilities: true, environmentTags: true }),
+      const b = yield* servePeer(
+        describedBox,
+        McpHttpServer.toolkitRegistration(ProbeToolkit, probeHandlers),
+        withoutMetadataRoute,
       );
       const a = yield* makeA(laptop);
-      yield* a.links.link({
+      const linked = yield* a.links.link({
         url: b.url,
         pairingCode: (yield* b.auth.issuePairingCredential({
           access: "auto",
@@ -803,26 +836,58 @@ it.effect("reading a peer's metadata never renews the link's session there", () 
         })).credential,
         access: "auto",
       });
-      const token = (yield* a.links.resolve(box.environmentId)).token;
-      const expiry = linkedSessions(b).pipe(
-        Effect.map((sessions) => sessions[0]?.expiresAt.epochMilliseconds),
-      );
-      const before = yield* expiry;
-
-      // Past the point where an active call would move the session's end out.
       yield* TestClock.adjust(Duration.days(20));
+      const [checked] = yield* a.links.listFresh;
+      expect(checked).toMatchObject({ status: "reachable", lastError: null });
+      expect(checked?.expiresAt.epochMilliseconds).toBe(linked.expiresAt.epochMilliseconds);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const linkPairing = (b: ServedPeer) =>
+  b.auth
+    .issuePairingCredential({ access: "auto", purpose: "peer-link" })
+    .pipe(Effect.map((pairing) => pairing.credential));
+
+const sessionExpiry = (b: ServedPeer) =>
+  linkedSessions(b).pipe(Effect.map((sessions) => sessions[0]?.expiresAt.epochMilliseconds));
+
+it.effect("a daily check of an idle link renews its session there, past its first 30 days", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(describedBox);
+      const a = yield* makeA(laptop);
+      yield* a.links.link({ url: b.url, pairingCode: yield* linkPairing(b), access: "auto" });
+
+      yield* TestClock.adjust(Duration.days(20));
+      const renewedTo = DateTime.add(yield* DateTime.now, { days: 30 }).epochMilliseconds;
+      const [checked] = yield* a.links.listFresh;
+      expect(checked).toMatchObject({ status: "reachable", lastError: null });
+      expect(checked?.expiresAt.epochMilliseconds).toBe(renewedTo);
+      expect(
+        Option.getOrThrow(yield* a.links.get(box.environmentId)).expiresAt.epochMilliseconds,
+      ).toBe(renewedTo);
+      expect(yield* sessionExpiry(b)).toBe(renewedTo);
+
+      // Past the end the link was first given, it still works.
+      yield* TestClock.adjust(Duration.days(20));
+      expect((yield* probe(a)).caller).toBe("T3 Code · Laptop");
+
+      const token = (yield* a.links.resolve(box.environmentId)).token;
       const response = yield* HttpClient.get(`${b.url}/api/peer-link/metadata`, {
         headers: { authorization: `Bearer ${token}` },
       });
       expect(response.status).toBe(200);
       expect(response.headers["cache-control"]).toBe("no-store");
-      expect(response.headers["t3-link-expires-at"]).toBeUndefined();
-      expect(yield* response.json).toMatchObject({
+      expect(response.headers["pragma"]).toBe("no-cache");
+      const body = yield* response.json;
+      expect(body).toMatchObject({
         environmentId: box.environmentId,
         label: "Box",
         hostCapabilities: peerHostCapabilities,
+        expiresAt: response.headers["t3-link-expires-at"],
       });
-      expect(yield* expiry).toBe(before);
+      expect(Date.parse(response.headers["t3-link-expires-at"]!)).toBe(yield* sessionExpiry(b));
 
       // A browser, or anything but a link's session, is turned away.
       const fromBrowser = yield* HttpClient.get(`${b.url}/api/peer-link/metadata`, {
@@ -836,4 +901,146 @@ it.effect("reading a peer's metadata never renews the link's session there", () 
       expect(notALink.status).toBe(401);
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect("a link the peer revoked shows why when checked, and checking never revives it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(describedBox);
+      const a = yield* makeA(laptop);
+      const linked = yield* a.links.link({
+        url: b.url,
+        pairingCode: yield* linkPairing(b),
+        access: "auto",
+      });
+      const [session] = yield* linkedSessions(b);
+      yield* b.auth.revokeSession(session!.sessionId);
+
+      yield* TestClock.adjust(Duration.days(20));
+      const [checked] = yield* a.links.listFresh;
+      expect(checked?.lastError).toContain("revoked there");
+      const stored = Option.getOrThrow(yield* a.links.get(box.environmentId));
+      expect(stored.lastError).toContain("revoked there");
+      expect(stored.expiresAt.epochMilliseconds).toBe(linked.expiresAt.epochMilliseconds);
+      expect(yield* linkedSessions(b)).toEqual([]);
+      expect((yield* probe(a).pipe(Effect.flip)).message).toContain("revoked there");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** B's links served again on a socket of their own, where a managed policy switches links off. */
+const serveLockedByPolicy = (
+  b: ServedPeer,
+  policy: Parameters<typeof ServerSettings.layerTest>[1],
+) =>
+  Layer.build(Layer.fresh(NodeHttpServer.layerTest)).pipe(
+    Effect.flatMap((server) =>
+      Effect.gen(function* () {
+        yield* HttpRouter.serve(
+          HttpApiBuilder.layer(
+            HttpApi.make("environment").add(EnvironmentHttpApi.groups.peerLink),
+          ).pipe(
+            Layer.provide(PeerHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
+            Layer.provide(ServerSettings.layerTest({}, policy)),
+            Layer.provide(HostCapabilities.layerTest(peerHostCapabilities)),
+            Layer.provide(Layer.succeed(PeerLinks.PeerLinks, b.links)),
+            Layer.provide(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, {
+                getEnvironmentId: Effect.succeed(box.environmentId),
+                getDescriptor: Effect.succeed(box),
+              }),
+            ),
+            Layer.provide(Layer.succeed(EnvironmentAuth.EnvironmentAuth, b.auth)),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ).pipe(Layer.build);
+        const address = (yield* HttpServer.HttpServer).address;
+        if (address._tag === "UnixPathAddress") return yield* Effect.die("expected a TCP address");
+        return `http://127.0.0.1:${address.port}`;
+      }).pipe(Effect.provideContext(server)),
+    ),
+  );
+
+it.effect("a peer whose policy switches links off refuses a check without renewing the link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      yield* a.links.link({ url: b.url, pairingCode: yield* linkPairing(b), access: "auto" });
+      const token = (yield* a.links.resolve(box.environmentId)).token;
+      const policy = {
+        organization: "Example Corp",
+        lockedSettings: [],
+        limits: { linkedEnvironments: false },
+      };
+      const locked = yield* serveLockedByPolicy(b, policy);
+      const before = yield* sessionExpiry(b);
+
+      yield* TestClock.adjust(Duration.days(20));
+      const response = yield* HttpClient.get(`${locked}/api/peer-link/metadata`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(response.status).toBe(403);
+      expect(yield* response.json).toMatchObject({
+        message: managedPolicyDeniedMessage(policy.organization, "linked environments"),
+      });
+      expect(yield* sessionExpiry(b)).toBe(before);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+/** Holds metadata reads while `holding` is set, after saying so. */
+const holdMetadataReads = (
+  holding: Ref.Ref<boolean>,
+  held: Deferred.Deferred<void>,
+  release: Deferred.Deferred<void>,
+) =>
+  HttpRouter.middleware(
+    (httpEffect) =>
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (request.url.startsWith("/api/peer-link/metadata") && (yield* Ref.get(holding))) {
+          yield* Deferred.succeed(held, undefined);
+          yield* Deferred.await(release);
+        }
+        return yield* httpEffect;
+      }),
+    { global: true },
+  );
+
+it.effect("a late answer about a replaced link never lands on the link that replaced it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const holding = yield* Ref.make(false);
+      const held = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const b = yield* servePeer(
+        describedBox,
+        McpHttpServer.toolkitRegistration(ProbeToolkit, probeHandlers),
+        holdMetadataReads(holding, held, release),
+      );
+      const a = yield* makeA(laptop);
+      yield* a.links.link({ url: b.url, pairingCode: yield* linkPairing(b), access: "auto" });
+      const [first] = yield* linkedSessions(b);
+
+      yield* Ref.set(holding, true);
+      const checking = yield* a.links.listFresh.pipe(Effect.forkScoped);
+      yield* Deferred.await(held);
+      yield* Ref.set(holding, false);
+      const replacement = yield* a.links.link({
+        url: b.url,
+        pairingCode: yield* linkPairing(b),
+        access: "auto",
+      });
+      // The held read now answers for the first link's session, which is gone.
+      yield* b.auth.revokeSession(first!.sessionId);
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(checking);
+
+      const stored = Option.getOrThrow(yield* a.links.get(box.environmentId));
+      expect(stored.lastError).toBeNull();
+      expect(stored.expiresAt.epochMilliseconds).toBe(replacement.expiresAt.epochMilliseconds);
+      expect((yield* probe(a)).caller).toBe("T3 Code · Laptop");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

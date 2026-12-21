@@ -44,6 +44,54 @@ describe("primary environment HTTP layer", { concurrent: false }, () => {
     }).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layerForCurrentOrigin()));
   });
 
+  it.effect.each([200, 401])(
+    "retries a rejected desktop bearer once when the retry returns %i",
+    (status) => {
+      const getToken = vi.fn().mockResolvedValueOnce("old").mockResolvedValueOnce("fresh");
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(null, { status: 401 }))
+        .mockResolvedValueOnce(new Response(null, { status }));
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("window", { desktopBridge: { getLocalEnvironmentBearerToken: getToken } });
+      return Effect.gen(function* () {
+        const response = yield* HttpClient.get("http://127.0.0.1:3773/api/connect/link-state");
+        expect(response.status).toBe(status);
+        expect(getToken.mock.calls).toEqual([[], [{ rejectedToken: "old" }]]);
+        expect(
+          fetchMock.mock.calls.map(([, init]) => new Headers(init.headers).get("authorization")),
+        ).toEqual(["Bearer old", "Bearer fresh"]);
+      }).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layerForCurrentOrigin()));
+    },
+  );
+
+  it.effect(
+    "rechecks the desktop token after a signed-out session probe and preserves the response body",
+    () => {
+      const getToken = vi
+        .fn()
+        .mockResolvedValueOnce("old")
+        .mockResolvedValueOnce("fresh")
+        .mockResolvedValueOnce("new");
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ authenticated: false }))
+        .mockResolvedValueOnce(Response.json({ authenticated: true }))
+        .mockResolvedValueOnce(Response.json({ authenticated: true }));
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("window", { desktopBridge: { getLocalEnvironmentBearerToken: getToken } });
+      return Effect.gen(function* () {
+        const probe = HttpClient.get("http://127.0.0.1:3773/api/auth/session");
+        expect(yield* (yield* probe).json).toEqual({ authenticated: true });
+        expect(yield* (yield* probe).json).toEqual({ authenticated: true });
+        expect(getToken.mock.calls).toEqual([[], [{ rejectedToken: "old" }], []]);
+        expect(new Headers(fetchMock.mock.calls[2]?.[1].headers).get("authorization")).toBe(
+          "Bearer new",
+        );
+      }).pipe(Effect.provide(PrimaryEnvironmentHttpLayer.layerForCurrentOrigin()));
+    },
+  );
+
   it.effect("uses bearer auth without cookies for desktop-managed primaries", () => {
     const requested = createSignal<void>();
     const bearerToken = createSignal<string>();

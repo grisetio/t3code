@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthAccessTokenResult,
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
   AuthAccessTokenType,
@@ -70,6 +71,7 @@ const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const decodeAccessToken = Schema.decodeUnknownSync(AuthAccessTokenResult);
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const postJson = (path: string, body: unknown, headers?: Readonly<Record<string, string>>) =>
   new Request(`http://127.0.0.1${path}`, {
@@ -189,7 +191,7 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
 );
 
 // The web handler runs on its own runtime, so proofs need wall-clock time.
-it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
+it.live("binds pairing bearers at the token endpoint and records only eligible proofs", () =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
     const written: Array<string> = [];
@@ -206,14 +208,20 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
     const url = "http://127.0.0.1/oauth/token";
     const key = makeDpopKey();
     const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
-    const tokenRequest = (subjectToken: string, proof: string) =>
+    const tokenRequest = (
+      subjectToken: string,
+      proof?: string,
+      type: string = AuthEnvironmentBootstrapTokenType,
+      scope?: string,
+    ) =>
       new Request(url, {
         method: "POST",
-        headers: { host: "127.0.0.1", dpop: proof },
+        headers: { host: "127.0.0.1", ...(proof ? { dpop: proof } : {}) },
         body: new URLSearchParams({
           grant_type: AuthTokenExchangeGrantType,
           subject_token: subjectToken,
-          subject_token_type: AuthEnvironmentBootstrapTokenType,
+          subject_token_type: type,
+          ...(scope ? { scope } : {}),
           requested_token_type: AuthAccessTokenType,
         }),
       });
@@ -242,6 +250,40 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
           expect(badProof.status).toBe(401);
           expect(badProof.headers.get("www-authenticate")).toBe("DPoP");
           expect(written).toEqual([]);
+
+          const pairing = await environment.handler(
+            postJson(
+              "/api/auth/pairing-token",
+              { scopes: ["access:write"] },
+              { authorization: `Bearer ${DEV_TOKEN}` },
+            ),
+            requestContext,
+          );
+          expect(pairing.status).toBe(200);
+          const { credential } = (await pairing.json()) as { credential: string };
+          const response = await environment.handler(tokenRequest(credential), requestContext);
+          const bearer = decodeAccessToken(await response.json());
+          expect(bearer.token_type).toBe("Bearer");
+          const proof = key.sign({ method: "POST", url, token: "", iat });
+          const widened = await environment.handler(
+            tokenRequest(
+              bearer.access_token,
+              proof,
+              AuthAccessTokenType,
+              "access:write orchestration:read",
+            ),
+            requestContext,
+          );
+          expect(widened.status).toBe(400);
+          expect(await widened.json()).toMatchObject({ reason: "invalid_scope" });
+          expect(written).toEqual([]);
+          const bound = await environment.handler(
+            tokenRequest(bearer.access_token, proof, AuthAccessTokenType),
+            requestContext,
+          );
+          expect(bound.status).toBe(200);
+          expect(await bound.json()).toMatchObject({ token_type: "DPoP", scope: "access:write" });
+          expect(written).toHaveLength(1);
         }),
       (environment) => Effect.promise(() => environment.dispose()),
     );

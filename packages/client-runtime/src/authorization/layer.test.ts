@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Socket from "effect/socket/Socket";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ManagedRelay from "../relay/managedRelay.ts";
@@ -27,7 +28,9 @@ import {
   DpopConnectionCredential,
 } from "../connection/catalog.ts";
 import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
-import { BearerConnectionTarget } from "../connection/model.ts";
+import * as ConnectionDriver from "../connection/driver.ts";
+import * as RpcSession from "../rpc/session.ts";
+import { BearerConnectionTarget, PrimaryConnectionTarget } from "../connection/model.ts";
 import * as ConnectionProfileStore from "../connection/profileStore.ts";
 import * as ConnectionResolver from "../connection/resolver.ts";
 
@@ -129,6 +132,8 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
   readonly clerkToken?: ClientCapabilities.CloudSession["Service"]["clerkToken"];
   readonly credentials?: ReadonlyArray<readonly [string, ConnectionCredential]>;
   readonly directWebSocketHeaders?: boolean;
+  readonly durable?: boolean;
+  readonly createProof?: ManagedRelay.ManagedRelayDpopSigner["Service"]["createProof"];
 }) {
   const tokens = yield* Ref.make(
     new Map(
@@ -180,10 +185,13 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
   });
   const signer = ManagedRelay.ManagedRelayDpopSigner.of({
     thumbprint: Ref.get(thumbprint),
+    ...(input.durable === undefined ? {} : { isDurableSupported: () => input.durable !== false }),
     createProof: (proofInput) =>
-      Ref.update(proofInputs, (current) => [...current, proofInput]).pipe(
-        Effect.as(`proof:${proofInput.url}`),
-      ),
+      input.createProof !== undefined
+        ? input.createProof(proofInput)
+        : Ref.update(proofInputs, (current) => [...current, proofInput]).pipe(
+            Effect.as(`proof:${proofInput.url}`),
+          ),
   });
   const unexpected = () => Effect.die("Unexpected relay request");
   const relay = ManagedRelay.ManagedRelayClient.of({
@@ -231,7 +239,11 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
           deviceId: Effect.succeedSome("device-1"),
         }),
         Layer.succeed(TokenStore.RemoteDpopAccessTokenStore, tokenStore),
-        ConnectionCredentialStore.layerMemory(input.credentials),
+        ConnectionCredentialStore.layerMemory(
+          input.credentials ?? [
+            ["direct-1", new BearerConnectionCredential({ token: "bearer-token" })],
+          ],
+        ),
         Layer.succeed(
           ClientCapabilities.ClientPresentation,
           ClientCapabilities.ClientPresentation.of({
@@ -261,14 +273,11 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
 const requestsTo = (harness: Effect.Success<ReturnType<typeof makeHarness>>, path: string) =>
   harness.fetch.calls.filter(([url]) => String(url).endsWith(path)).length;
 
-const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBearer")(function* (
-  harness: Effect.Success<ReturnType<typeof makeHarness>>,
-  times: number,
-) {
+const directEntry = (connectionId = "direct-1") => {
   const target = new BearerConnectionTarget({
     environmentId: ENVIRONMENT_ID,
     label: DESCRIPTOR.label,
-    connectionId: "direct-1",
+    connectionId,
   });
   const entry = {
     target,
@@ -283,9 +292,18 @@ const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBear
     ),
     enabled: true,
   };
+  return entry;
+};
+
+const resolverLayer = (
+  harness: Effect.Success<ReturnType<typeof makeHarness>>,
+  primaryAuth: ClientCapabilities.PrimaryEnvironmentAuth["Service"] = {
+    bearerToken: Effect.succeedNone,
+  },
+) => {
   const unused = () => Effect.die("unused");
-  const layer = ConnectionResolver.layer.pipe(
-    Layer.provide(
+  return ConnectionResolver.layer.pipe(
+    Layer.provideMerge(
       Layer.mergeAll(
         harness.layer,
         Layer.succeed(ConnectionProfileStore.ConnectionProfileStore, {
@@ -293,14 +311,7 @@ const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBear
           put: unused,
           remove: unused,
         }),
-        Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, {
-          get: () => Effect.succeedSome(new BearerConnectionCredential({ token: "bearer-token" })),
-          put: unused,
-          remove: unused,
-        }),
-        Layer.succeed(ClientCapabilities.PrimaryEnvironmentAuth, {
-          bearerToken: Effect.succeedNone,
-        }),
+        Layer.succeed(ClientCapabilities.PrimaryEnvironmentAuth, primaryAuth),
         Layer.succeed(ClientCapabilities.SshEnvironmentGateway, {
           provision: unused,
           prepare: unused,
@@ -309,11 +320,26 @@ const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBear
       ),
     ),
   );
-  const resolver = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(layer));
+};
+
+const prepareDirectBearer = Effect.fn("TestRemoteAuthorization.prepareDirectBearer")(function* (
+  harness: Effect.Success<ReturnType<typeof makeHarness>>,
+  times: number,
+) {
+  const entry = directEntry();
+  const resolver = yield* ConnectionResolver.ConnectionResolver.pipe(
+    Effect.provide(resolverLayer(harness)),
+  );
   return yield* Effect.forEach(Array.from({ length: times }), () =>
     resolver.prepare(entry).pipe(Effect.result),
   );
 });
+
+const upgradeDescriptor = {
+  ...DESCRIPTOR,
+  orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+  capabilities: { repositoryIdentity: true, accessTokenRenewal: true, bearerSessionUpgrade: true },
+};
 
 describe("RemoteEnvironmentAuthorization", () => {
   it.effect.each([
@@ -354,6 +380,290 @@ describe("RemoteEnvironmentAuthorization", () => {
           ? ["/.well-known/t3/environment"]
           : ["/.well-known/t3/environment", "/api/auth/websocket-ticket/rpc"],
       );
+    }),
+  );
+
+  it.effect(
+    "binds concurrent direct connects once and opens proof-bound tickets even on Nitro",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          descriptor: upgradeDescriptor,
+          directWebSocketHeaders: true,
+          responses: [accessToken("bound"), websocketTicket("rpc-a"), websocketTicket("rpc-b")],
+        });
+        yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+          const prepared = yield* Effect.all(
+            [resolver.prepare(directEntry()), resolver.prepare(directEntry())],
+            { concurrency: "unbounded" },
+          );
+          for (const connection of prepared) {
+            expect(connection.httpAuthorization).toMatchObject({
+              _tag: "Dpop",
+              accessToken: "bound",
+              directConnection: { connectionId: "direct-1" },
+            });
+            expect(connection.socketHeaders).toBeUndefined();
+            expect(connection.socketUrl).toContain("dpop=");
+          }
+          expect(Option.getOrThrow(yield* credentials.get("direct-1"))).toMatchObject({
+            _tag: "DpopConnectionCredential",
+            accessToken: "bound",
+          });
+        }).pipe(Effect.provide(resolverLayer(harness)));
+        expect(requestsTo(harness, "/oauth/token")).toBe(1);
+        expect(requestsTo(harness, "/.well-known/t3/environment")).toBe(2);
+        expect(
+          (yield* Ref.get(harness.proofInputs)).filter(({ url }) => url.endsWith("/oauth/token")),
+        ).toEqual([{ method: "POST", url: `${ENDPOINT.httpBaseUrl}/oauth/token` }]);
+      }),
+  );
+
+  it.effect(
+    "retries a lost upgrade response with the same bearer, never sending it as authorization",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          descriptor: upgradeDescriptor,
+          responses: [
+            new Response(null, { status: 503 }),
+            accessToken("recovered"),
+            websocketTicket("rpc"),
+          ],
+        });
+        const [lost, recovered] = yield* prepareDirectBearer(harness, 2);
+        expect(lost).toMatchObject({ failure: { _tag: "ConnectionTransientError" } });
+        expect(recovered).toMatchObject({
+          success: { httpAuthorization: { _tag: "Dpop", accessToken: "recovered" } },
+        });
+        expect(requestsTo(harness, "/oauth/token")).toBe(2);
+        expect(requestsTo(harness, "/api/auth/websocket-ticket/rpc")).toBe(1);
+        for (const [url, init] of harness.fetch.calls) {
+          expect(new Headers(init.headers).get("authorization")).not.toBe("Bearer bearer-token");
+          if (!String(url).endsWith("/oauth/token")) continue;
+          const fields = new URLSearchParams(
+            init.body instanceof Uint8Array
+              ? new TextDecoder().decode(init.body)
+              : String(init.body),
+          );
+          expect(fields.get("subject_token")).toBe("bearer-token");
+          expect(fields.get("subject_token_type")).toBe(
+            "urn:ietf:params:oauth:token-type:access_token",
+          );
+          expect(fields.has("scope")).toBe(false);
+        }
+      }),
+  );
+
+  it.effect.each(["removed", "paired again"] as const)(
+    "does not replace a credential %s while the upgrade was in flight",
+    (change) =>
+      Effect.gen(function* () {
+        const sent = Promise.withResolvers<void>();
+        const reply = Promise.withResolvers<Response>();
+        const harness = yield* makeHarness({
+          descriptor: upgradeDescriptor,
+          responses: [
+            () => {
+              sent.resolve();
+              return reply.promise;
+            },
+          ],
+        });
+        yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+          const attempt = yield* resolver
+            .prepare(directEntry())
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Effect.promise(() => sent.promise);
+          if (change === "removed") yield* credentials.remove("direct-1");
+          else
+            yield* credentials.put(
+              "direct-1",
+              new BearerConnectionCredential({ token: "replacement" }),
+            );
+          const expected = yield* credentials.get("direct-1");
+          reply.resolve(accessToken("stale"));
+          expect(yield* Fiber.join(attempt)).toMatchObject({ _tag: "Failure" });
+          expect(yield* credentials.get("direct-1")).toEqual(expected);
+          expect(requestsTo(harness, "/api/auth/websocket-ticket/rpc")).toBe(0);
+        }).pipe(Effect.provide(resolverLayer(harness)));
+      }),
+  );
+
+  it.effect("caches a generic upgrade refusal only for the exact saved bearer", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        descriptor: upgradeDescriptor,
+        responses: [
+          authInvalid(),
+          websocketTicket("first"),
+          websocketTicket("again"),
+          accessToken("bound"),
+          websocketTicket("third"),
+        ],
+      });
+      yield* Effect.gen(function* () {
+        const resolver = yield* ConnectionResolver.ConnectionResolver;
+        const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+        const connect = resolver.prepare(directEntry());
+        expect((yield* connect).httpAuthorization?._tag).toBe("Bearer");
+        expect((yield* connect).httpAuthorization?._tag).toBe("Bearer");
+        expect(requestsTo(harness, "/oauth/token")).toBe(1);
+        yield* credentials.put(
+          "direct-1",
+          new BearerConnectionCredential({ token: "paired-again" }),
+        );
+        expect((yield* connect).httpAuthorization?._tag).toBe("Dpop");
+      }).pipe(Effect.provide(resolverLayer(harness)));
+    }),
+  );
+
+  it.effect.each(["session_expired", "session_revoked"] as const)(
+    "blocks on %s without trying bearer auth",
+    (credentialFailureReason) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          descriptor: upgradeDescriptor,
+          responses: [
+            Response.json(
+              {
+                _tag: "EnvironmentAuthInvalidError",
+                code: "auth_invalid",
+                reason: "invalid_credential",
+                credentialFailureReason,
+                traceId: "test",
+              },
+              { status: 401 },
+            ),
+          ],
+        });
+        const [blocked] = yield* prepareDirectBearer(harness, 1);
+        expect(blocked).toMatchObject({
+          failure: { _tag: "ConnectionBlockedError", failureCause: credentialFailureReason },
+        });
+        expect(requestsTo(harness, "/api/auth/websocket-ticket/rpc")).toBe(0);
+      }),
+  );
+
+  it.effect("preflight and update preparation never bind a shared bearer", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        descriptor: upgradeDescriptor,
+        responses: [websocketTicket("probe"), websocketTicket("update")],
+      });
+      const entry = directEntry();
+      yield* Effect.gen(function* () {
+        const driver = yield* ConnectionDriver.ConnectionDriver;
+        const resolver = yield* ConnectionResolver.ConnectionResolver;
+        expect(yield* driver.preflight(entry, entry)).toBe("ready");
+        expect((yield* resolver.prepareForUpdate(entry)).prepared.httpAuthorization?._tag).toBe(
+          "Bearer",
+        );
+      }).pipe(
+        Effect.provide(
+          ConnectionDriver.layer.pipe(
+            Layer.provide(RpcSession.layer({})),
+            Layer.provide(Socket.layerWebSocketConstructorGlobal),
+            Layer.provideMerge(resolverLayer(harness)),
+          ),
+        ),
+      );
+      expect(requestsTo(harness, "/oauth/token")).toBe(0);
+    }),
+  );
+
+  it.effect.each(["local:linux", "desktop-local:linux", "non-durable"] as const)(
+    "keeps %s on a bearer",
+    (id) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          descriptor: upgradeDescriptor,
+          credentials: [[id, new BearerConnectionCredential({ token: "bearer" })]],
+          durable: id !== "non-durable",
+          responses: [websocketTicket("rpc")],
+        });
+        const resolver = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.provide(resolverLayer(harness)),
+        );
+        expect((yield* resolver.prepare(directEntry(id))).httpAuthorization?._tag).toBe("Bearer");
+        expect(requestsTo(harness, "/oauth/token")).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "stays on the live bearer when local DPoP proof creation fails before upgrade and retries next connect",
+    () =>
+      Effect.gen(function* () {
+        let shouldFailProof = true;
+        const harness = yield* makeHarness({
+          descriptor: upgradeDescriptor,
+          responses: [
+            websocketTicket("bearer-ticket"),
+            accessToken("upgraded-dpop-token"),
+            websocketTicket("dpop-ticket"),
+          ],
+          createProof: (proofInput) =>
+            shouldFailProof
+              ? Effect.fail(
+                  new ManagedRelay.ManagedRelayDpopProofCreationError({
+                    method: proofInput.method,
+                    url: proofInput.url,
+                    cause: new Error("keychain locked"),
+                  }),
+                )
+              : Effect.succeed(`proof:${proofInput.url}`),
+        });
+
+        const [first, second] = yield* Effect.gen(function* () {
+          const resolver = yield* ConnectionResolver.ConnectionResolver;
+          const first = yield* resolver.prepare(directEntry());
+          shouldFailProof = false;
+          const second = yield* resolver.prepare(directEntry());
+          return [first, second] as const;
+        }).pipe(Effect.provide(resolverLayer(harness)));
+
+        expect(first.httpAuthorization).toEqual({ _tag: "Bearer", token: "bearer-token" });
+        expect(first.socketUrl).toContain("wsTicket=bearer-ticket");
+        expect(second.httpAuthorization).toMatchObject({
+          _tag: "Dpop",
+          accessToken: "upgraded-dpop-token",
+        });
+        expect(second.socketUrl).toContain("wsTicket=dpop-ticket");
+        expect(requestsTo(harness, "/oauth/token")).toBe(1);
+      }),
+  );
+
+  it.effect("refreshes a refused primary desktop bearer once without binding it", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        descriptor: upgradeDescriptor,
+        responses: [authInvalid(), websocketTicket("retry")],
+      });
+      const resolver = yield* ConnectionResolver.ConnectionResolver.pipe(
+        Effect.provide(
+          resolverLayer(harness, {
+            bearerToken: Effect.succeedSome("old"),
+            refreshBearerToken: (rejected) =>
+              Effect.succeedSome(rejected === "old" ? "new" : "incorrect"),
+          }),
+        ),
+      );
+      const prepared = yield* resolver.prepare({
+        target: new PrimaryConnectionTarget({
+          environmentId: ENVIRONMENT_ID,
+          label: "Primary",
+          httpBaseUrl: ENDPOINT.httpBaseUrl,
+          wsBaseUrl: ENDPOINT.wsBaseUrl,
+        }),
+        profile: Option.none(),
+        enabled: true,
+      });
+      expect(prepared.httpAuthorization).toEqual({ _tag: "Bearer", token: "new" });
+      expect(requestsTo(harness, "/oauth/token")).toBe(0);
     }),
   );
 

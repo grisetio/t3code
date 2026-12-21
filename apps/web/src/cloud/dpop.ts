@@ -5,7 +5,9 @@ import { computeDpopJwkThumbprint, DpopPublicJwk } from "@t3tools/shared/dpop";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Signature from "effect/crypto/Signature";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
@@ -21,6 +23,16 @@ export class BrowserDpopError extends Schema.TaggedError<BrowserDpopError>()("Br
 }) {}
 
 const isBrowserDpopError = Schema.is(BrowserDpopError);
+
+export function isDurableSupported(): boolean {
+  if (typeof globalThis.crypto?.subtle === "undefined") return false;
+  try {
+    return typeof globalThis.indexedDB !== "undefined";
+  } catch {
+    // A denied API should surface the storage error when loading the key, not downgrade pairing.
+    return true;
+  }
+}
 
 const DPOP_DATABASE_NAME = "t3code:cloud-auth";
 const DPOP_DATABASE_VERSION = 1;
@@ -80,24 +92,33 @@ function readStoredBrowserDpopKey(): Effect.Effect<BrowserDpopKey | null, Browse
   );
 }
 
-function writeStoredBrowserDpopKey(key: BrowserDpopKey): Effect.Effect<void, BrowserDpopError> {
+function storeFirstBrowserDpopKey(
+  key: BrowserDpopKey,
+): Effect.Effect<BrowserDpopKey, BrowserDpopError> {
   if (typeof indexedDB === "undefined") {
-    return Effect.void;
+    return Effect.succeed(key);
   }
   return Effect.acquireUseRelease(
     openDpopDatabase(),
     (database) =>
-      Effect.callback<void, BrowserDpopError>((resume) => {
+      Effect.callback<BrowserDpopKey, BrowserDpopError>((resume) => {
         const transaction = database.transaction(DPOP_KEY_STORE_NAME, "readwrite");
-        transaction.addEventListener("error", () =>
+        transaction.addEventListener("abort", () =>
           resume(
             Effect.fail(
               dpopError(m(msg("Could not write DPoP key.")), transaction.error ?? undefined),
             ),
           ),
         );
-        transaction.addEventListener("complete", () => resume(Effect.void));
-        transaction.objectStore(DPOP_KEY_STORE_NAME).put(key, DPOP_KEY_ID);
+        // Another tab can have persisted its key while WebCrypto was generating ours.
+        const store = transaction.objectStore(DPOP_KEY_STORE_NAME);
+        const first = store.get(DPOP_KEY_ID);
+        first.addEventListener("success", () => {
+          if (first.result === undefined) store.add(key, DPOP_KEY_ID);
+        });
+        transaction.addEventListener("complete", () =>
+          resume(Effect.succeed((first.result as BrowserDpopKey | undefined) ?? key)),
+        );
       }),
     (database) => Effect.sync(() => database.close()),
   );
@@ -141,12 +162,29 @@ const generateBrowserDpopKey = Effect.gen(function* () {
   };
 });
 
+// Separate signer layers in one renderer share the loaded key, without caching failures.
+const loadBrowserKey = Effect.runSync(
+  Effect.cachedWithTTL(
+    Effect.gen(function* () {
+      const stored = yield* readStoredBrowserDpopKey();
+      if (stored !== null) return stored;
+      return yield* storeFirstBrowserDpopKey(yield* generateBrowserDpopKey);
+    }).pipe(
+      // Browsers can deny IndexedDB synchronously, before returning an IDBRequest.
+      Effect.catchDefect((cause) =>
+        cause instanceof DOMException
+          ? Effect.fail(dpopError(m(msg("Could not open DPoP key storage.")), cause))
+          : Effect.die(cause),
+      ),
+    ),
+    (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+  ),
+);
+
 /** The stored key, or a new one persisted on first use, as a DPoP proof key. */
 export const loadOrCreateProofKey = Effect.fn("dpop.loadOrCreateProofKey")(function* () {
   const signature = yield* Signature.Signature;
-  const stored = yield* readStoredBrowserDpopKey();
-  const browserKey = stored ?? (yield* generateBrowserDpopKey);
-  if (stored === null) yield* writeStoredBrowserDpopKey(browserKey);
+  const browserKey = yield* loadBrowserKey;
   const privateKey = yield* Signature.privateKeyFromCryptoKey(
     Signature.ecdsaP256,
     browserKey.privateKey,

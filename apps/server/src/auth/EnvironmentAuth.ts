@@ -1163,9 +1163,12 @@ export const make = Effect.gen(function* () {
         proofKeyThumbprint,
         ttl: RENEWABLE_ACCESS_TOKEN_TTL,
         renewalWindow: RENEWABLE_SESSION_WINDOW,
+        allowBearerUpgrade: ManagedLimits.allowsRemoteClients(managedPolicy),
         consumeProof,
       })
       .pipe(
+        // Renewal only updates an existing live row, so a prior revoke wins without an issue guard.
+        connectTrustLock.withPermits(1),
         Effect.mapError((cause) =>
           isServerAuthCredentialError(cause) || isServerAuthInternalError(cause)
             ? cause

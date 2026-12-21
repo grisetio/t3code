@@ -4,12 +4,14 @@ import {
   EnvironmentHttpInternalServerError,
   EnvironmentHttpUnauthorizedError,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as PeerClientPairing from "./PeerClientPairing.ts";
 
 // A response holds a credential or says what this machine is; neither belongs in a cache.
@@ -33,8 +35,11 @@ export const layer = HttpApiBuilder.group(
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const issuer = yield* PeerClientPairing.PeerClientPairingIssuer;
 
-    /** The calling link's session. A passive read leaves its expiry where it was. */
-    const linkCaller = Effect.fnUntraced(function* (options?: { readonly renew?: boolean }) {
+    /**
+     * The calling link's session, renewed as `/mcp` renews it, so a link that is only checked
+     * still stays linked. While a managed policy switches links off, no use renews it.
+     */
+    const linkCaller = Effect.fnUntraced(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
       yield* noStore;
       // A browser never holds a link's token; refuse one before reading credentials, as `/mcp` does.
@@ -43,17 +48,32 @@ export const layer = HttpApiBuilder.group(
           message: "This route does not accept browser requests.",
         });
       }
-      return yield* auth.authenticateMcpClient(request, options).pipe(
-        Effect.mapError((error) =>
-          EnvironmentAuth.isServerAuthCredentialError(error)
-            ? new EnvironmentHttpUnauthorizedError({
-                message: "Only a linked environment's session is accepted here.",
-              })
-            : new EnvironmentHttpInternalServerError({
-                message: "The session could not be checked.",
-              }),
-        ),
-      );
+      const caller = yield* auth
+        .authenticateMcpClient(request, { renew: issuer.disabled === undefined })
+        .pipe(
+          Effect.mapError((error) =>
+            EnvironmentAuth.isServerAuthCredentialError(error)
+              ? new EnvironmentHttpUnauthorizedError({
+                  message: "Only a linked environment's session is accepted here.",
+                })
+              : new EnvironmentHttpInternalServerError({
+                  message: "The session could not be checked.",
+                }),
+          ),
+        );
+      const { linkExpiresAt } = caller;
+      if (linkExpiresAt !== undefined) {
+        yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+          Effect.succeed(
+            HttpServerResponse.setHeader(
+              response,
+              McpInvocationContext.LINK_EXPIRES_AT_HEADER,
+              DateTime.formatIso(linkExpiresAt),
+            ),
+          ),
+        );
+      }
+      return caller;
     });
 
     return handlers
@@ -82,8 +102,7 @@ export const layer = HttpApiBuilder.group(
       .handle(
         "metadata",
         Effect.fn("environment.peerLink.metadata")(function* () {
-          // Polled while a link is listed, so reading it never renews the link's session.
-          const caller = yield* linkCaller({ renew: false });
+          const caller = yield* linkCaller();
           return yield* issuer
             .metadata(caller)
             .pipe(Effect.catchTags({ PeerClientPairingRefused: refused }));

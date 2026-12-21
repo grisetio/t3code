@@ -34,6 +34,8 @@ export const PeerLinkMetadata = Schema.Struct({
   platform: ExecutionEnvironmentPlatform,
   hostCapabilities: Schema.optionalKey(HostCapabilities),
   tags: Schema.optionalKey(EnvironmentTags),
+  /** When the link's session now ends there; reading this renews it. Absent from older peers. */
+  expiresAt: Schema.optionalKey(Schema.DateTimeUtc),
 });
 export type PeerLinkMetadata = typeof PeerLinkMetadata.Type;
 

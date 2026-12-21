@@ -444,7 +444,7 @@ const environmentListCommand = Command.make("list", { ...authLocationFlags, json
       flags,
       (links) =>
         Effect.gen(function* () {
-          const listed = yield* links.list;
+          const listed = yield* links.listFresh;
           yield* Console.log(flags.json ? `${yield* encodeLinks(listed)}\n` : formatLinks(listed));
         }),
       { quietLogs: flags.json },

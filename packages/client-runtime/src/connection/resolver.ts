@@ -29,6 +29,7 @@ import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
   credentialMissingError,
   environmentMismatchError,
+  isHostCredentialRefusal,
   mapRemoteEnvironmentError,
   profileMissingError,
 } from "./errors.ts";
@@ -58,6 +59,7 @@ export class ConnectionResolver extends Context.Service<
   {
     readonly prepare: (
       entry: ConnectionCatalogEntry,
+      purpose?: "connect" | "preflight",
     ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
     /**
      * Authorizes a socket without the orchestration protocol gate, for hosts
@@ -110,13 +112,27 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
       } satisfies PreparedConnection;
     }
 
-    const authorized = yield* remote.authorizeBearer({
-      expectedEnvironmentId: target.environmentId,
-      httpBaseUrl: target.httpBaseUrl,
-      wsBaseUrl: target.wsBaseUrl,
-      bearerToken: bearerToken.value,
-      connectionMethod: "direct",
-    });
+    const authorize = (token: string) =>
+      remote.authorizeBearer({
+        expectedEnvironmentId: target.environmentId,
+        httpBaseUrl: target.httpBaseUrl,
+        wsBaseUrl: target.wsBaseUrl,
+        bearerToken: token,
+        connectionMethod: "direct",
+      });
+    const authorized = yield* authorize(bearerToken.value).pipe(
+      Effect.catchIf(isHostCredentialRefusal, (error) =>
+        auth.refreshBearerToken === undefined
+          ? Effect.fail(error)
+          : auth
+              .refreshBearerToken(bearerToken.value)
+              .pipe(
+                Effect.flatMap(
+                  Option.match({ onNone: () => Effect.fail(error), onSome: authorize }),
+                ),
+              ),
+      ),
+    );
     return {
       ...authorized,
       target,
@@ -130,6 +146,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
+    active: boolean,
   ) {
     const target = entry.target;
     const profile = yield* Effect.fromOption(entry.profile, () =>
@@ -156,7 +173,10 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       });
       return { ...authorized, target } satisfies PreparedConnection;
     }
-    const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
+    const connectionId = credentialConnectionId(target.connectionId);
+    const desktopLocal =
+      connectionId.startsWith("local:") || connectionId.startsWith("desktop-local:");
+    const credential = yield* credentials.get(connectionId).pipe(
       Effect.flatMap(
         Option.match({
           onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
@@ -168,7 +188,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       credential._tag === "DpopConnectionCredential"
         ? yield* remote.authorizeDirectDpop({
             expectedEnvironmentId: target.environmentId,
-            connectionId: credentialConnectionId(target.connectionId),
+            connectionId,
             httpBaseUrl: profile.httpBaseUrl,
             wsBaseUrl: profile.wsBaseUrl,
           })
@@ -177,6 +197,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
             httpBaseUrl: profile.httpBaseUrl,
             wsBaseUrl: profile.wsBaseUrl,
             bearerToken: credential.token,
+            ...(active && !desktopLocal ? { upgradeConnectionId: connectionId } : {}),
             connectionMethod: "direct",
           });
     return {
@@ -284,6 +305,7 @@ export const make = Effect.gen(function* () {
 
   const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
     entry: ConnectionCatalogEntry,
+    purpose: "connect" | "preflight" | "update" = "update",
   ) {
     const target: ConnectionTarget = entry.target;
     yield* Effect.annotateCurrentSpan({
@@ -297,7 +319,7 @@ export const make = Effect.gen(function* () {
         case "PrimaryConnectionTarget":
           return primary(target);
         case "BearerConnectionTarget":
-          return bearer({ ...entry, target });
+          return bearer({ ...entry, target }, purpose === "connect");
         case "RelayConnectionTarget":
           return relay(target);
         case "SshConnectionTarget":
@@ -324,8 +346,9 @@ export const make = Effect.gen(function* () {
 
   const prepare = Effect.fn("clientRuntime.connection.broker.prepare")(function* (
     entry: ConnectionCatalogEntry,
+    purpose: "connect" | "preflight" = "connect",
   ) {
-    const { prepared, descriptor } = yield* authorize(entry);
+    const { prepared, descriptor } = yield* authorize(entry, purpose);
     const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);
     if (compatibilityError !== null) {
       return yield* compatibilityError;
@@ -337,7 +360,10 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  return ConnectionResolver.of({ prepare, prepareForUpdate: authorize });
+  return ConnectionResolver.of({
+    prepare,
+    prepareForUpdate: authorize,
+  });
 });
 
 export const layer = Layer.effect(ConnectionResolver, make);

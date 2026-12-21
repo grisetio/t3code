@@ -1,5 +1,6 @@
 import {
   AuthSessionId,
+  AuthAccessWriteScope,
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
@@ -134,6 +135,15 @@ export class UnknownSessionTokenError extends Schema.TaggedError<UnknownSessionT
   }
 }
 
+class SessionTokenBindingMismatchError extends Schema.TaggedError<SessionTokenBindingMismatchError>()(
+  "SessionTokenBindingMismatchError",
+  { sessionId: AuthSessionId },
+) {
+  override get message(): string {
+    return "Token does not match the session binding.";
+  }
+}
+
 export class SessionTokenNotRenewableError extends Schema.TaggedError<SessionTokenNotRenewableError>()(
   "SessionTokenNotRenewableError",
   {
@@ -255,6 +265,7 @@ export const SessionCredentialInvalidError = Schema.Union([
   UnknownSessionTokenError,
   SessionTokenRevokedError,
   SessionTokenNotRenewableError,
+  SessionTokenBindingMismatchError,
   InvalidSessionExpirationClaimError,
   MalformedWebSocketTokenError,
   InvalidWebSocketTokenSignatureError,
@@ -417,13 +428,14 @@ export class SessionStore extends Context.Service<
       /** Keeps the session alive this long past each renewal; `ttl` then bounds only the token. */
       readonly renewalWindow?: Duration.Duration;
     }) => Effect.Effect<IssuedSession, SessionCredentialInternalError>;
-    /** Trades a renewable token, even an expired one, for a fresh token on the same session. */
+    /** Renews an existing binding, or binds a live pairing bearer if policy permits. */
     readonly renew: (
       token: string,
       input: {
         readonly proofKeyThumbprint: string;
         readonly ttl: Duration.Duration;
         readonly renewalWindow: Duration.Duration;
+        readonly allowBearerUpgrade?: boolean;
         readonly consumeProof: Effect.Effect<
           void,
           ServerAuthInvalidCredentialError | ServerAuthInternalError
@@ -917,6 +929,13 @@ const make = Effect.gen(function* () {
         });
       }
 
+      if (
+        row.value.method !== claims.method ||
+        row.value.proofKeyThumbprint !== (claims.jkt ?? null)
+      ) {
+        return yield* new SessionTokenBindingMismatchError({ sessionId: claims.sid });
+      }
+
       return {
         sessionId: claims.sid,
         token,
@@ -974,8 +993,19 @@ const make = Effect.gen(function* () {
       const claims = yield* decodeSessionClaims(base64UrlDecodeUtf8(encodedPayload)).pipe(
         Effect.mapError((cause) => new InvalidSessionTokenPayloadError({ cause })),
       );
-      // The token's own expiry is ignored here: the session row's expiry is the renewal window.
-      if (claims.rnw !== 1 || claims.jkt !== input.proofKeyThumbprint) {
+      const upgrade = claims.rnw === undefined;
+      if (upgrade) {
+        if (
+          !input.allowBearerUpgrade ||
+          claims.method !== "bearer-access-token" ||
+          claims.sub !== "one-time-token" ||
+          claims.jkt !== undefined ||
+          claims.plk !== undefined ||
+          claims.rtc !== undefined
+        ) {
+          return yield* new SessionTokenNotRenewableError({ sessionId: claims.sid });
+        }
+      } else if (claims.jkt !== input.proofKeyThumbprint) {
         return yield* new SessionTokenNotRenewableError({ sessionId: claims.sid });
       }
       const row = yield* authSessions
@@ -1002,25 +1032,72 @@ const make = Effect.gen(function* () {
           observedAt: now,
         });
       }
+      if (upgrade) {
+        // Only a signed renewable token can outlive its own expiry, even on a same-key retry.
+        const deadline = DateTime.make(claims.exp);
+        if (Option.isNone(deadline)) {
+          return yield* new InvalidSessionExpirationClaimError({
+            sessionId: claims.sid,
+            expirationClaim: claims.exp,
+          });
+        }
+        if (claims.exp <= now.epochMilliseconds) {
+          return yield* new SessionTokenExpiredError({
+            sessionId: claims.sid,
+            expiresAt: deadline.value,
+            observedAt: now,
+          });
+        }
+        const unbound =
+          row.value.method === "bearer-access-token" && row.value.proofKeyThumbprint === null;
+        const retry =
+          row.value.method === "dpop-access-token" &&
+          row.value.proofKeyThumbprint === input.proofKeyThumbprint;
+        // The CLI lets callers choose a subject, but always records its own sessions as bots.
+        if (
+          row.value.subject !== claims.sub ||
+          !row.value.scopes.includes(AuthAccessWriteScope) ||
+          row.value.client.deviceType === "bot" ||
+          !(unbound || retry)
+        ) {
+          return yield* new SessionTokenNotRenewableError({ sessionId: claims.sid });
+        }
+      }
       yield* input.consumeProof;
       const expiresAt = DateTime.add(now, { milliseconds: Duration.toMillis(input.ttl) });
-      const extended = yield* authSessions
-        .extend({
-          sessionId: claims.sid,
-          expiresAt: DateTime.add(now, { milliseconds: Duration.toMillis(input.renewalWindow) }),
-          now,
-        })
-        .pipe(
-          Effect.mapError(
-            (cause) => new SessionCredentialIssueError({ sessionId: claims.sid, cause }),
-          ),
-        );
+      const update = {
+        sessionId: claims.sid,
+        expiresAt: DateTime.add(now, { milliseconds: Duration.toMillis(input.renewalWindow) }),
+        now,
+      };
+      const extended = yield* (
+        upgrade
+          ? authSessions.upgradeBearerToDpop({
+              ...update,
+              proofKeyThumbprint: input.proofKeyThumbprint,
+            })
+          : authSessions.extend(update)
+      ).pipe(
+        Effect.mapError(
+          (cause) => new SessionCredentialIssueError({ sessionId: claims.sid, cause }),
+        ),
+      );
       // A revoke can land between the read above and the update.
       if (!extended) {
         return yield* new SessionTokenNotRenewableError({ sessionId: claims.sid });
       }
+      if (upgrade) latestSessionByProofKey.set(input.proofKeyThumbprint, claims.sid);
+      const renewedClaims: SessionClaims = upgrade
+        ? {
+            ...claims,
+            method: "dpop-access-token",
+            jkt: input.proofKeyThumbprint,
+            rnw: 1,
+            scopes: row.value.scopes,
+          }
+        : claims;
       const renewedToken = yield* signClaims({
-        ...claims,
+        ...renewedClaims,
         iat: now.epochMilliseconds,
         exp: expiresAt.epochMilliseconds,
       });
@@ -1033,7 +1110,7 @@ const make = Effect.gen(function* () {
       return {
         sessionId: claims.sid,
         token: renewedToken,
-        method: claims.method,
+        method: renewedClaims.method,
         client: toClientMetadata(row.value.client),
         expiresAt,
         scopes: row.value.scopes,
@@ -1137,6 +1214,14 @@ const make = Effect.gen(function* () {
         expiresAt: row.value.expiresAt,
         observedAt,
       });
+    }
+
+    if (
+      claims.aud === "rpc" &&
+      row.value.proofKeyThumbprint !== null &&
+      claims.jkt !== row.value.proofKeyThumbprint
+    ) {
+      return yield* new SessionTokenBindingMismatchError({ sessionId: claims.sid });
     }
 
     return {
@@ -1273,17 +1358,7 @@ const make = Effect.gen(function* () {
         const original = yield* readRow(sessionId);
         if (Option.isNone(original)) return;
         // Media tickets carry no proof key, so their streams follow the session's own.
-        const renewalKey =
-          proofKeyThumbprint ??
-          Option.getOrUndefined(
-            yield* authSessions
-              .getProofKeyThumbprint({ sessionId })
-              .pipe(
-                Effect.mapError(
-                  (cause) => new SessionCredentialVerificationError({ sessionId, cause }),
-                ),
-              ),
-          );
+        const renewalKey = proofKeyThumbprint ?? original.value.proofKeyThumbprint;
         // Revoking any session the socket has used closes it. Events only wake this loop
         // and the rows decide: revocations are written before they are published, and
         // clientRemoved also reports an expired session losing its last socket.
@@ -1317,7 +1392,7 @@ const make = Effect.gen(function* () {
             continue;
           }
           const successorId =
-            renewalKey === undefined ? undefined : latestSessionByProofKey.get(renewalKey);
+            renewalKey === null ? undefined : latestSessionByProofKey.get(renewalKey);
           if (successorId === undefined || successorId === current.sessionId) return;
           const successor = yield* readRow(successorId);
           // The socket keeps its original scopes, so the renewal must still grant all of them.

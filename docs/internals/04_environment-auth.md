@@ -8,7 +8,7 @@ model.
 ## Scoped sessions and delegation
 
 - **Narrowing only.** Pairing delegates a set of scopes. Exchanging a bootstrap credential can
-  narrow a grant, never widen it. Client labels and device metadata have no authorization role.
+  narrow a grant, never widen it. Client labels and device metadata never grant authority.
 - **`access:write` hands out what the session holds and revokes anything.** Every route that
   returns a credential to the caller requires `access:write` and every scope that credential
   carries: a pairing link, an MCP sign-in approval, a link code from a linked environment, and a
@@ -23,8 +23,19 @@ model.
 - **DPoP binding.** Browser cookies, bearer tokens, and DPoP tokens share the scoped session model.
   DPoP binds tokens to a client proof key; an invalid proof must fail rather than fall back to
   bearer auth. Plain paired DPoP sessions renew in place so live sockets and Sharing & access rows
-  stay stable; T3 Connect, CLI, and desktop sessions never self-renew so revoking/unlinking cuts
-  them off.
+  stay stable. T3 Connect, CLI, and desktop bootstrap sessions never self-renew.
+- **Upgrading a saved pairing.** A verified direct connection can bind a live pairing bearer to a
+  durable DPoP key at `/oauth/token` only when remote clients are allowed and the session already
+  holds `access:write`. CLI-issued sessions are excluded even when their chosen subject matches a
+  pairing: the server records them as bots. Binding keeps the session ID and scopes, grants no
+  Connect trust, and invalidates the bearer and its unbound RPC tickets. If the response is lost,
+  the same key can repeat the exchange until the original bearer expires. Route probes never bind
+  a credential because another live route may still use it. A browser without durable key support
+  pairs with a bearer; a signing failure leaves the code unspent.
+- **Desktop loopback.** Desktop main owns the primary bearer for the current backend and exchanges
+  the rotating bootstrap credential again before expiry. On refusal the renderer sends back the
+  rejected token and retries once. Main replaces only that token, so concurrent refusals cannot
+  revoke one another's replacements.
 - **WebSocket tickets and per-RPC authorization.** Bearer and DPoP clients mint short-lived tickets
   over authenticated HTTP so long-lived tokens never appear in socket URLs. DPoP RPC tickets stay
   proof-key bound at upgrade. A successful handshake grants no extra authority: every RPC declares

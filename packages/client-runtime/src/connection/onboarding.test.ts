@@ -69,6 +69,7 @@ function layerPairingHttp(
     readonly grantScopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly exchangeGate?: { readonly reached: () => void; readonly release: Promise<void> };
     readonly accessTokenRenewal?: boolean;
+    readonly ignoreProof?: boolean;
   },
 ) {
   const grantScopes = options?.grantScopes ?? AuthStandardClientScopes;
@@ -136,7 +137,7 @@ function layerPairingHttp(
           ),
         );
       }
-      const dpop = new Headers(init.headers).has("dpop");
+      const dpop = !options?.ignoreProof && new Headers(init.headers).has("dpop");
       const granted = Response.json({
         access_token: dpop ? "dpop-token" : "bearer-token",
         issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
@@ -582,10 +583,17 @@ describe("connection onboarding", () => {
   );
 
   it.effect.each([
+    {
+      name: "a browser without durable key storage",
+      renews: true,
+      signer: true,
+      durable: false,
+      dpop: false,
+    },
     { name: "a host that renews, with a device key", renews: true, signer: true, dpop: true },
     { name: "a host that renews, without a device key", renews: true, signer: false, dpop: false },
     { name: "an older host, with a device key", renews: false, signer: true, dpop: false },
-  ])("pairs with $name as DPoP: $dpop", ({ renews, signer, dpop }) =>
+  ])("pairs with $name as DPoP: $dpop", ({ renews, signer, dpop, durable }) =>
     Effect.gen(function* () {
       const registration = yield* preparePairingRegistration({
         host: "remote.example.test",
@@ -605,13 +613,48 @@ describe("connection onboarding", () => {
                 ManagedRelay.ManagedRelayDpopSigner,
                 ManagedRelay.ManagedRelayDpopSigner.of({
                   thumbprint: Effect.succeed("device-key"),
-                  createProof: (proof) => Effect.succeed(`proof:${proof.url}`),
+                  isDurableSupported: () => durable !== false,
+                  createProof: (proof) =>
+                    durable === false
+                      ? Effect.die("Cannot sign here")
+                      : Effect.succeed(`proof:${proof.url}`),
                 }),
               )
             : Layer.empty,
         ),
       ),
     ),
+  );
+
+  it.effect.each(["signing failed", "host returned a bearer"] as const)(
+    "refuses to save a non-renewable pairing when %s",
+    (failure) =>
+      Effect.gen(function* () {
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const error = yield* preparePairingRegistration(PAIRING_INPUT).pipe(
+          Effect.provide(
+            layerPairingOnboarding({ accessTokenRenewal: true, ignoreProof: true }, calls),
+          ),
+          Effect.provideService(ManagedRelay.ManagedRelayDpopSigner, {
+            thumbprint: Effect.succeed("device-key"),
+            createProof: ({ method, url }) =>
+              failure === "signing failed"
+                ? Effect.fail(
+                    new ManagedRelay.ManagedRelayDpopProofCreationError({
+                      method,
+                      url,
+                      cause: "keychain",
+                    }),
+                  )
+                : Effect.succeed("proof"),
+          }),
+          Effect.flip,
+        );
+        expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+        expect(calls.filter(({ url }) => url.endsWith("/oauth/token"))).toHaveLength(
+          failure === "signing failed" ? 0 : 1,
+        );
+      }),
   );
 
   it.effect("refuses to add a route that reaches a different machine, keeping the code", () =>

@@ -6,6 +6,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as HttpClient from "effect/http/HttpClient";
@@ -169,15 +170,19 @@ describe("DesktopLocalEnvironmentAuth", () => {
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  const tokenResponse = (request: HttpClientRequest.HttpClientRequest) =>
+  const tokenResponse = (
+    request: HttpClientRequest.HttpClientRequest,
+    token = "desktop-bearer-token",
+    ttl = 3600,
+  ) =>
     HttpClientResponse.fromWeb(
       request,
       new Response(
         JSON.stringify({
-          access_token: "desktop-bearer-token",
+          access_token: token,
           issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
           token_type: "Bearer",
-          expires_in: 3600,
+          expires_in: ttl,
           scope: "orchestration:read",
         }),
         { status: 200, headers: { "content-type": "application/json" } },
@@ -217,6 +222,79 @@ describe("DesktopLocalEnvironmentAuth", () => {
       );
       return { auth, requestCount };
     });
+
+  it.effect("refreshes before expiry and coalesces rejections only for the token that failed", () =>
+    Effect.gen(function* () {
+      let count = 0;
+      const layerHttpClient = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.sync(() => tokenResponse(request, `token-${++count}`, 60)),
+        ),
+      );
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+        Effect.provide(
+          DesktopLocalEnvironmentAuth.layer.pipe(
+            Layer.provide(Layer.mergeAll(layerPool, layerHttpClient, NodeCrypto.layerMac)),
+          ),
+        ),
+      );
+      assert.strictEqual(yield* auth.getBearerToken, "token-1");
+      yield* TestClock.adjust("29 seconds");
+      assert.strictEqual(yield* auth.getBearerToken, "token-1");
+      yield* TestClock.adjust("1 second");
+      assert.strictEqual(yield* auth.getBearerToken, "token-2");
+      yield* TestClock.adjust("61 seconds");
+      const rejected = yield* auth.getBearerToken;
+      assert.strictEqual(rejected, "token-3");
+      const refresh = auth.refreshBearerToken(rejected);
+      assert.deepStrictEqual(yield* Effect.all([refresh, refresh], { concurrency: "unbounded" }), [
+        "token-4",
+        "token-4",
+      ]);
+      assert.strictEqual(yield* refresh, "token-4");
+      assert.strictEqual(count, 4);
+    }),
+  );
+
+  it.effect("invalidates a fresh bearer when the primary URL or bootstrap secret changes", () =>
+    Effect.gen(function* () {
+      let count = 0;
+      let httpBaseUrl = config.httpBaseUrl;
+      let desktopBootstrapSecret = "first";
+      const backend = Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+        list: Effect.succeed([
+          {
+            id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+            waitForReady: () => Effect.succeed(true),
+            currentConfig: Effect.sync(() =>
+              Option.some({
+                ...config,
+                httpBaseUrl,
+                bootstrap: { ...config.bootstrap, desktopBootstrapSecret },
+              }),
+            ),
+          },
+        ]),
+      } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
+      const http = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => Effect.sync(() => tokenResponse(request, `token-${++count}`))),
+      );
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+        Effect.provide(
+          DesktopLocalEnvironmentAuth.layer.pipe(
+            Layer.provide(Layer.mergeAll(backend, http, NodeCrypto.layerMac)),
+          ),
+        ),
+      );
+      assert.strictEqual(yield* auth.getBearerToken, "token-1");
+      httpBaseUrl = new URL("http://127.0.0.1:4123");
+      assert.strictEqual(yield* auth.getBearerToken, "token-2");
+      desktopBootstrapSecret = "second";
+      assert.strictEqual(yield* auth.getBearerToken, "token-3");
+    }),
+  );
 
   it.effect("does not retry the exchange while the backend is not ready", () =>
     Effect.gen(function* () {

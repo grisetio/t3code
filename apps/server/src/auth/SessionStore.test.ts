@@ -201,6 +201,40 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 
+  it.effect("binding a bearer invalidates it and its unbound RPC tickets, not media tickets", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const bearer = yield* sessions.issue({
+        subject: "one-time-token",
+        method: "bearer-access-token",
+      });
+      const rpc = yield* sessions.issueWebSocketToken(bearer.sessionId, { audience: "rpc" });
+      const media = yield* sessions.issueWebSocketToken(bearer.sessionId, { audience: "media" });
+      const proofKeyThumbprint = "paired-key";
+      yield* sessions.renew(bearer.token, {
+        proofKeyThumbprint,
+        allowBearerUpgrade: true,
+        consumeProof: Effect.void,
+        ttl: Duration.hours(1),
+        renewalWindow: Duration.days(30),
+      });
+      expect((yield* Effect.flip(sessions.verify(bearer.token)))._tag).toBe(
+        "SessionTokenBindingMismatchError",
+      );
+      expect((yield* Effect.flip(sessions.verifyWebSocketToken(rpc.token)))._tag).toBe(
+        "SessionTokenBindingMismatchError",
+      );
+      expect((yield* sessions.verifyWebSocketToken(media.token)).audience).toBe("media");
+      const bound = yield* sessions.issueWebSocketToken(bearer.sessionId, {
+        audience: "rpc",
+        proofKeyThumbprint,
+      });
+      expect((yield* sessions.verifyWebSocketToken(bound.token)).proofKeyThumbprint).toBe(
+        proofKeyThumbprint,
+      );
+    }).pipe(Effect.provide(layerSessionStore())),
+  );
+
   it.effect("keeps a socket on a session renewed in place until its moved deadline", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;

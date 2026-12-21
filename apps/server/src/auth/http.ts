@@ -398,7 +398,7 @@ export const layer = HttpApiBuilder.group(
             if (requestedScopes === null || requestedScopes?.length === 0) {
               return yield* failEnvironmentInvalidRequest("invalid_scope");
             }
-            // Only renewable pairing-link exchanges record the proof; other bootstrap keys are not always trusted.
+            // The token endpoint accepts proofs without an access-token hash. Only eligible exchanges consume them.
             const proof =
               args.headers.dpop !== undefined
                 ? yield* checkRequestDpopProof({ request }).pipe(
