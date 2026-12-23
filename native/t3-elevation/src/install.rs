@@ -200,6 +200,7 @@ fn is_bracket_line(rule: &PamRule) -> bool {
     rule.kind == "auth"
         && tokens == ["default=die", "ignore=ignore", "success=done"]
         && is_t3_module(&rule.module)
+        && rule.args.is_empty()
 }
 
 /// The module path when the first auth rule is the Linux bracket line.
@@ -2204,6 +2205,13 @@ mod tests {
             linux_pam_ok(swapped).as_deref(),
             Some("/x/pam_t3_elevation.so")
         );
+        let nixos = "# Account management.\naccount required /nix/store/abc-pam/lib/security/pam_unix.so # unix (order 11000)\nauth [success=done ignore=ignore default=die] /nix/store/xyz-t3-elevation/lib/pam_t3_elevation.so # t3_elevation (order 10000)\n";
+        assert_eq!(
+            linux_pam_ok(nixos).as_deref(),
+            Some("/nix/store/xyz-t3-elevation/lib/pam_t3_elevation.so")
+        );
+        let gated = "auth [success=done ignore=ignore default=die] /x/pam_t3_elevation.so mode=gate\n";
+        assert_eq!(linux_pam_ok(gated), None);
         assert!(includes_service(FEDORA_SUDO_I, "sudo"));
         assert!(!includes_service(ARCH_SUDO_I, "sudo"));
         assert_eq!(insert_lines("", &["a".into()]), "a\n");

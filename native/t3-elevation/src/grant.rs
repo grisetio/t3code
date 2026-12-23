@@ -77,7 +77,12 @@ pub struct Shells {
 impl Shells {
     /// No shells when the list itself isn't root-safe.
     pub fn load(path: &Path, policy: &Policy, uid: u32, gids: &[u32]) -> Self {
-        let listed = rootsafe::check_path(path, policy, rootsafe::Kind::File)
+        #[cfg(target_os = "linux")]
+        let safe = rootsafe::check_path(path, policy, rootsafe::Kind::File)
+            .or_else(|_| rootsafe::check_store_backed_file(path, policy));
+        #[cfg(not(target_os = "linux"))]
+        let safe = rootsafe::check_path(path, policy, rootsafe::Kind::File);
+        let listed = safe
             .ok()
             .and_then(|()| rootsafe::read_limited(path, 64 * 1024).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -693,6 +698,22 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         assert!(!Shells::load(&list, &Policy::root(), uid, &[]).contains(Some("/bin/sh")));
         assert!(Shells::load(&list, &test_fs::policy(), uid, &[]).contains(Some("/bin/sh")));
+        #[cfg(target_os = "linux")]
+        {
+            // NixOS links /etc/shells into the sticky 1775 /nix/store.
+            let store = root.join("nix-store");
+            test_fs::create_dirs(&store);
+            let target = store.join("etc-shells");
+            test_fs::write(&target, "/bin/sh\n");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+            let linked = root.join("shells-link");
+            std::os::unix::fs::symlink(&target, &linked).unwrap();
+            assert!(Shells::load(&linked, &test_fs::policy(), uid, &[]).contains(Some("/bin/sh")));
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            assert!(!Shells::load(&linked, &test_fs::policy(), uid, &[]).contains(Some("/bin/sh")));
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -730,10 +751,7 @@ mod tests {
             )
             .unwrap(),
         ];
-        let leader = std::process::Command::new("/bin/sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
+        let leader = test_fs::spawn_sleeper();
         let pid = leader.id() as i32;
         let anchor = Anchor {
             session: pid,

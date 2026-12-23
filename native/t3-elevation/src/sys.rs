@@ -457,10 +457,7 @@ mod tests {
 
     #[test]
     fn leader_facts_change_with_the_process() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::test_fs::spawn_sleeper();
         let pid = child.id() as i32;
         let facts = leader_facts(pid).unwrap();
         let _ = child.kill();
