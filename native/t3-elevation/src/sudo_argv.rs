@@ -1237,6 +1237,8 @@ pub fn system_copy(name: &str, resolved: &str, context: &Context) -> Option<Stri
         .flat_map(|path| path.split(':'))
         .collect();
     dirs.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+    #[cfg(target_os = "linux")]
+    dirs.push("/run/current-system/sw/bin");
     let current = std::fs::canonicalize(resolved).ok();
     dirs.into_iter()
         .filter(|dir| dir.starts_with('/'))
@@ -1373,7 +1375,7 @@ mod tests {
             cwd: dir,
             caller_shell: Some("/bin/zsh"),
             target_shell: Some("/bin/bash"),
-            search: Search::caller("/usr/bin:/bin"),
+            search: Search::caller(&crate::test_fs::system_path()),
             shells,
         }
     }
@@ -1518,7 +1520,8 @@ mod tests {
         let sudo = argv(&["sudo", "true"]);
         let describe_true = |ctx: &Context| describe(&sudo, &parse(&sudo), ctx).command;
 
-        ctx.search.env_paths = Some(vec!["bin:/usr/bin:/bin".into()]);
+        let sys_path = crate::test_fs::system_path();
+        ctx.search.env_paths = Some(vec![format!("bin:{sys_path}")]);
         ctx.search.flavors = &[Flavor::Classic, Flavor::Rs];
         let command = describe_true(&ctx);
         assert_eq!(command.resolved_path, None);
@@ -1529,23 +1532,23 @@ mod tests {
         );
 
         // Classic reads the last PATH, sudo-rs the first.
-        ctx.search.env_paths = Some(vec!["/nonexistent".into(), "/usr/bin:/bin".into()]);
+        ctx.search.env_paths = Some(vec!["/nonexistent".into(), sys_path.clone()]);
         ctx.search.flavors = &[Flavor::Classic];
         assert!(describe_true(&ctx).resolved_path.is_some());
         ctx.search.flavors = &[Flavor::Classic, Flavor::Rs];
         assert_eq!(describe_true(&ctx).resolved_path, None);
 
-        ctx.search.secure_path = vec![Some("/usr/bin:/bin".into())];
+        ctx.search.secure_path = vec![Some(sys_path.clone())];
         assert!(
             describe_true(&ctx).resolved_path.is_some(),
             "secure_path wins"
         );
-        ctx.search.secure_path = vec![Some("/usr/bin".into()), Some("/nonexistent".into())];
+        ctx.search.secure_path = vec![Some(sys_path.clone()), Some("/nonexistent".into())];
         assert_eq!(describe_true(&ctx).resolved_path, None);
         ctx.search.secure_path = vec![None];
         ctx.search.env_paths = None;
         assert_eq!(describe_true(&ctx).resolved_path, None);
-        ctx.search.env_paths = Some(vec!["/usr/bin:/bin".into()]);
+        ctx.search.env_paths = Some(vec![sys_path]);
         ctx.search.chroot = true;
         assert_eq!(describe_true(&ctx).resolved_path, None);
         std::fs::remove_dir_all(&tmp).unwrap();

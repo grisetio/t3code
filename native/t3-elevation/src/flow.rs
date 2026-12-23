@@ -893,7 +893,7 @@ mod tests {
                 pam_user: Some(self.user.clone()),
                 cwd: Some(self.dir.as_os_str().as_encoded_bytes().to_vec()),
                 env_shell: None,
-                env_paths: vec![b"/usr/bin:/bin".to_vec()],
+                env_paths: vec![test_fs::system_path().into_bytes()],
                 env: vec![("PYTHONPATH".into(), "/home/me/lib".into())],
             }
         }
@@ -1464,10 +1464,7 @@ mod tests {
 
     impl Leader {
         fn spawn() -> Self {
-            let child = std::process::Command::new("/bin/sleep")
-                .arg("60")
-                .spawn()
-                .unwrap();
+            let child = test_fs::spawn_sleeper();
             let pid = child.id() as i32;
             let anchor = Anchor {
                 session: pid,

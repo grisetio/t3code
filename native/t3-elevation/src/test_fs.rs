@@ -73,3 +73,22 @@ pub fn write(path: &Path, contents: impl AsRef<[u8]>) {
     std::fs::write(path, contents).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
+
+/// A live child process that stays alive until killed, without relying on
+/// `/bin/sleep` (which doesn't exist on NixOS).
+pub fn spawn_sleeper() -> std::process::Child {
+    std::process::Command::new("/bin/sh")
+        .args(["-c", "read _"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// System binary search path covering both FHS hosts and NixOS.
+pub fn system_path() -> String {
+    if Path::new("/run/current-system/sw/bin").is_dir() {
+        "/usr/bin:/bin:/run/current-system/sw/bin".into()
+    } else {
+        "/usr/bin:/bin".into()
+    }
+}

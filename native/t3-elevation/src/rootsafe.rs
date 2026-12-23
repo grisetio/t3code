@@ -88,6 +88,44 @@ pub fn check_path(path: &Path, policy: &Policy, kind: Kind) -> Result<(), Unsafe
     }
 }
 
+/// Like `check_path(..., Kind::File)`, except canonical ancestor directories
+/// may be group-writable when sticky and not world-writable (NixOS's
+/// `/nix/store`, mode 1775 `root:nixbld`, where only root can replace a
+/// root-owned entry). Used narrowly for Linux `/etc/shells`.
+#[cfg(any(target_os = "linux", test))]
+pub fn check_store_backed_file(path: &Path, policy: &Policy) -> Result<(), Unsafe> {
+    if !path.is_absolute() {
+        return Err(Unsafe::WrongType);
+    }
+    check_components(path, policy)?;
+    let canonical = std::fs::canonicalize(path).map_err(|_| Unsafe::Missing)?;
+    let target = std::fs::symlink_metadata(&canonical).map_err(|_| Unsafe::Unreadable)?;
+    if !target.file_type().is_file() {
+        return Err(Unsafe::WrongType);
+    }
+    check_meta(&target, policy)?;
+    let parent = canonical.parent().ok_or(Unsafe::WrongType)?;
+    let mut prefix = PathBuf::new();
+    for component in parent.components() {
+        prefix.push(component);
+        let meta = std::fs::symlink_metadata(&prefix).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Unsafe::Missing,
+            _ => Unsafe::Unreadable,
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(Unsafe::WrongType);
+        }
+        if !policy.owners.contains(&meta.uid()) {
+            return Err(Unsafe::NotOwned);
+        }
+        let mode = meta.mode();
+        if mode & 0o002 != 0 || (mode & 0o020 != 0 && mode & 0o1000 == 0) {
+            return Err(Unsafe::Writable);
+        }
+    }
+    Ok(())
+}
+
 /// For entries of an already-checked directory: a regular file, not a symlink.
 pub fn check_leaf(path: &Path, policy: &Policy, kind: Kind) -> Result<(), Unsafe> {
     let meta = std::fs::symlink_metadata(path).map_err(|_| Unsafe::Missing)?;
@@ -136,4 +174,58 @@ pub fn check_socket(path: &Path, uid: u32) -> Result<(), Unsafe> {
         return Err(Unsafe::Writable);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    #[test]
+    fn store_backed_file_allows_sticky_group_writable_ancestors_only() {
+        let root = test_fs::private_dir();
+        let store = root.join("store");
+        test_fs::create_dirs(&store);
+        let target = store.join("etc-shells");
+        test_fs::write(&target, "/bin/sh\n");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let link = root.join("shells");
+        symlink(&target, &link).unwrap();
+        let policy = test_fs::policy();
+
+        // /nix/store layout: sticky + group-writable (1775), regular 0444 file.
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        assert_eq!(check_path(&link, &policy, Kind::File), Err(Unsafe::Writable));
+        assert_eq!(check_store_backed_file(&link, &policy), Ok(()));
+
+        // Non-sticky group-writable dir (0775) is rejected.
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(check_store_backed_file(&link, &policy), Err(Unsafe::Writable));
+
+        // World-writable sticky dir like /tmp (1777) is rejected.
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(check_store_backed_file(&link, &policy), Err(Unsafe::Writable));
+
+        // Group-writable target file inside a sticky dir is rejected.
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(check_store_backed_file(&link, &policy), Err(Unsafe::Writable));
+
+        // Relative paths and non-owner policies are rejected.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(
+            check_store_backed_file(Path::new("etc/shells"), &policy),
+            Err(Unsafe::WrongType)
+        );
+        if unsafe { libc::getuid() } != 0 {
+            assert_eq!(
+                check_store_backed_file(&link, &Policy::root()),
+                Err(Unsafe::NotOwned)
+            );
+        }
+
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

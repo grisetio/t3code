@@ -225,7 +225,7 @@ mod tests {
         let tool = dir.join("ls");
         std::fs::write(&tool, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let path = format!("{}:{}", dir.display(), crate::test_fs::system_path());
         let hint = declined("/", &path, &["sudo", "ls"]);
         std::fs::remove_dir_all(&dir).unwrap();
         let hint = hint.unwrap();
@@ -247,14 +247,15 @@ mod tests {
             std::fs::write(&tool, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let path = format!("{}:/usr/bin:/bin", dir.display());
+        let path = format!("{}:{}", dir.display(), crate::test_fs::system_path());
         let with_copy = declined("/", &path, &["sudo", "ls"]);
         let without = declined("/", &path, &["sudo", "t3-no-system-copy"]);
         std::fs::remove_dir_all(&dir).unwrap();
         let hint = with_copy.unwrap();
         assert!(
             hint.contains("Use the system copy: `sudo /bin/ls …`")
-                || hint.contains("`sudo /usr/bin/ls …`"),
+                || hint.contains("`sudo /usr/bin/ls …`")
+                || hint.contains("`sudo /run/current-system/sw/bin/ls …`"),
             "{hint}"
         );
         assert_eq!(without, None);
