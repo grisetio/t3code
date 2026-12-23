@@ -208,6 +208,7 @@ const layout = Effect.fn("test.layout")(function* (input: {
     await NodeFSP.writeFile(
       NodePath.join(paths.etcDir, "users", "me.toml"),
       `version = 1\nenabled = true\nsocket = ${JSON.stringify(socketPath)} # this server\n`,
+      { mode: 0o644 },
     );
     await NodeFSP.writeFile(
       NodePath.join(paths.etcDir, "keys", "me", `${enrolled.keyId}.json`),
@@ -361,6 +362,55 @@ describe("staticChecks", () => {
       ]);
       expect(result.keys.map((key) => key.keyId)).toEqual([enrolled.keyId]);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "passes a NixOS Linux-PAM stack with trailing comments and store path, and rejects misplaced/extra args",
+    () =>
+      Effect.gen(function* () {
+        const { paths, socketPath } = yield* layout({
+          platform: "linux",
+          pam: {
+            sudo: "# Account management.\naccount required /nix/store/abc-pam/lib/security/pam_unix.so # unix (order 11000)\nauth [success=done ignore=ignore default=die] MODULE # t3_elevation (order 10000)\nauth sufficient /nix/store/abc-pam/lib/security/pam_unix.so # unix (order 11700)\n",
+            "sudo-i": "auth include sudo # inherited from sudo\n",
+          },
+          protocol: 1,
+        });
+        const ok = yield* staticChecks(paths, { user: "me", socketPath });
+        expect(okIds(ok.checks)).toEqual([
+          "pam:sudo:ok",
+          "module:ok",
+          "config:ok",
+          "keys:ok",
+          "devices:ok",
+        ]);
+
+        const sudoPath = NodePath.join(paths.pamDir, "sudo");
+        const modulePath = NodePath.join(NodePath.dirname(paths.helperPath), "pam_t3_elevation.so");
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            sudoPath,
+            `@include common-auth\nauth [success=done ignore=ignore default=die] ${modulePath}\n`,
+          ),
+        );
+        const afterInclude = yield* staticChecks(paths, { user: "me", socketPath });
+        expect(afterInclude.checks.find((check) => check.id === "pam:sudo")).toMatchObject({
+          ok: false,
+          path: sudoPath,
+        });
+
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            sudoPath,
+            `auth [success=done ignore=ignore default=die] ${modulePath} mode=gate\n`,
+          ),
+        );
+        const withGateArg = yield* staticChecks(paths, { user: "me", socketPath });
+        expect(withGateArg.checks.find((check) => check.id === "pam:sudo")).toMatchObject({
+          ok: false,
+          path: sudoPath,
+        });
+      }).pipe(Effect.scoped),
   );
 
   it.effect("names what is wrong without naming a tool", () =>

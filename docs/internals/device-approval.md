@@ -274,9 +274,14 @@ vectors). `install --key -` reads the object without the marker.
 
 ## Socket protocol
 
-- Unix stream socket at `<T3 stateDir>/elevation.sock`, mode 0600 (0660 when
-  latchd runs under another uid, see [Capability approvals](#capability-approvals)),
-  path at most 100 bytes. One connection per sudo invocation.
+- Unix stream socket at `T3_ELEVATION_SOCKET` when set, else
+  `<T3 stateDir>/elevation.sock`, mode 0600 (0660 when latchd runs under
+  another uid, see [Capability approvals](#capability-approvals)), path at most
+  100 bytes. The socket directory must be owned by the server's uid and not
+  group- or world-writable (`2750 <user>:<latch-group>` lets a `ProtectHome=true`
+  latchd reach it outside `0700` `$HOME`), and must stay separate from
+  `/run/t3-elevation` (which is root-owned `0700` for session grants). One
+  connection per sudo invocation.
 - NDJSON: one UTF-8 JSON object per `\n`-terminated line, at most 262144 bytes
   per line. Every message has a `type`. Unknown fields are ignored. An unknown
   `type`, an over-long line, or invalid JSON ends the connection.

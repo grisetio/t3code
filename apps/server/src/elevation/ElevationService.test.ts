@@ -242,11 +242,12 @@ const makeFixture = Effect.fn("test.makeFixture")(function* (options?: {
   const socketPath = NodePath.join(dir, "elevation.sock");
   const etcDir = NodePath.join(dir, "etc");
   yield* Effect.promise(async () => {
-    await NodeFSP.mkdir(NodePath.join(etcDir, "users"), { recursive: true });
-    await NodeFSP.mkdir(NodePath.join(etcDir, "keys", "me"), { recursive: true });
+    await NodeFSP.mkdir(NodePath.join(etcDir, "users"), { recursive: true, mode: 0o755 });
+    await NodeFSP.mkdir(NodePath.join(etcDir, "keys", "me"), { recursive: true, mode: 0o755 });
     await NodeFSP.writeFile(
       NodePath.join(etcDir, "users", "me.toml"),
       `version = 1\nenabled = true\nsocket = ${JSON.stringify(socketPath)}\n`,
+      { mode: 0o644 },
     );
     await NodeFSP.writeFile(
       NodePath.join(etcDir, "keys", "me", `${enrolledKeyId}.json`),
@@ -259,6 +260,7 @@ const makeFixture = Effect.fn("test.makeFixture")(function* (options?: {
         securityLevel: "strongbox",
         enrolledAt: "2026-10-30T12:00:00Z",
       }),
+      { mode: 0o644 },
     );
     // sudo strips its options and runs the command; the log shows what it got.
     // With a `touch-id` file PAM approves without asking for the password, and
@@ -1751,6 +1753,294 @@ describe("elevationAttestation", () => {
       "dev",
     );
   });
+});
+
+describe("elevationSocketPath", () => {
+  it("uses T3_ELEVATION_SOCKET when set and falls back to stateDir/elevation.sock", () => {
+    assert.strictEqual(
+      ElevationService.elevationSocketPath({
+        env: { T3_ELEVATION_SOCKET: " /run/t3-code/elevation.sock " },
+        stateDir: "/home/kgriset/.t3/userdata",
+      }),
+      "/run/t3-code/elevation.sock",
+    );
+    assert.strictEqual(
+      ElevationService.elevationSocketPath({
+        env: { T3_ELEVATION_SOCKET: "  " },
+        stateDir: "/home/kgriset/.t3/userdata",
+      }),
+      "/home/kgriset/.t3/userdata/elevation.sock",
+    );
+    assert.strictEqual(
+      ElevationService.elevationSocketPath({ env: {}, stateDir: "/home/kgriset/.t3/userdata" }),
+      "/home/kgriset/.t3/userdata/elevation.sock",
+    );
+  });
+
+  it("rejects non-absolute, unsafe, or over-long socket paths", () => {
+    assert.isNull(ElevationService.elevationSocketPathError("/run/t3-code/elevation.sock"));
+    assert.isNotNull(ElevationService.elevationSocketPathError("relative/elevation.sock"));
+    assert.isNotNull(ElevationService.elevationSocketPathError('/run/t3-"code"/elevation.sock'));
+    assert.isNotNull(ElevationService.elevationSocketPathError("/run/t3\n/elevation.sock"));
+    assert.isNotNull(ElevationService.elevationSocketPathError("/run/t3\\code/elevation.sock"));
+    assert.isNotNull(ElevationService.elevationSocketPathError(`/${"a".repeat(100)}`));
+  });
+});
+
+describe("ElevationService socket override and Linux external setup", () => {
+  const makeStandaloneService = (input: {
+    readonly dir: string;
+    readonly socketPath: string;
+    readonly stateDir?: string;
+    readonly platform?: NodeJS.Platform;
+    readonly helperPath?: string;
+  }) =>
+    ElevationService.make({
+      user: "me",
+      socketPath: input.socketPath,
+      hostPaths: {
+        etcDir: NodePath.join(input.dir, "etc"),
+        pamDir: NodePath.join(input.dir, "pam.d"),
+        helperPath: input.helperPath ?? installedHelper(input.dir),
+        helperRoot: input.dir,
+        rootUid: NodeOS.userInfo().uid,
+        platform: input.platform ?? "linux",
+      },
+      helperOverride: null,
+      bundledHelperPath: null,
+      sudoPath: "/usr/bin/sudo",
+      attestation: "release",
+      devicesStatePath: NodePath.join(input.stateDir ?? input.dir, "elevation-devices.json"),
+      server: () => server,
+      trustedPeerUid: 0,
+      capabilityPeerUids: null,
+      peerUid: () => 0,
+      peerCredentialsSupported: () => true,
+      plausiblePeer: () => true,
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, input.platform ?? "linux"),
+      Effect.provideService(ProviderProcesses, { register: () => () => {}, list: () => [] }),
+    );
+
+  it.effect(
+    "refuses to steal a live shared override socket and reclaims a confirmed stale one",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp("/tmp/t3-elev-sock-")),
+          (directory) =>
+            Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
+        );
+        const runtimeDir = NodePath.join(dir, "run");
+        const stateA = NodePath.join(dir, "state-a");
+        const stateB = NodePath.join(dir, "state-b");
+        const socketPath = NodePath.join(runtimeDir, "elevation.sock");
+        yield* Effect.promise(async () => {
+          for (const sub of [runtimeDir, stateA, stateB, "etc/users", "etc/keys/me", "pam.d"]) {
+            await NodeFSP.mkdir(NodePath.isAbsolute(sub) ? sub : NodePath.join(dir, sub), {
+              recursive: true,
+              mode: 0o755,
+            });
+          }
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "etc", "users", "me.toml"),
+            `version = 1\nenabled = true\nsocket = ${JSON.stringify(socketPath)}\n`,
+            { mode: 0o644 },
+          );
+        });
+
+        const first = yield* makeStandaloneService({ dir, socketPath, stateDir: stateA });
+        const second = yield* makeStandaloneService({ dir, socketPath, stateDir: stateB });
+        assert.isTrue((yield* first.status).ownsApprovals);
+        // Second server sharing the override must not unlink the live listener.
+        assert.isFalse((yield* second.status).ownsApprovals);
+        // First server's socket is still live and accepts a connection.
+        const module = yield* connectModule(socketPath);
+        yield* module.send({ ...hello([]), argv: ["sudo", "id"] });
+        assert.deepStrictEqual(yield* module.receive, {
+          type: "hello_reply",
+          v: 1,
+          decision: "not_mine",
+        });
+
+        // Leave a genuinely stale socket behind via a killed child process, then confirm reclaim.
+        const staleSocket = NodePath.join(runtimeDir, "stale.sock");
+        yield* Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              let ready = false;
+              const child = NodeChildProcess.spawn(
+                process.execPath,
+                [
+                  "-e",
+                  `const net = require("node:net"); net.createServer().listen(${JSON.stringify(staleSocket)}, () => console.log("ready"));`,
+                ],
+                { stdio: ["ignore", "pipe", "pipe"] },
+              );
+              child.stdout.once("data", () => {
+                ready = true;
+                child.kill("SIGKILL");
+              });
+              child.once("error", reject);
+              child.once("exit", () =>
+                ready
+                  ? resolve()
+                  : reject(new Error("Stale-socket helper exited before binding the socket")),
+              );
+            }),
+        );
+        assert.isTrue(NodeFS.lstatSync(staleSocket).isSocket());
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            NodePath.join(dir, "etc", "users", "me.toml"),
+            `version = 1\nenabled = true\nsocket = ${JSON.stringify(staleSocket)}\n`,
+            { mode: 0o644 },
+          ),
+        );
+        const reclaimer = yield* makeStandaloneService({
+          dir,
+          socketPath: staleSocket,
+          stateDir: stateB,
+        });
+        assert.isTrue((yield* reclaimer.status).ownsApprovals);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "detects helperless NixOS Linux setup outside T3, stays dormant without config, and rejects untrusted config",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp("/tmp/t3-elev-linux-")),
+          (directory) =>
+            Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
+        );
+        const runtimeDir = NodePath.join(dir, "run");
+        const stateDir = NodePath.join(dir, "state");
+        const socketPath = NodePath.join(runtimeDir, "elevation.sock");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(runtimeDir, { recursive: true, mode: 0o750 });
+          await NodeFSP.mkdir(stateDir, { recursive: true, mode: 0o700 });
+          await NodeFSP.mkdir(NodePath.join(dir, "pam.d"), { recursive: true, mode: 0o755 });
+        });
+
+        // Dormant Linux server without /etc/t3-elevation.
+        const service = yield* makeStandaloneService({ dir, socketPath, stateDir });
+        const dormant = yield* service.status;
+        assert.isTrue(dormant.supported);
+        assert.isFalse(dormant.ownsApprovals);
+        assert.isFalse(dormant.ready);
+        assert.isFalse(dormant.setupOutsideT3);
+        assert.isFalse(NodeFS.existsSync(socketPath));
+
+        // Configure Linux PAM + /etc/t3-elevation outside T3 without a helper binary.
+        const modulePath = NodePath.join(dir, "pam_t3_elevation.so");
+        const configFile = NodePath.join(dir, "etc", "users", "me.toml");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(dir, "etc", "users"), {
+            recursive: true,
+            mode: 0o755,
+          });
+          await NodeFSP.mkdir(NodePath.join(dir, "etc", "keys", "me"), {
+            recursive: true,
+            mode: 0o755,
+          });
+          await NodeFSP.writeFile(modulePath, "ELF\0t3-elevation-module protocol=1\0");
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "pam.d", "sudo"),
+            `auth [success=done ignore=ignore default=die] ${modulePath} # t3_elevation (order 10000)\n`,
+          );
+          await NodeFSP.writeFile(
+            configFile,
+            `version = 1\nenabled = true\nsocket = ${JSON.stringify(socketPath)}\n`,
+            { mode: 0o644 },
+          );
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "etc", "keys", "me", `${enrolledKeyId}.json`),
+            JSON.stringify({
+              version: 1,
+              keyId: enrolledKeyId,
+              alg: "es256",
+              publicKey: vectorsJson.keys.enrolled.spkiDer,
+              label: "Pixel",
+              securityLevel: "strongbox",
+              enrolledAt: "2026-10-30T12:00:00Z",
+            }),
+            { mode: 0o644 },
+          );
+        });
+
+        const active = yield* service.status;
+        assert.isTrue(active.ownsApprovals);
+        assert.isTrue(active.ready);
+        assert.isTrue(active.setupOutsideT3);
+        assert.isFalse(active.installedByT3);
+
+        // An untrusted (world-writable) config must stop the listener.
+        yield* Effect.promise(() => NodeFSP.chmod(configFile, 0o666));
+        const untrusted = yield* service.status;
+        assert.isFalse(untrusted.ownsApprovals);
+        assert.isFalse(untrusted.ready);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "writes terminal-command install key files in stateDir, not the override socket dir",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.acquireRelease(
+          Effect.promise(() => NodeFSP.mkdtemp("/tmp/t3-elev-keydir-")),
+          (directory) =>
+            Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
+        );
+        const runtimeDir = NodePath.join(dir, "run");
+        const stateDir = NodePath.join(dir, "state");
+        const helper = NodePath.join(dir, "helper");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(runtimeDir, { recursive: true, mode: 0o750 });
+          await NodeFSP.mkdir(stateDir, { recursive: true, mode: 0o700 });
+          await writeScript(helper, `echo '{"ok":true}'`);
+        });
+        const service = yield* ElevationService.make({
+          user: "me",
+          socketPath: NodePath.join(runtimeDir, "elevation.sock"),
+          hostPaths: {
+            etcDir: NodePath.join(dir, "etc"),
+            pamDir: NodePath.join(dir, "pam.d"),
+            helperPath: installedHelper(dir),
+            helperRoot: dir,
+            rootUid: NodeOS.userInfo().uid,
+            platform: "linux",
+          },
+          helperOverride: helper,
+          bundledHelperPath: null,
+          sudoPath: "/usr/bin/sudo",
+          attestation: "release",
+          devicesStatePath: NodePath.join(stateDir, "elevation-devices.json"),
+          server: () => server,
+          trustedPeerUid: 0,
+          capabilityPeerUids: null,
+          peerUid: () => 0,
+          peerCredentialsSupported: () => true,
+          plausiblePeer: () => true,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(ProviderProcesses, { register: () => () => {}, list: () => [] }),
+        );
+        const result = yield* service.install({
+          password: null,
+          device: { label: "MacBook Pro", publicKey: vectorsJson.keys.enrolled.spkiDer },
+        });
+        if (result.type !== "terminal_command") {
+          assert.fail(`expected terminal_command, got ${result.type}`);
+        }
+        assert.include(result.command, stateDir);
+        assert.strictEqual(NodeFS.readdirSync(runtimeDir).length, 0);
+        assert.isTrue(
+          NodeFS.readdirSync(stateDir).some((name) => name.startsWith("elevation-install-")),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
 });
 
 describe("elevationKeyUser", () => {
