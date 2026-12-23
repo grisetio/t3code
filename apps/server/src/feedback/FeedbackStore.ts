@@ -1,12 +1,18 @@
 // Stores agent feedback reports and shows the cards of requested ones. A card is answered from
 // what it recorded, so it stays answerable after its turn ends and after a restart.
+// Recorded outcomes share the table under their own source; every report query names the report
+// sources, so an outcome never lists as a report or uses up a limit.
 import {
+  AGENT_OUTCOME_TEXT_MAX_CODE_POINTS,
   type AgentFeedbackAnswerInput,
   type AgentFeedbackMode,
   type AgentFeedbackPreview,
   type AgentFeedbackRequestStatus,
   AgentFeedbackRequestError,
   type AgentFeedbackTrace,
+  AgentOutcomeRecordError,
+  type AgentOutcomeRecordInput,
+  type AgentOutcomeRecordResult,
   CommandId,
   type NodeId,
   type RunId,
@@ -38,6 +44,7 @@ import {
   FeedbackTrace,
   type FeedbackSource,
 } from "./FeedbackReport.ts";
+import { scrubFeedback } from "./scrubFeedback.ts";
 
 const CARD_PREFIX = "turn-item:feedback-request:";
 
@@ -80,6 +87,13 @@ export class FeedbackStore extends Context.Service<
     readonly answer: (
       input: AgentFeedbackAnswerInput,
     ) => Effect.Effect<void, AgentFeedbackRequestError>;
+    /**
+     * Stores what the user picked in a run, replacing what that run recorded for the same workflow.
+     * It never leaves this machine, so it works while agent feedback is off.
+     */
+    readonly recordOutcome: (
+      input: AgentOutcomeRecordInput,
+    ) => Effect.Effect<AgentOutcomeRecordResult, AgentOutcomeRecordError>;
   }
 >()("t3/feedback/FeedbackStore") {}
 
@@ -137,13 +151,13 @@ const make = Effect.gen(function* () {
     if (runId !== null) {
       const [row] = yield* sql<{ readonly count: number }>`
         SELECT COUNT(*) AS count FROM agent_feedback
-        WHERE run_id = ${runId} AND user_requested = 0`;
+        WHERE run_id = ${runId} AND user_requested = 0 AND source IN ('mcp', 'cli')`;
       return (row?.count ?? 0) >= MAX_REPORTS_PER_TURN ? ("turn" as const) : undefined;
     }
     const since = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { hours: 1 }));
     const [row] = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM agent_feedback
-      WHERE run_id IS NULL AND created_at > ${since}`;
+      WHERE run_id IS NULL AND created_at > ${since} AND source IN ('mcp', 'cli')`;
     return (row?.count ?? 0) >= MAX_REPORTS_OUTSIDE_TURNS_PER_HOUR ? ("hour" as const) : undefined;
   });
 
@@ -159,6 +173,7 @@ const make = Effect.gen(function* () {
       SELECT 1 AS found FROM agent_feedback
       WHERE subject = ${subject} AND error_code IS ${errorCode}
         AND user_requested = 0 AND sent = 1 AND created_at > ${since}
+        AND source IN ('mcp', 'cli')
       LIMIT 1`;
     return row !== undefined;
   });
@@ -396,7 +411,55 @@ const make = Effect.gen(function* () {
       );
   });
 
-  return FeedbackStore.of({ store, showCard, answer });
+  const recordOutcome = Effect.fn("FeedbackStore.recordOutcome")(function* ({
+    threadId,
+    runId,
+    workflow,
+    options,
+    picked,
+  }: AgentOutcomeRecordInput) {
+    yield* Effect.annotateCurrentSpan({
+      "orchestration_v2.thread_id": threadId,
+      "agent_outcome.workflow": workflow,
+    });
+    const { runs } = yield* threads
+      .getThreadRecords(
+        threadId,
+        ["runs"],
+        runId === undefined
+          ? { runStatuses: [], includeLatestExecutedRun: true }
+          : { runIds: [runId] },
+      )
+      .pipe(
+        Effect.mapError((cause) => new AgentOutcomeRecordError({ reason: "load_failed", cause })),
+      );
+    // A fork lists the runs it inherited; an outcome belongs to the thread that ran them.
+    const run = runs.find((candidate) => candidate.threadId === threadId);
+    if (run === undefined) return yield* new AgentOutcomeRecordError({ reason: "run_not_found" });
+    const id = `outcome:${workflow}:${threadId}:${run.id}`;
+    yield* sql`
+      INSERT INTO agent_feedback ${sql.insert({
+        id,
+        thread_id: threadId,
+        run_id: run.id,
+        created_at: DateTime.formatIso(yield* DateTime.now),
+        kind: "other",
+        subject: `outcome:${workflow}`,
+        expected: scrubFeedback(options, [], AGENT_OUTCOME_TEXT_MAX_CODE_POINTS),
+        actual: scrubFeedback(picked, [], AGENT_OUTCOME_TEXT_MAX_CODE_POINTS),
+        workaround: "",
+        user_requested: 1,
+        trace: null,
+        source: "outcome",
+        sent: 0,
+      })}
+      ON CONFLICT (id) DO UPDATE SET expected = excluded.expected, actual = excluded.actual`.pipe(
+      Effect.mapError((cause) => new AgentOutcomeRecordError({ reason: "record_failed", cause })),
+    );
+    return { id, runId: run.id };
+  });
+
+  return FeedbackStore.of({ store, showCard, answer, recordOutcome });
 });
 
 export const layer = Layer.effect(FeedbackStore, make);

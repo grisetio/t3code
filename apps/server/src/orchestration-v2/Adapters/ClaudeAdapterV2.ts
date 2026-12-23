@@ -78,6 +78,8 @@ import {
   type SDKAPIRetryMessage,
   type SDKMessage,
   type SDKRateLimitInfo,
+  type SDKModelRefusalFallbackMessage,
+  type SDKModelRefusalNoFallbackMessage,
   type SDKResultMessage,
   type SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -135,6 +137,7 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2WireTelemetry,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2UserInputQuestion,
   type OrchestrationV2Subagent,
@@ -258,6 +261,10 @@ import {
   buildRuntimeInstructions,
   DeviceApprovalInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  hashT3Instructions,
+  sanitizeWireTelemetry,
+} from "@t3tools/provider-core/server/wireTelemetry";
 import {
   mcpToolPresentation,
   normalizeMcpText,
@@ -2833,7 +2840,7 @@ const subagentInstructions =
       },
     });
 
-export function makeClaudeQueryOptions(input: {
+function buildClaudeQuery(input: {
   readonly modelSelection: ModelSelection;
   readonly modelCatalog?: ClaudeModelCatalog;
   readonly nativeThreadId: string;
@@ -2870,7 +2877,7 @@ export function makeClaudeQueryOptions(input: {
   readonly deviceApproval?: boolean;
   /** A delegated child; top-level threads never get the child-only rule. */
   readonly subagent?: boolean;
-}): ClaudeAgentSdkQueryOptions {
+}): { readonly options: ClaudeAgentSdkQueryOptions; readonly t3Instructions: string } {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
     // claudeLaunchArgDirectories reads every --add-dir into additionalDirectories.
@@ -2972,6 +2979,24 @@ export function makeClaudeQueryOptions(input: {
     launchDisallowsAgent
       ? "none"
       : "claude";
+  const t3Instructions =
+    buildRuntimeInstructions({
+      harness: "Claude Code",
+      deviceApproval: input.deviceApproval,
+      agentFeedback,
+      runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
+    }) +
+    (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
+      ? ""
+      : t3CodeOrchestrationInstructions(
+          input.deviceApproval,
+          nativeSubagents,
+          input.subagent === true,
+        ) +
+        CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+        CLAUDE_SEND_TO_USER_INSTRUCTIONS +
+        (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
+        (deviceInstructions ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n` : ""));
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -3024,28 +3049,7 @@ export function makeClaudeQueryOptions(input: {
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
-      append: [
-        buildRuntimeInstructions({
-          harness: "Claude Code",
-          deviceApproval: input.deviceApproval,
-          agentFeedback,
-          runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
-        }) +
-          (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
-            ? ""
-            : t3CodeOrchestrationInstructions(
-                input.deviceApproval,
-                nativeSubagents,
-                input.subagent === true,
-              ) +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
-              CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-              (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
-              (deviceInstructions
-                ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                : "")),
-        ...launchAppendSystemPrompt,
-      ].join("\n\n"),
+      append: [t3Instructions, ...launchAppendSystemPrompt].join("\n\n"),
     },
     ...(deviceInstructions || browserInstructions || input.onStop !== undefined
       ? {
@@ -3085,8 +3089,15 @@ export function makeClaudeQueryOptions(input: {
   ];
   const withDirectories =
     additionalDirectories.length === 0 ? options : { ...options, additionalDirectories };
-  return input.cwd === null ? withDirectories : { ...withDirectories, cwd: input.cwd };
+  return {
+    options: input.cwd === null ? withDirectories : { ...withDirectories, cwd: input.cwd },
+    t3Instructions,
+  };
 }
+
+export const makeClaudeQueryOptions = (
+  input: Parameters<typeof buildClaudeQuery>[0],
+): ClaudeAgentSdkQueryOptions => buildClaudeQuery(input).options;
 
 /**
  * Checks the append launch arguments the way the Claude CLI would and reads the
@@ -6205,6 +6216,32 @@ interface ActiveClaudeTurnContext {
   heldResult: SDKResultMessage | undefined;
   // Claude can run another model than requested, such as when an organization disallows it.
   executedModel: string | undefined;
+  readonly t3InstructionsHash: string;
+  refusal: OrchestrationV2WireTelemetry["refusal"];
+}
+
+function recordClaudeRefusal(
+  context: Pick<ActiveClaudeTurnContext, "refusal">,
+  message: SDKModelRefusalFallbackMessage | SDKModelRefusalNoFallbackMessage,
+): void {
+  const refusal =
+    message.subtype === "model_refusal_fallback"
+      ? {
+          outcome: "fallback",
+          // Older CLIs omit the scope; the SDK says to read that as the session.
+          scope: message.scope ?? "session",
+          category: message.api_refusal_category,
+          fromModel: message.original_model,
+          toModel: message.fallback_model,
+        }
+      : {
+          outcome: "blocked",
+          category: message.api_refusal_category,
+          fromModel: message.original_model,
+        };
+  // A subagent's fallback must not hide that the thread's own model changed or was blocked.
+  if (refusal.scope === "local" && context.refusal && context.refusal.scope !== "local") return;
+  context.refusal = sanitizeWireTelemetry({ refusal })?.refusal;
 }
 
 interface ActiveClaudeProviderRetry {
@@ -6245,6 +6282,7 @@ const claudeQueryLeftNoSession = (query: ClaudeLiveQueryContext) =>
 interface ClaudeLiveQueryContext {
   // What the process was opened with; a background compaction runs its copy the same way.
   readonly options: ClaudeAgentSdkQueryOptions;
+  readonly t3InstructionsHash: string;
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   nativeThreadId: string;
   readonly settingsCwd: string | null;
@@ -7906,6 +7944,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               completedAt: null,
               tokenUsage,
               ...(context.executedModel === undefined ? {} : { model: context.executedModel }),
+              // Stored before the turn ends, so a crash does not lose the refusal.
+              wire: sanitizeWireTelemetry({ refusal: context.refusal }),
             },
           });
         });
@@ -8662,6 +8702,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           readonly context: ActiveClaudeTurnContext;
           readonly status: OrchestrationV2ProviderTurn["status"];
           readonly completedAt: DateTime.Utc | null;
+          readonly result?: SDKResultMessage | undefined;
         }): OrchestrationV2ProviderTurn => ({
           id: input.context.providerTurnId,
           providerThreadId: input.context.input.providerThread.id,
@@ -8679,6 +8720,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           ...(input.context.executedModel === undefined
             ? {}
             : { model: input.context.executedModel }),
+          wire: sanitizeWireTelemetry({
+            stopReason: input.result?.stop_reason,
+            refusal: input.context.refusal,
+            t3InstructionsHash: input.context.t3InstructionsHash,
+          }),
         });
 
         const buildToolCallArtifacts = (input: {
@@ -11463,6 +11509,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     context: input.context,
                     status: input.status,
                     completedAt: input.completedAt,
+                    result: input.result,
                   }),
                   ...(promptDropped ? { promptDropped: true as const } : {}),
                   turnTokenUsage: normalizeClaudeTurnTokenUsage(
@@ -13205,6 +13252,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
             context.compaction = null;
             return;
+          }
+
+          if (
+            message.type === "system" &&
+            (message.subtype === "model_refusal_fallback" ||
+              message.subtype === "model_refusal_no_fallback")
+          ) {
+            recordClaudeRefusal(context, message);
           }
 
           if (
@@ -15444,7 +15499,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : claudeSdkLaunchArgSettings(launchArgSettings),
             mcpOverrides.sdkSettings,
           );
-          const queryOptions = makeClaudeQueryOptions({
+          const { options: queryOptions, t3Instructions } = buildClaudeQuery({
             deviceApproval: deviceApproval.enabled(),
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
@@ -15559,6 +15614,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           autoCompactThresholds.delete(nativeThreadId);
           const context: ClaudeLiveQueryContext = {
             options: queryOptions,
+            t3InstructionsHash: hashT3Instructions(t3Instructions),
             queryPolicy,
             nativeThreadId,
             settingsCwd: turnInput.runtimePolicy.cwd,
@@ -16010,6 +16066,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               steerUuids: new Set(),
               heldResult: undefined,
               executedModel: undefined,
+              t3InstructionsHash: querySession.t3InstructionsHash,
+              refusal: undefined,
             };
             const attachTurn = Effect.gen(function* () {
               // Set before claiming: a query that exits after the claim finalizes this turn; one that exits before it fails the start.

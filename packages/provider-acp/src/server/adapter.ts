@@ -144,6 +144,7 @@ import {
   ACP_SESSION_MODE_OPTION_ID,
   flattenSelectChoices,
 } from "./sessionConfig.ts";
+import * as EffectAcpClient from "effect-acp/client";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
   t3AcpPromptWithInstructions,
@@ -154,6 +155,10 @@ import {
   buildRuntimeInstructions,
   DeviceApprovalInstructions,
 } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  hashT3Instructions,
+  sanitizeWireTelemetry,
+} from "@t3tools/provider-core/server/wireTelemetry";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -2207,6 +2212,9 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  /** The stop reason the agent sent, never one T3 filled in for it. */
+  stopReason: string | undefined;
+  readonly t3InstructionsHash: string | undefined;
   backgroundFinalizeGeneration: number;
   unsettledReplyVerifyGeneration: number;
   unsettledReplyVerifyFiber: Fiber.Fiber<void> | undefined;
@@ -7780,6 +7788,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ? undefined
             : stopReasonFailure(work.stopReason, work.error);
           if (failure !== undefined) yield* terminalizeOpenForegroundTools(context, "failed");
+          context.stopReason = work.stopReason ?? undefined;
           yield* finalizeTurn(
             context,
             failure !== undefined
@@ -10800,6 +10809,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   flavor.geminiPromptUsage,
                 ),
               }),
+          // ACP says only that the agent stopped, not which model refused or what answered instead,
+          // so a refusal or an exhausted quota stays a raw stop reason and never sets `refusal`.
+          wire: sanitizeWireTelemetry({
+            stopReason: context.stopReason,
+            t3InstructionsHash: context.t3InstructionsHash,
+          }),
         });
 
         const terminalizeOpenSubagents = Effect.fnUntraced(function* (
@@ -11807,6 +11822,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             prompt,
             instructionState: text === messageText ? undefined : instructionState,
             runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
+            // What the session holds, whether or not this prompt resent it. A slash command goes
+            // alone, so it reports none.
+            t3InstructionsHash: isNativeSlashCommand
+              ? undefined
+              : hashT3Instructions(
+                  `${t3AcpPromptWithInstructions({ prompt: "", state: instructionState })}\n\n${runtimeInstructions}`,
+                ),
             appContextEntries,
             compactionMarker,
           };
@@ -11920,6 +11942,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               Effect.suspend(() => {
                 if (flavor.reportsPerTurnPromptUsage === true && !context.finalized) {
                   context.promptUsage = addAcpUsage(context.promptUsage, result.usage);
+                }
+                // T3 synthesizes a stop reason on local cancel, compaction, or missing ACP v2 idle
+                // reason, and work-state agents report their stop reason on idle instead.
+                if (
+                  !followsAgentWorkState &&
+                  settle.compactSession === undefined &&
+                  !context.finalized &&
+                  !superseded() &&
+                  !EffectAcpClient.hasSyntheticStopReason(result)
+                ) {
+                  context.stopReason = result.stopReason;
                 }
                 return superseded()
                   ? Effect.void
@@ -12458,6 +12491,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              stopReason: undefined,
+              t3InstructionsHash: promptParts?.t3InstructionsHash,
               backgroundFinalizeGeneration: 0,
               unsettledReplyVerifyGeneration: 0,
               unsettledReplyVerifyFiber: undefined,

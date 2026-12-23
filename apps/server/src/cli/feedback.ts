@@ -1,16 +1,26 @@
+import {
+  AgentOutcomeRecordError,
+  AgentOutcomeRecordInput,
+  AuthOrchestrationOperateScope,
+  WS_METHODS,
+} from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as References from "effect/References";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 import { Command, Flag, GlobalFlag } from "effect/cli";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { readFeedbackReports } from "../feedback/FeedbackList.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 import {
@@ -26,11 +36,15 @@ import {
   projectLocationFlags,
   resolveCliAuthConfig,
 } from "./config.ts";
+import * as RunningServer from "./runningServer.ts";
 import {
   jsonFlag,
   printJson,
   reportThreadErrors,
+  ThreadServerNotRunningError,
+  ThreadServerUnreachableError,
   ThreadToolFailedError,
+  ThreadUsageError,
   withThreadTools,
 } from "./thread.ts";
 
@@ -120,6 +134,94 @@ const feedbackListCommand = Command.make("list", { ...authLocationFlags, json: j
   ),
 );
 
+const isOutcomeRecordError = Schema.is(AgentOutcomeRecordError);
+const decodeOutcome = Schema.decodeUnknownEffect(AgentOutcomeRecordInput);
+
+/** Records through the running server, which checks that the run is the thread's. */
+const recordOutcome = Effect.fn("cli.feedback.recordOutcome")(function* (
+  flags: CliAuthLocationFlags,
+  input: AgentOutcomeRecordInput,
+) {
+  const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+    quietLogs: true,
+  });
+  return yield* Effect.gen(function* () {
+    const running = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+    if (Option.isNone(running)) {
+      return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+    }
+    const { origin } = running.value;
+    return yield* RunningServer.serverRpcClient(origin, [AuthOrchestrationOperateScope]).pipe(
+      Effect.flatMap((client) => client[WS_METHODS.feedbackRecordOutcome](input)),
+      Effect.timeout(RunningServer.REQUEST_TIMEOUT),
+      Effect.mapError((cause) =>
+        isOutcomeRecordError(cause)
+          ? new ThreadUsageError({ detail: cause.message, cause })
+          : new ThreadServerUnreachableError({ origin, cause }),
+      ),
+      // A server that predates this method answers with a defect.
+      Effect.catchDefect((cause) =>
+        Effect.fail(
+          new ThreadUsageError({
+            detail: `The T3 Code server at ${origin} could not record the outcome. Update T3 Code, then retry.`,
+            cause,
+          }),
+        ),
+      ),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(EnvironmentAuth.layerRuntime.pipe(Layer.provide(ServerConfig.layer(config)))),
+    Effect.provideService(References.MinimumLogLevel, "Error"),
+  );
+});
+
+const feedbackOutcomeCommand = Command.make("outcome", {
+  ...projectLocationFlags,
+  thread: Flag.String("thread").pipe(
+    Flag.withDescription("The thread that ran the workflow. Defaults to the calling thread."),
+    Flag.optional,
+  ),
+  run: Flag.String("run").pipe(
+    Flag.withDescription("The run the choice belongs to. Defaults to the thread's latest run."),
+    Flag.optional,
+  ),
+  workflow: Flag.Literals("workflow", AgentOutcomeRecordInput.fields.workflow.literals).pipe(
+    Flag.withDescription("The workflow that offered the options."),
+  ),
+  options: Flag.String("options").pipe(
+    Flag.withDescription("A summary of the options that were offered."),
+  ),
+  picked: Flag.String("picked").pipe(Flag.withDescription("The option that was picked.")),
+}).pipe(
+  Command.withDescription(
+    "Record which option was picked in a workflow. Kept on this machine and never sent; recording again for the same run replaces it.",
+  ),
+  Command.withHandler(({ baseDir, thread, run, workflow, options, picked }) =>
+    Effect.gen(function* () {
+      const threadId =
+        Option.getOrUndefined(thread) ?? (yield* HostProcess.Environment).T3CODE_THREAD_ID;
+      if (threadId === undefined || threadId.trim() === "") {
+        return yield* new ThreadUsageError({
+          detail: "Pass --thread, or run this from a T3 Code thread.",
+        });
+      }
+      const input = yield* decodeOutcome({
+        threadId,
+        ...(Option.isSome(run) ? { runId: run.value } : {}),
+        workflow,
+        options,
+        picked,
+      }).pipe(
+        Effect.mapError(
+          (cause) => new ThreadUsageError({ detail: `Invalid outcome: ${cause.message}`, cause }),
+        ),
+      );
+      yield* printJson(yield* recordOutcome({ baseDir }, input));
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const feedbackCommand = Command.make("feedback", {
   ...projectLocationFlags,
   kind: Flag.Literals("kind", FeedbackInput.fields.kind.literals).pipe(
@@ -151,5 +253,5 @@ export const feedbackCommand = Command.make("feedback", {
       }),
     ).pipe(Effect.catchTags({ ThreadToolMissingError: feedbackOff }), reportThreadErrors),
   ),
-  Command.withSubcommands([feedbackListCommand]),
+  Command.withSubcommands([feedbackListCommand, feedbackOutcomeCommand]),
 );

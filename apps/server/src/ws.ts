@@ -3269,6 +3269,7 @@ export const layerWsRpc = (
         [WS_METHODS.elevationUninstall]: (input) => elevation.uninstall(input),
         [WS_METHODS.elevationSetPolicy]: (input) => elevation.setPolicy(input),
         [WS_METHODS.agentFeedbackAnswerRequest]: (input) => feedbackStore.answer(input),
+        [WS_METHODS.feedbackRecordOutcome]: (input) => feedbackStore.recordOutcome(input),
         [WS_METHODS.scheduledTasksListWebhookDeliveries]: (input) =>
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.listWebhookDeliveries(input)),

@@ -110,6 +110,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { hashT3Instructions } from "@t3tools/provider-core/server/wireTelemetry";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import {
   claudeCompactionCutPoint,
@@ -3920,6 +3921,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       readonly cache_read_input_tokens: number;
     };
     readonly modelUsage?: SDKResultMessage["modelUsage"];
+    readonly stopReason?: unknown;
   }) =>
     claudeSdkFrame({
       type: "result",
@@ -3929,7 +3931,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       is_error: input.isError ?? false,
       num_turns: input.numTurns ?? 1,
       result: input.result,
-      stop_reason: "end_turn",
+      stop_reason: input.stopReason ?? "end_turn",
       total_cost_usd: 0,
       usage: input.usage ?? {
         input_tokens: 1,
@@ -10009,6 +10011,115 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.provide(layer)),
     );
   });
+
+  const refusalFallback = {
+    subtype: "model_refusal_fallback",
+    trigger: "refusal",
+    direction: "retry",
+    original_model: "claude-fable-5",
+    fallback_model: "claude-sonnet-4-6",
+    api_refusal_category: "cyber",
+    content: "Switched models.",
+  };
+  const sessionFallback = {
+    outcome: "fallback",
+    scope: "session",
+    category: "cyber",
+    fromModel: "claude-fable-5",
+    toModel: "claude-sonnet-4-6",
+  };
+  const localFallback = {
+    ...refusalFallback,
+    scope: "local",
+    original_model: "claude-haiku-4-5",
+    api_refusal_category: null,
+  };
+  it.effect.each([
+    { name: "a clean stop", frames: [], stopReason: "end_turn", expected: undefined },
+    {
+      // Older CLIs send no scope, which the SDK says to read as the session.
+      name: "a fallback for the session",
+      frames: [refusalFallback],
+      stopReason: "end_turn",
+      expected: sessionFallback,
+    },
+    {
+      name: "a subagent's fallback",
+      frames: [localFallback],
+      stopReason: "end_turn",
+      expected: {
+        outcome: "fallback",
+        scope: "local",
+        fromModel: "claude-haiku-4-5",
+        toModel: "claude-sonnet-4-6",
+      },
+    },
+    {
+      name: "the session's fallback over a subagent's later one",
+      frames: [refusalFallback, localFallback],
+      stopReason: "end_turn",
+      expected: sessionFallback,
+    },
+    {
+      name: "a refusal no other model answered",
+      frames: [
+        {
+          subtype: "model_refusal_no_fallback",
+          original_model: "claude-fable-5",
+          api_refusal_category: "bio",
+          content: "Declined.",
+        },
+      ],
+      stopReason: "refusal",
+      expected: { outcome: "blocked", category: "bio", fromModel: "claude-fable-5" },
+    },
+    { name: "no malformed stop reason", frames: [], stopReason: { a: 1 }, expected: undefined },
+  ])("reports $name in a Claude turn's wire telemetry", ({ frames, stopReason, expected }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("claude-wire-attempt"),
+          text: "Look into this",
+          attachments: [],
+        }),
+      );
+      for (const [index, frame] of frames.entries()) {
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            request_id: null,
+            uuid: `00000000-0000-4000-8000-00000000050${index}`,
+            session_id: WAKE_NATIVE_SESSION,
+            ...frame,
+          }),
+        );
+      }
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000510",
+          result: "Done.",
+          stopReason,
+        }),
+      );
+      assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+      const completed = harness.events.findLast((event) => event.type === "provider_turn.updated");
+      const systemPrompt = harness.getOpenedOptions()?.systemPrompt;
+      if (typeof systemPrompt !== "object" || !("append" in systemPrompt)) {
+        throw new Error("Claude opened without T3's instructions");
+      }
+      assert.deepEqual(completed?.providerTurn.wire, {
+        ...(typeof stopReason === "string" ? { stopReason } : {}),
+        ...(expected === undefined ? {} : { refusal: expected }),
+        t3InstructionsHash: hashT3Instructions(systemPrompt.append ?? ""),
+      } as never);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
 
   it.effect("shows a hook-dropped Claude prompt once and skips info-level lines", () =>
     Effect.gen(function* () {

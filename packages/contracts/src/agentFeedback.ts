@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { ThreadId, TurnItemId } from "./baseSchemas.ts";
+import { RunId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
 
 export const AgentFeedbackKind = Schema.Literals([
   "bug",
@@ -80,5 +80,46 @@ export class AgentFeedbackRequestError extends Schema.TaggedError<AgentFeedbackR
 ) {
   override get message(): string {
     return AGENT_FEEDBACK_REQUEST_FAILURE_MESSAGES[this.reason];
+  }
+}
+
+export const AGENT_OUTCOME_TEXT_MAX_CODE_POINTS = 2_000;
+const AgentOutcomeText = TrimmedNonEmptyString.check(
+  Schema.isMaxCodePoints(AGENT_OUTCOME_TEXT_MAX_CODE_POINTS),
+);
+
+/** What the user picked from a workflow's options. Kept on this machine and never sent. */
+export const AgentOutcomeRecordInput = Schema.Struct({
+  threadId: ThreadId,
+  /** The run the choice belongs to. Omitted, the server uses the thread's latest run that ran. */
+  runId: Schema.optionalKey(RunId),
+  workflow: Schema.Literals(["council", "diverge", "review-loop"]),
+  options: AgentOutcomeText,
+  picked: AgentOutcomeText,
+});
+export type AgentOutcomeRecordInput = typeof AgentOutcomeRecordInput.Type;
+
+export const AgentOutcomeRecordResult = Schema.Struct({ id: Schema.String, runId: RunId });
+export type AgentOutcomeRecordResult = typeof AgentOutcomeRecordResult.Type;
+
+const AGENT_OUTCOME_FAILURE_MESSAGES = {
+  load_failed: "Could not load the thread's runs, so the outcome was not recorded.",
+  run_not_found: "This thread has no such run, so the outcome was not recorded.",
+  record_failed: "Could not record the outcome.",
+} as const;
+
+export class AgentOutcomeRecordError extends Schema.TaggedError<AgentOutcomeRecordError>()(
+  "AgentOutcomeRecordError",
+  {
+    reason: Schema.Literals(
+      Object.keys(AGENT_OUTCOME_FAILURE_MESSAGES) as Array<
+        keyof typeof AGENT_OUTCOME_FAILURE_MESSAGES
+      >,
+    ),
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return AGENT_OUTCOME_FAILURE_MESSAGES[this.reason];
   }
 }

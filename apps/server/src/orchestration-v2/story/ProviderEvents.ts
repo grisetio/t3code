@@ -181,6 +181,28 @@ export const ProviderEvents = {
       }),
     ),
 
+  /** The latest turn again, carrying `wire` exactly as an adapter passed it, valid or not. */
+  wireReported: (threadId: ThreadId, wire: unknown, status: "running" | "completed" = "running") =>
+    builder(
+      threadId,
+      "wire telemetry reported",
+      Effect.fn("Story.Provider.wireReported")(function* (turn) {
+        const event = providerTurn(turn, status, status === "running" ? null : yield* DateTime.now);
+        return {
+          events: [
+            {
+              ...event,
+              providerTurn: {
+                ...event.providerTurn,
+                wire: wire as NonNullable<OrchestrationV2ProviderTurn["wire"]>,
+              },
+            },
+          ],
+          ingested: providerTurnIs(turn, status),
+        };
+      }),
+    ),
+
   assistantMessage: (threadId: ThreadId, text: string) =>
     builder(
       threadId,

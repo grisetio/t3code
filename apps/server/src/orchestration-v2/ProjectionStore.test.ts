@@ -4093,6 +4093,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         startedAt: now,
         completedAt: null,
       };
+      const runningWire = {
+        t3InstructionsHash: "hash",
+        refusal: { outcome: "fallback" as const, fromModel: "model-a", toModel: "model-b" },
+      };
       yield* projectionStore.apply({
         id: EventId.make("event:provider-usage-reload:running"),
         type: "provider-turn.updated",
@@ -4100,7 +4104,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         nodeId,
         driver: opencode,
         occurredAt: now,
-        payload: { ...providerTurn, tokenUsage: initialUsage },
+        payload: { ...providerTurn, tokenUsage: initialUsage, wire: runningWire },
       });
       yield* projectionStore.apply({
         id: EventId.make("event:provider-usage-reload:completed"),
@@ -4109,11 +4113,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         nodeId,
         driver: opencode,
         occurredAt: now,
-        payload: { ...providerTurn, status: "completed", completedAt: now },
+        payload: {
+          ...providerTurn,
+          status: "completed",
+          completedAt: now,
+          wire: { stopReason: "end_turn" },
+        },
       });
 
+      const wire = { ...runningWire, stopReason: "end_turn" };
       const reloaded = yield* projectionStore.getThreadProjection(threadId);
       assert.deepEqual(reloaded.providerTurns[0]?.tokenUsage, initialUsage);
+      assert.deepEqual(reloaded.providerTurns[0]?.wire, wire);
       assert.strictEqual(reloaded.providerTurns[0]?.status, "completed");
 
       yield* projectionStore.apply({
@@ -4133,6 +4144,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       const replaced = yield* projectionStore.getThreadProjection(threadId);
       assert.deepEqual(replaced.providerTurns[0]?.tokenUsage, replacementUsage);
+      // A usage update says nothing about the wire, so it keeps the refusal reported earlier.
+      assert.deepEqual(replaced.providerTurns[0]?.wire, wire);
 
       // OpenCode compacted after the last step, so the final report has no current context size.
       yield* projectionStore.apply({
@@ -4155,6 +4168,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       });
       const compacted = yield* projectionStore.getThreadProjection(threadId);
       assert.isUndefined(compacted.providerTurns[0]?.tokenUsage);
+      assert.deepEqual(compacted.providerTurns[0]?.wire, wire);
     }),
   );
 

@@ -3432,6 +3432,13 @@ describe("AcpRegistryAdapterV2", () => {
         if (terminal.type !== "turn.terminal") throw new Error("Missing root terminal");
         assert.equal(terminal.status, "failed");
         assert.equal(terminal.failure?.code, stopReason);
+        const turn = events.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "failed",
+        );
+        if (turn?.type !== "provider_turn.updated") throw new Error("Missing root turn");
+        assert.equal(turn.providerTurn.wire?.stopReason, stopReason);
+        assert.notProperty(turn.providerTurn.wire, "refusal");
         const child = events.findLast((event) => event.type === "subagent.updated");
         if (child?.type !== "subagent.updated") throw new Error("Missing child update");
         assert.equal(child.subagent.status, "failed");

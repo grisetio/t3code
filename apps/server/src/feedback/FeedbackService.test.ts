@@ -49,6 +49,7 @@ const at = (ms: number) => DateTime.makeUnsafe(ms);
 const run = (ordinal: number, started = true) =>
   ({
     id: RunId.make(`run:${ordinal}`),
+    threadId,
     ordinal,
     providerInstanceId: instanceId,
     modelSelection: { instanceId, model: "gpt-5.5" },
@@ -70,6 +71,12 @@ const item = (runOrdinal: number, fields: Record<string, unknown>) =>
 const runs = [1, 2, 3, 4, 5, 6]
   .map((ordinal) => run(ordinal))
   .concat([7, 8, 9, 10].map((ordinal) => run(ordinal, false)));
+// A fork's records also hold the runs it inherited, which keep their own thread.
+const inheritedRun = {
+  ...run(0),
+  id: RunId.make("run:inherited"),
+  threadId: ThreadId.make("thread:parent"),
+};
 const turnItems = [
   item(1, { type: "user_message", text: "Outside the window." }),
   ...[2, 3, 4, 5].map((turn) => item(turn, { type: "user_message", text: `Ask ${turn}.` })),
@@ -218,9 +225,11 @@ const harness = Effect.gen(function* () {
             const selected =
               filter?.runIds === undefined
                 ? filter?.latestRunLimit === undefined
-                  ? runs
+                  ? filter?.includeLatestExecutedRun === true
+                    ? runs.filter((run) => run.startedAt !== null).slice(-1)
+                    : runs
                   : runs.slice(-filter.latestRunLimit)
-                : runs.filter((run) => filter.runIds?.includes(run.id));
+                : [inheritedRun, ...runs].filter((run) => filter.runIds?.includes(run.id));
             return {
               ...(wanted.includes("runs") ? { runs: selected } : {}),
               ...(wanted.includes("turnItems")
@@ -850,6 +859,111 @@ it.effect("Send refuses while Off and closes the card; When I ask and Automatic 
       yield* answer(onRequest, "send");
       expect((yield* Queue.take(cards)).feedbackStatus).toBe("sent");
       expect(yield* Ref.get(events)).toHaveLength(1);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("records an outcome locally, once per run and workflow, and never as a report", () =>
+  Effect.gen(function* () {
+    const { mode, runId, events, layer } = yield* harness;
+    yield* Effect.gen(function* () {
+      const feedback = yield* Feedback.FeedbackService;
+      const store = yield* Store.FeedbackStore;
+      const sql = yield* SqlClient.SqlClient;
+      const rows = sql`SELECT * FROM agent_feedback WHERE source = 'outcome' ORDER BY id`;
+      const outcome = { threadId, workflow: "council" as const, options: "A, B", picked: "A" };
+      const latest = "outcome:council:thread:feedback:run:6";
+      const row = {
+        id: latest,
+        thread_id: threadId,
+        run_id: "run:6",
+        created_at: "1970-01-01T00:00:00.000Z",
+        kind: "other",
+        subject: "outcome:council",
+        expected: "A, B",
+        actual: "A",
+        workaround: "",
+        user_requested: 1,
+        trace: null,
+        source: "outcome",
+        sent: 0,
+        error_code: null,
+      };
+
+      // Nothing is ever sent, so Off does not stop it. Runs 7 to 10 are queued, not the latest.
+      yield* Ref.set(mode, "off");
+      expect(yield* store.recordOutcome(outcome)).toEqual({ id: latest, runId: "run:6" });
+      expect(yield* rows).toEqual([row]);
+      yield* TestClock.adjust("1 minute");
+      yield* store.recordOutcome({
+        ...outcome,
+        runId: RunId.make("run:6"),
+        options: "A, B, C",
+        picked: "C, with sk-proj-abcdefghij1234567890",
+      });
+      const replaced = { ...row, expected: "A, B, C", actual: "C, with [redacted]" };
+      expect(yield* rows).toEqual([replaced]);
+
+      const refused = (runId: string) =>
+        Effect.flip(store.recordOutcome({ ...outcome, runId: RunId.make(runId) })).pipe(
+          Effect.map((error) => error.reason),
+        );
+      expect(yield* refused("run:missing")).toBe("run_not_found");
+      expect(yield* refused("run:inherited")).toBe("run_not_found");
+      expect(yield* rows).toEqual([replaced]);
+
+      // Outcomes on the run an agent reports from leave its three reports, and never list.
+      yield* Ref.set(mode, "auto");
+      yield* Ref.set(runId, RunId.make("run:6"));
+      for (const workflow of ["diverge", "review-loop"] as const) {
+        yield* store.recordOutcome({ ...outcome, workflow });
+      }
+      expect(yield* rows).toHaveLength(3);
+      expect(yield* listFeedbackReports).toEqual([]);
+      expect(yield* Ref.get(events)).toEqual([]);
+      for (let report = 0; report < 3; report += 1) yield* feedback.submit(input, fromThread);
+      expect((yield* Effect.flip(feedback.submit(input, fromThread)))._tag).toBe(
+        "FeedbackLimitError",
+      );
+      expect((yield* listFeedbackReports).map(({ source }) => source)).toEqual([
+        "mcp",
+        "mcp",
+        "mcp",
+      ]);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("counts only reports toward the limits, whatever else the table holds", () =>
+  Effect.gen(function* () {
+    const { events, layer } = yield* harness;
+    yield* Effect.gen(function* () {
+      const feedback = yield* Feedback.FeedbackService;
+      const sql = yield* SqlClient.SqlClient;
+      // Rows no writer makes today: they differ from a counted report only in their source.
+      for (let index = 0; index < 20; index += 1) {
+        yield* sql`INSERT INTO agent_feedback ${sql.insert({
+          id: `other-source:${index}`,
+          thread_id: threadId,
+          run_id: index < 10 ? null : "run:1",
+          created_at: "1970-01-01T00:00:00.000Z",
+          kind: "bug",
+          subject: input.subject,
+          expected: "",
+          actual: "",
+          workaround: "",
+          user_requested: 0,
+          trace: null,
+          source: "outcome",
+          sent: 1,
+        })}`;
+      }
+      const outsideTurn = yield* feedback.submit(input, { source: "cli" });
+      expect(outsideTurn).toMatchObject({ sent: true });
+      expect(yield* feedback.submit({ ...input, subject: "general" }, fromThread)).toMatchObject({
+        sent: true,
+      });
+      expect(yield* Ref.get(events)).toHaveLength(2);
     }).pipe(Effect.provide(layer));
   }),
 );

@@ -29,6 +29,21 @@ import {
 } from "./_internal/shared.ts";
 import { makeChildStdio, makeTerminationError } from "./_internal/stdio.ts";
 
+const SYNTHETIC_STOP_REASON = Symbol.for("t3tools.acp.syntheticStopReason");
+
+/** Marks a PromptResponse whose stopReason was filled in locally rather than sent by the agent. */
+export function markSyntheticStopReason<T extends AcpSchema.PromptResponse>(response: T): T {
+  Object.defineProperty(response, SYNTHETIC_STOP_REASON, {
+    value: true,
+    enumerable: false,
+  });
+  return response;
+}
+
+export function hasSyntheticStopReason(response: AcpSchema.PromptResponse): boolean {
+  return Reflect.get(response, SYNTHETIC_STOP_REASON) === true;
+}
+
 const decodeElicitationRequest = Schema.decodeUnknownEffect(
   Schema.Union([AcpSchemaV2.CreateElicitationRequest, AcpSchemaV1.CreateElicitationRequest]),
 );
@@ -840,12 +855,16 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
                 const completion = promptCompletions.get(normalized.sessionId);
                 if (completion === undefined) return Effect.void;
                 promptCompletions.delete(normalized.sessionId);
-                return Deferred.succeed(completion, {
+                const response: AcpSchema.PromptResponse = {
                   stopReason: idle.stopReason ?? "end_turn",
                   ...(idle.usage === undefined ? {} : { usage: idle.usage }),
                   ...(idle.error === undefined ? {} : { error: idle.error }),
                   ...(idle._meta === undefined ? {} : { _meta: idle._meta }),
-                }).pipe(Effect.asVoid);
+                };
+                if (idle.stopReason == null) {
+                  markSyntheticStopReason(response);
+                }
+                return Deferred.succeed(completion, response).pipe(Effect.asVoid);
               })
             : Effect.void;
         if (notificationHandlers.sessionUpdate.handlers.length === 0) {

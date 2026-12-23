@@ -41,6 +41,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
+import { sanitizeWireTelemetry } from "@t3tools/provider-core/server/wireTelemetry";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
@@ -421,10 +422,11 @@ export const layer: Layer.Layer<
       return sameProviderTurn(stored, {
         ...incoming,
         completedAt: stored.completedAt,
-        // The projection keeps stored usage when an update omits it.
+        // The projection keeps stored usage and wire telemetry when an update omits them.
         ...(incoming.tokenUsage === undefined && stored.tokenUsage !== undefined
           ? { tokenUsage: stored.tokenUsage }
           : {}),
+        ...(stored.wire === undefined ? {} : { wire: { ...stored.wire, ...incoming.wire } }),
       });
     });
 
@@ -683,13 +685,17 @@ export const layer: Layer.Layer<
                     })),
                   ];
             }
-            case "provider_turn.updated":
-              if (yield* repeatsEndedRootTurn(input, input.event)) return [];
+            case "provider_turn.updated": {
+              // Telemetry an adapter passed through unchecked must not fail the turn's decode.
+              const { wire: reportedWire, ...reportedTurn } = input.event.providerTurn;
+              const wire = sanitizeWireTelemetry(reportedWire);
+              const providerTurn = wire === undefined ? reportedTurn : { ...reportedTurn, wire };
+              if (yield* repeatsEndedRootTurn(input, { ...input.event, providerTurn })) return [];
               return [
-                ...(isEndedProviderTurn(input.event.providerTurn.status)
+                ...(isEndedProviderTurn(providerTurn.status)
                   ? yield* dismissNativeUserInputs(
                       input,
-                      input.event.providerTurn.id,
+                      providerTurn.id,
                       input.event.threadId,
                       input.event.retainedRuntimeRequestIds,
                     )
@@ -697,10 +703,11 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
                   ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.providerTurn,
-                  nodeId: input.event.providerTurn.nodeId,
+                  payload: providerTurn,
+                  nodeId: providerTurn.nodeId,
                 }),
               ];
+            }
             case "node.updated":
               // Adapters send an unchanged node again with each text delta. Compare with the
               // stored node, not the last one sent, because the server also writes nodes.

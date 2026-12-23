@@ -333,6 +333,41 @@ describe("Regressions: Provider Event Ingestion", () => {
     }).pipe(Effect.provide(layerGit)),
   );
 
+  it.effect("completes a turn whose adapter passes malformed wire telemetry", () => {
+    const t1 = Thread.ref("malformed-wire");
+    const storesWire = (expected: unknown) =>
+      Story.projection(t1, (p) =>
+        assert.deepEqual(p.providerTurns.at(-1)?.wire, expected as never),
+      );
+    const kept = { t3InstructionsHash: "a".repeat(256) };
+    const blocked = { ...kept, refusal: { outcome: "blocked", fromModel: "model-a" } };
+    return story(
+      Story.runningTurn(t1, "answer this"),
+      storesWire(undefined),
+      // Each bad value costs only its own field, and text is capped.
+      Story.emit(
+        Provider.wireReported(t1, {
+          stopReason: 42,
+          refusal: { outcome: "exploded", fromModel: "model-a" },
+          t3InstructionsHash: "a".repeat(5_000),
+        }),
+      ),
+      storesWire(kept),
+      Story.emit(
+        Provider.wireReported(t1, {
+          refusal: { outcome: "blocked", scope: {}, category: null, fromModel: " model-a " },
+        }),
+      ),
+      storesWire(blocked),
+      ...["not an object", null, [1, 2]].map((wire) => Story.emit(Provider.wireReported(t1, wire))),
+      storesWire(blocked),
+      Story.emit(Provider.wireReported(t1, { stopReason: ["end_turn"] }, "completed")),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["completed"]),
+      storesWire(blocked),
+    );
+  });
+
   it.effect(
     "[#27646] follows a mode the agent leaves without undoing newer thread settings",
     () => {

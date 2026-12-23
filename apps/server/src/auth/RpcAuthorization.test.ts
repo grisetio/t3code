@@ -54,9 +54,12 @@ describe("RPC authorization scopes", () => {
     }
   });
 
-  it("lets only a session that operates threads approve sending a feedback report", () => {
+  it("lets only a session that operates threads approve a feedback report or record an outcome", () => {
     // Guest links have no RPC session, and read-only sessions lack this scope.
     expect(requiredScopeForRpcMethod(WS_METHODS.agentFeedbackAnswerRequest)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.feedbackRecordOutcome)).toBe(
       AuthOrchestrationOperateScope,
     );
   });

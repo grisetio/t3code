@@ -2677,6 +2677,40 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.live("reports the agent's stop reason and one hash for unchanged T3 instructions", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeInstructionCompactionHarness({});
+      const wireAfter = (text: string, expectedStatus?: string) =>
+        harness.runTurn(text, expectedStatus).pipe(
+          Effect.map(
+            () =>
+              harness
+                .lastTurnEvents()
+                .flatMap((event) =>
+                  event.type === "provider_turn.updated" ? [event.providerTurn.wire] : [],
+                )
+                .at(-1) ?? {},
+          ),
+        );
+      const first = yield* wireAfter("Start work.");
+      assert.match(first.t3InstructionsHash ?? "", /^[0-9a-f]{64}$/u);
+      assert.equal(first.stopReason, "end_turn");
+      // The session already holds the instructions, so this prompt does not resend them.
+      assert.deepEqual(yield* wireAfter("Another request."), first);
+      yield* harness.reportNextPromptStopped("refusal");
+      // ACP does not say which model refused, so a refusal stays a stop reason.
+      assert.deepEqual(yield* wireAfter("A refused request.", "failed"), {
+        ...first,
+        stopReason: "refusal",
+      });
+      // Nobody asked T3 to cancel, so this one is the agent's own word.
+      yield* harness.reportNextPromptStopped("cancelled");
+      assert.equal((yield* wireAfter("Dropped.", "cancelled")).stopReason, "cancelled");
+      // A slash command goes to the agent alone.
+      assert.deepEqual(yield* wireAfter("/repro-skill"), { stopReason: "end_turn" });
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live.each([false])("sends a bare /compact prompt with protocol compaction %s", (structured) =>
     Effect.gen(function* () {
       const harness = yield* makeAdvertisedCompactionHarness({

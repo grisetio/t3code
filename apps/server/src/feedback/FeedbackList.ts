@@ -16,8 +16,9 @@ const LIST_LIMIT = 50;
 const decodeTrace = Schema.decodeUnknownEffect(Schema.NullOr(Schema.fromJsonString(FeedbackTrace)));
 
 /**
- * The most recent reports in this database, newest first, exactly as stored. A database from
- * before agent feedback has no table yet, and so no reports.
+ * The most recent reports in this database, newest first, exactly as stored. Recorded outcomes
+ * share the table and are not reports. A database from before agent feedback has no table yet, and
+ * so no reports.
  */
 export const readFeedbackReports = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -35,7 +36,9 @@ export const readFeedbackReports = Effect.gen(function* () {
   >`
     SELECT id, thread_id AS "threadId", created_at AS "createdAt", kind, subject,
       expected, actual, workaround, user_requested AS "userRequested", trace, source, sent
-    FROM agent_feedback ORDER BY rowid DESC LIMIT ${LIST_LIMIT}`.pipe(
+    FROM agent_feedback
+    WHERE source IN ('mcp', 'cli')
+    ORDER BY rowid DESC LIMIT ${LIST_LIMIT}`.pipe(
     Effect.mapError((cause) => new FeedbackStorageError({ cause })),
   );
   return yield* Effect.forEach(rows, (row) =>

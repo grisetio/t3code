@@ -65,6 +65,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import packageJson from "../../../package.json" with { type: "json" };
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import { hashT3Instructions } from "@t3tools/provider-core/server/wireTelemetry";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
@@ -3348,6 +3349,53 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         event.type === "message.updated" && event.message.role === "assistant",
     );
 
+  it.effect("reports a turn rerouted twice from the model it asked for to the one that ran", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "reroute-thread";
+      const nativeTurnId = "reroute-turn";
+      const inbound = (method: string, params: Record<string, unknown>) => ({
+        type: "emit_inbound" as const,
+        label: method,
+        frame: { method, params: { threadId: nativeThreadId, ...params } },
+      });
+      const reroute = (fromModel: string, toModel: string, turnId = nativeTurnId) =>
+        inbound("model/rerouted", { turnId, fromModel, toModel, reason: "highRiskCyberActivity" });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "rerouted-twice",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Check this." }),
+            reroute("model-a", "model-b"),
+            reroute("model-x", "model-y", "another-turn"),
+            reroute("model-b", "model-c"),
+            // No usage report arrives, so only the completed turn can carry the reroute.
+            inbound("turn/completed", {
+              turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+            }),
+          ],
+        }),
+      );
+      yield* harness.runtime.startTurn(
+        makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("reroute-attempt"),
+          text: "Check this.",
+        }),
+      );
+      yield* harness.firstTerminal;
+      const completed = harness.events.findLast((event) => event.type === "provider_turn.updated");
+      assert.equal(completed?.providerTurn.status, "completed");
+      assert.deepEqual(completed?.providerTurn.wire?.refusal, {
+        outcome: "fallback",
+        category: "highRiskCyberActivity",
+        fromModel: "model-a",
+        toModel: "model-c",
+      });
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("keeps an asynchronous Codex question actionable after the turn completes", () =>
     Effect.gen(function* () {
       const nativeThreadId = "async-question-thread";
@@ -3959,6 +4007,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ...CODEX_TEST_MODEL_SELECTION,
         options: [{ id: "cyberAccessProgram", value: "standard" }],
       };
+      const appContext = [{ key: "mcp_app_todos", text: "Filtered to overdue" }];
       const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
         nativeThreadId,
         codexInput: [{ type: "text", text: "work" }],
@@ -3966,6 +4015,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection,
         hasT3Mcp: true,
         cyberAccess: { defaultProgram: "daybreakBlue" },
+        appContext,
       });
       assert.include(
         params.additionalContext?.t3_code_orchestration_01?.value ?? "",
@@ -4013,11 +4063,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               method: "thread/inject_items",
               params: {
                 threadId: nativeThreadId,
-                items: Object.entries(params.additionalContext ?? {}).map(([key, entry]) => ({
-                  type: "message",
-                  role: "developer",
-                  content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
-                })),
+                items: Object.entries(params.additionalContext ?? {}).map(([key, entry]) => {
+                  const [role, tag] =
+                    entry.kind === "untrusted" ? ["user", `external_${key}`] : ["developer", key];
+                  return {
+                    type: "message",
+                    role,
+                    content: [{ type: "input_text", text: `<${tag}>${entry.value}</${tag}>` }],
+                  };
+                }),
               },
             },
           },
@@ -4083,6 +4137,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           text: "work",
         }),
         modelSelection,
+        appContext,
       });
       yield* harness.firstTerminal;
       yield* Deferred.await(historyRead);
@@ -4091,6 +4146,23 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         wireOrder,
         ["item/completed", "turn/completed", "thread/inject_items", "thread/read"],
         "restored T3 context or skills while the compacting native turn was still running",
+      );
+      const turns = harness.events.flatMap((event) =>
+        event.type === "provider_turn.updated" ? [event.providerTurn] : [],
+      );
+      // The hash names T3's instructions, not what an MCP app wrote beside them.
+      const { mcp_app_todos: _app, ...instructions } = params.additionalContext ?? {};
+      const t3InstructionsHash = hashT3Instructions(
+        Object.values(instructions)
+          .map(({ value }) => value)
+          .join("\n\n"),
+      );
+      assert.deepEqual(
+        turns.map(({ status, wire }) => [status, wire?.t3InstructionsHash]),
+        [
+          ["running", t3InstructionsHash],
+          ["completed", t3InstructionsHash],
+        ],
       );
     }).pipe(Effect.provide(layerAdapterTest)),
   );

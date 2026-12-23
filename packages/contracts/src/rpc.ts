@@ -490,7 +490,13 @@ import {
   ScheduledTaskMutationResult,
 } from "./scheduledTask.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
-import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
+import {
+  AgentFeedbackAnswerInput,
+  AgentFeedbackRequestError,
+  AgentOutcomeRecordError,
+  AgentOutcomeRecordInput,
+  AgentOutcomeRecordResult,
+} from "./agentFeedback.ts";
 import {
   ElevationCheck,
   ElevationEnrollInput,
@@ -718,6 +724,7 @@ export const WS_METHODS = {
   scheduledTasksRotateWebhookToken: "scheduledTasks.rotateWebhookToken",
   secretsAnswerRequest: "secrets.answerRequest",
   agentFeedbackAnswerRequest: "agentFeedback.answerRequest",
+  feedbackRecordOutcome: "feedback.recordOutcome",
   guestShareCreate: "guestShare.create",
   elevationRespond: "elevation.respond",
   elevationSubscribe: "elevation.subscribe",
@@ -2788,6 +2795,12 @@ const WsAgentFeedbackAnswerRequestRpc = Rpc.make(WS_METHODS.agentFeedbackAnswerR
   error: Schema.Union([AgentFeedbackRequestError, EnvironmentAuthorizationError]),
 });
 
+const WsFeedbackRecordOutcomeRpc = Rpc.make(WS_METHODS.feedbackRecordOutcome, {
+  payload: AgentOutcomeRecordInput,
+  success: AgentOutcomeRecordResult,
+  error: Schema.Union([AgentOutcomeRecordError, EnvironmentAuthorizationError]),
+});
+
 const WsScheduledTasksListWebhookDeliveriesRpc = Rpc.make(
   WS_METHODS.scheduledTasksListWebhookDeliveries,
   {
@@ -2943,6 +2956,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsElevationUninstallRpc,
   WsElevationSetPolicyRpc,
   WsAgentFeedbackAnswerRequestRpc,
+  WsFeedbackRecordOutcomeRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
   WsServerReportClientActivityRpc,

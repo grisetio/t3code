@@ -2671,7 +2671,11 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       Effect.catchCauseIf(
         (cause) => options.cancelBehavior !== "wait-for-prompt" && Cause.hasInterruptsOnly(cause),
         (_cause) =>
-          Effect.succeed({ stopReason: "cancelled" } satisfies EffectAcpSchema.PromptResponse),
+          Effect.succeed(
+            EffectAcpClient.markSyntheticStopReason({
+              stopReason: "cancelled",
+            } satisfies EffectAcpSchema.PromptResponse),
+          ),
       ),
     );
 

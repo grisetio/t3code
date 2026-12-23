@@ -6,20 +6,23 @@ import type {
   OrchestrationV2UserMessageInputIntent,
 } from "@t3tools/contracts";
 
+/** Keeps the usage and wire facts an earlier update of the same turn reported and `next` omits. */
 export function withPreviousProviderTurnUsage(
   turns: ReadonlyArray<OrchestrationV2ProviderTurn>,
   next: OrchestrationV2ProviderTurn,
 ): OrchestrationV2ProviderTurn {
-  if (next.tokenUsage !== undefined) return next;
+  const previous = turns.find((turn) => turn.id === next.id);
+  const turn =
+    previous?.wire === undefined ? next : { ...next, wire: { ...previous.wire, ...next.wire } };
+  if (next.tokenUsage !== undefined) return turn;
   // OpenCode's final step report omits the context size if the session compacted after that step.
   if (
     next.nativeTurnRef?.driver === "opencode" &&
     next.completedAt !== null &&
     next.turnTokenUsage !== undefined
   )
-    return next;
-  const tokenUsage = turns.find((turn) => turn.id === next.id)?.tokenUsage;
-  return tokenUsage === undefined ? next : { ...next, tokenUsage };
+    return turn;
+  return previous?.tokenUsage === undefined ? turn : { ...turn, tokenUsage: previous.tokenUsage };
 }
 
 type TimelineRun = Pick<OrchestrationV2Run, "id" | "status"> &

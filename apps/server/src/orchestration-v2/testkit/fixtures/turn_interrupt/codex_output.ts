@@ -46,4 +46,7 @@ export function assertTurnInterruptOutput(
   );
   assert.equal(projection.providerThreads[0]?.status, "idle");
   assert.include(["interrupted", "cancelled"], projection.providerTurns[0]?.status);
+  if (transcript.provider === "fx") {
+    assert.equal(projection.providerTurns[0]?.wire?.stopReason, "cancelled");
+  }
 }

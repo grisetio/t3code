@@ -1,14 +1,24 @@
-import { type AuthEnvironmentScope, EnvironmentHttpApi } from "@t3tools/contracts";
+import * as NodeSocket from "@effect/platform-node/NodeSocket";
+import {
+  type AuthEnvironmentScope,
+  EnvironmentHttpApi,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  WsRpcGroup,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import { RpcClient, RpcSerialization } from "effect/rpc";
+import { Socket } from "effect/socket";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
@@ -41,22 +51,52 @@ export type ServerClient = HttpApiClient.ForApi<typeof EnvironmentHttpApi>;
 
 // The scope revokes the session; the TTL bounds it if that never runs.
 const SESSION_TTL = Duration.minutes(2);
-const REQUEST_TIMEOUT = Duration.seconds(30);
+export const REQUEST_TIMEOUT = Duration.seconds(30);
+
+/** A short-lived session, revoked when the scope closes. */
+const cliSession = Effect.fn("RunningServer.cliSession")(function* (
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+) {
+  const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
+  return yield* Effect.acquireRelease(
+    environmentAuth.issueSession({ scopes, subject: "cli", label: "t3 cli", ttl: SESSION_TTL }),
+    ({ sessionId }) => environmentAuth.revokeSession(sessionId).pipe(Effect.ignore({ log: true })),
+  );
+});
 
 /** A client of the server at `origin`, signed in as a short-lived session for the scope. */
 export const serverClient = Effect.fn("RunningServer.serverClient")(function* (
   origin: string,
   scopes: ReadonlyArray<AuthEnvironmentScope>,
 ) {
-  const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
-  const session = yield* Effect.acquireRelease(
-    environmentAuth.issueSession({ scopes, subject: "cli", label: "t3 cli", ttl: SESSION_TTL }),
-    ({ sessionId }) => environmentAuth.revokeSession(sessionId).pipe(Effect.ignore({ log: true })),
-  );
+  const session = yield* cliSession(scopes);
   return yield* HttpApiClient.make(EnvironmentHttpApi, {
     baseUrl: origin,
     transformClient: HttpClient.mapRequest(HttpClientRequest.bearerToken(session.token)),
   });
+});
+
+/** Like `serverClient`, for what the server answers only over its WebSocket. */
+export const serverRpcClient = Effect.fn("RunningServer.serverRpcClient")(function* (
+  origin: string,
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+) {
+  const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
+  const { ticket } = yield* environmentAuth.issueWebSocketTicket(yield* cliSession(scopes), {
+    use: "rpc",
+  });
+  const url = new URL("/ws", origin.replace(/^http/u, "ws"));
+  url.searchParams.set("orchestrationProtocol", String(ORCHESTRATION_PROTOCOL_VERSION));
+  url.searchParams.set("wsTicket", Redacted.value(ticket));
+  // Built into the caller's scope: `Effect.provide` would close the socket once `make` returns.
+  const protocol = yield* Layer.build(
+    RpcClient.layerProtocolSocket().pipe(
+      Layer.provide(Socket.layerWebSocket(url.href)),
+      Layer.provide(RpcSerialization.layerJson),
+      Layer.provide(NodeSocket.layerWebSocketConstructor),
+    ),
+  );
+  return yield* RpcClient.make(WsRpcGroup).pipe(Effect.provideContext(protocol));
 });
 
 // The request never reached a server, so it changed nothing there.

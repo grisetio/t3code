@@ -194,6 +194,10 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  hashT3Instructions,
+  sanitizeWireTelemetry,
+} from "@t3tools/provider-core/server/wireTelemetry";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
 const CODEX_CAPACITY_MAX_RETRIES = 5;
@@ -1018,6 +1022,18 @@ function codexReasoningEffort(
   );
 }
 
+/** Hashes T3's own entries; `untrusted` ones hold notes an MCP app wrote. */
+function codexInstructionsHash(
+  additionalContext: CodexTurnStartParams["additionalContext"],
+): string | undefined {
+  const instructions = Object.values(additionalContext ?? {}).filter(
+    (entry) => entry.kind === "application",
+  );
+  return instructions.length === 0
+    ? undefined
+    : hashT3Instructions(instructions.map((entry) => entry.value).join("\n\n"));
+}
+
 export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTurnStartParams")(
   function* (input: {
     readonly nativeThreadId: string;
@@ -1618,6 +1634,7 @@ interface ActiveCodexTurnContext {
   readonly rootNodeId: OrchestrationV2ExecutionNode["id"];
   readonly subagent: CodexSubagentThreadContext | null;
   readonly startedAt: DateTime.Utc;
+  readonly t3InstructionsHash?: string | undefined;
   readonly runningCompactionItemIds: Set<string>;
   readonly runningWebSearchItems: Map<string, CodexWebSearchItem>;
   // Modern approval requests omit paths; keep the kinds without retaining patch bodies.
@@ -2713,15 +2730,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const subagentThreads = yield* Ref.make(new Map<string, CodexSubagentThreadContext>());
         const subagentSelections = new Map<string, Omit<ModelSelection, "instanceId">>();
         // A reroute names one turn; until new settings arrive, the thread's model is unknown.
-        const reroutedTurnModels = new Map<string, string>();
+        const turnReroutes = new Map<string, CodexSchema.V2ModelReroutedNotification>();
         const reroutedThreads = new Set<string>();
         const reportedTurnModel = (nativeThreadId: string, nativeTurnId: string) => {
-          const rerouted = reroutedTurnModels.get(nativeTurnId);
-          reroutedTurnModels.delete(nativeTurnId);
-          if (rerouted !== undefined) return rerouted;
+          const reroute = turnReroutes.get(nativeTurnId);
+          if (reroute !== undefined) return reroute.toModel;
           return reroutedThreads.has(nativeThreadId)
             ? undefined
             : subagentSelections.get(nativeThreadId)?.model;
+        };
+        const turnRefusal = (nativeTurnId: string) => {
+          const reroute = turnReroutes.get(nativeTurnId);
+          return reroute === undefined
+            ? undefined
+            : {
+                outcome: "fallback",
+                category: reroute.reason,
+                fromModel: reroute.fromModel,
+                toModel: reroute.toModel,
+              };
         };
         const pendingSubagentTurns = yield* Ref.make(
           new Map<string, ReadonlyArray<PendingCodexSubagentTurnStarted>>(),
@@ -3285,6 +3312,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             rootNodeId: input.turnInput.rootNodeId,
             subagent: null,
             startedAt: input.startedAt,
+            t3InstructionsHash: codexInstructionsHash(
+              (yield* Ref.get(additionalContextByThread)).get(openingNativeThreadId ?? ""),
+            ),
             itemPositions: new Map(),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
@@ -3351,6 +3381,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               status: "running",
               startedAt: input.startedAt,
               completedAt: null,
+              wire: sanitizeWireTelemetry({ t3InstructionsHash: context.t3InstructionsHash }),
             },
           });
           if (continuation !== undefined) {
@@ -6040,6 +6071,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   payload.tokenUsage,
                   DateTime.formatIso(now),
                 ),
+                // Stored before the turn ends, so a crash does not lose the reroute.
+                wire: sanitizeWireTelemetry({ refusal: turnRefusal(payload.turnId) }),
               },
             });
           }).pipe(Effect.orDie),
@@ -6059,7 +6092,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         );
         yield* client.handleServerNotification("model/rerouted", (payload) =>
           Effect.sync(() => {
-            reroutedTurnModels.set(payload.turnId, payload.toModel);
+            // A turn rerouted twice still names the model it was asked to use.
+            const { fromModel } = turnReroutes.get(payload.turnId) ?? payload;
+            turnReroutes.set(payload.turnId, { ...payload, fromModel });
             reroutedThreads.add(payload.threadId);
           }).pipe(Effect.andThen(updateSubagentSelection(payload.threadId, payload.toModel))),
         );
@@ -8136,7 +8171,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   executedModel,
                 ),
                 ...(executedModel === undefined ? {} : { model: executedModel }),
+                wire: sanitizeWireTelemetry({
+                  refusal: turnRefusal(input.nativeTurnId),
+                  t3InstructionsHash: input.context.t3InstructionsHash,
+                }),
               };
+              turnReroutes.delete(input.nativeTurnId);
               if (!holdsForGoal) {
                 yield* emitProviderEvent({
                   type: "provider_turn.updated",
@@ -9883,7 +9923,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* applyServiceTier(threadId, turnInput.modelSelection);
               const codexInput = yield* toCodexInput(
                 turnInput.message,
-                reroutedTurnModels.get(activeTurn.nativeTurnId) ??
+                turnReroutes.get(activeTurn.nativeTurnId)?.toModel ??
                   activeTurn.input.modelSelection.model,
               );
               // turn/steer takes no additionalContext, so notes the thread has not been sent go

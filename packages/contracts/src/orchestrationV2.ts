@@ -1493,6 +1493,30 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
 });
 export type OrchestrationV2ContextHandoff = typeof OrchestrationV2ContextHandoff.Type;
 
+/**
+ * What the provider's protocol reported about a turn, for auditing which model answered. Plain
+ * strings, because providers add values freely; adapters build it with `sanitizeWireTelemetry`.
+ * The Claude, Codex, and ACP adapters report it. An absent field means nothing was observed,
+ * never that the turn ran clean.
+ */
+export const OrchestrationV2WireTelemetry = Schema.Struct({
+  stopReason: Schema.optional(Schema.String),
+  /** `fallback`: another model answered. `blocked`: the refusal ended the request. */
+  refusal: Schema.optional(
+    Schema.Struct({
+      outcome: Schema.Literals(["fallback", "blocked"]),
+      /** `local` covers one subagent or side question, not the thread's own model. */
+      scope: Schema.optional(Schema.String),
+      category: Schema.optional(Schema.String),
+      fromModel: Schema.optional(Schema.String),
+      toModel: Schema.optional(Schema.String),
+    }),
+  ),
+  /** Hex SHA-256 of the instructions T3 gave the agent, without the user's message. */
+  t3InstructionsHash: Schema.optional(Schema.String),
+});
+export type OrchestrationV2WireTelemetry = typeof OrchestrationV2WireTelemetry.Type;
+
 export const OrchestrationV2ProviderTurn = Schema.Struct({
   id: ProviderTurnId,
   providerThreadId: ProviderThreadId,
@@ -1518,6 +1542,7 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   model: Schema.optional(TrimmedNonEmptyString),
   /** True when the provider dropped this turn's request before persisting it to native history. */
   promptDropped: Schema.optional(Schema.Literal(true)),
+  wire: Schema.optional(OrchestrationV2WireTelemetry),
 });
 export type OrchestrationV2ProviderTurn = typeof OrchestrationV2ProviderTurn.Type;
 
