@@ -61,7 +61,10 @@ query PullRequestCore(
   $number: Int!
   $headRef: String!
   $required: Boolean!
+  $requiredRules: Boolean!
   $requestedReviewers: Int!
+  $detailedChecks: Boolean!
+  $checks: Boolean!
   $mergeQueue: Boolean!
 ) {
   repository(owner: $owner, name: $name) {
@@ -145,9 +148,25 @@ query PullRequestCore(
       viewerCanUpdate
       viewerDidAuthor
       viewerCanUpdateBranch
+      # Required checks of branch protection and rulesets, on github.com only like `isRequired`. A
+      # required check not created on the head yet (a `needs:` job) is in no rollup context.
       baseRef {
         compare(headRef: $headRef) {
           behindBy
+        }
+        refUpdateRule @include(if: $requiredRules) {
+          requiredStatusCheckContexts
+        }
+        rules(first: 100) @include(if: $requiredRules) {
+          nodes {
+            parameters {
+              ... on RequiredStatusChecksParameters {
+                requiredStatusChecks {
+                  context
+                }
+              }
+            }
+          }
         }
       }
       reviewRequests(first: $requestedReviewers) {
@@ -181,8 +200,10 @@ query PullRequestCore(
       commits(last: 1) {
         nodes {
           commit {
-            statusCheckRollup {
-              contexts(first: 100) {
+            # A credential can be refused the contexts alone or the whole rollup.
+            statusCheckRollup @include(if: $checks) {
+              state
+              contexts(first: 100) @include(if: $detailedChecks) {
                 nodes {
                   ...CheckContext
                 }

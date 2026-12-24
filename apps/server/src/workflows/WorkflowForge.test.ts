@@ -1,5 +1,5 @@
 import { assert, it } from "@effect/vitest";
-import { IssueTrackerKind, ProjectId } from "@t3tools/contracts";
+import { IssueTrackerKind, ProjectId, type PullRequestCheck } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -84,3 +84,31 @@ it.effect("what a step does through the forge is kept against it, one key per th
     });
   }).pipe(Effect.provide(forge)),
 );
+
+it("a wait for checks stays open only while the host hides checks that may be running", () => {
+  const unlisted = (name: string, status: "pending" | "action-required") => ({
+    name,
+    status,
+    description: null,
+    url: null,
+    placeholder: true,
+  });
+  const standingWith = (...checks: ReadonlyArray<PullRequestCheck>) =>
+    WorkflowForge.standingOf({
+      state: "open",
+      mergeability: "mergeable",
+      url: "https://github.com/me/app/pull/7",
+      checks,
+    });
+  const overall = unlisted("Overall check status", "pending");
+  const hidden = standingWith(overall);
+  assert.equal(hidden.checks, "pending");
+  assert.isFalse(WorkflowForge.isSettled("checks", hidden, 60 * 60_000));
+  // One listed pass says nothing of the checks still hidden beside it.
+  const partial = { name: "lint", status: "success", description: null, url: null } as const;
+  assert.equal(standingWith(overall, partial).checks, "pending");
+  // An unread approval lookup on a PR with no CI still settles as having none.
+  const approval = standingWith(unlisted("Workflow approval status", "action-required"));
+  assert.equal(approval.checks, "none");
+  assert.isTrue(WorkflowForge.isSettled("checks", approval, 2 * 60_000));
+});

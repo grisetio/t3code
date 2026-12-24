@@ -36,6 +36,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -273,7 +274,12 @@ describe("orchestrator MCP toolkit", () => {
           model: codexModel,
         }),
       ]);
-      const layerTest = layerOrchestratorToolkit.pipe(
+      const layerTest = Layer.mergeAll(
+        layerOrchestratorToolkit,
+        McpHttpServer.layerThreadToolkit.pipe(
+          Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        ),
+      ).pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(layerOrchestration),
         Layer.provide(
@@ -829,6 +835,14 @@ describe("orchestrator MCP toolkit", () => {
             .filter(({ fields }) => fields.includes("runs") || fields.includes("contextTransfers"))
             .map(({ threadId }) => threadId),
         ).toEqual([delegated.childThreadId]);
+
+        // Archiving detaches the provider session, so it must not land under the caller's own turn.
+        const beforeSelfArchive = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(beforeSelfArchive.runs.map((run) => run.status)).toContain("running");
+        const selfArchive = yield* invoke("t3_thread_organize", { action: "archive" });
+        expect(selfArchive.structuredContent).toEqual({ archivesWhenTurnEnds: true });
+        const afterSelfArchive = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(afterSelfArchive.thread.archivedAt).toBeNull();
       }).pipe(Effect.provide(layerTest));
     }),
   );

@@ -30,6 +30,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { McpSchema, type Tool } from "effect/ai";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 
 import * as GitManager from "../../../git/GitManager.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
@@ -48,7 +49,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import * as PullRequestsHandlers from "./handlers.ts";
-import { PullRequestsToolkit } from "./tools.ts";
+import { CHECKS_UNAVAILABLE_WATCH_NEXT, PullRequestsToolkit } from "./tools.ts";
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
@@ -57,14 +58,17 @@ const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(7));
 
 const invocation = (
   capabilities: ReadonlyArray<McpInvocationContext.McpCapability>,
+  inThread: boolean,
 ): McpInvocationContext.McpInvocationScope => ({
   environmentId: EnvironmentId.make("environment-1"),
   requestNamespace: "provider-session-1",
-  thread: {
-    threadId: THREAD_ID,
-    providerSessionId: "provider-session-1",
-    providerInstanceId: ProviderInstanceId.make("codex"),
-  },
+  thread: inThread
+    ? {
+        threadId: THREAD_ID,
+        providerSessionId: "provider-session-1",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      }
+    : undefined,
   client: undefined,
   capabilities: new Set(capabilities),
   issuedAt: 1,
@@ -185,8 +189,21 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       yield* Ref.update(commands, (recorded) => [...recorded, command]);
       return { sequence: 1, storedEvents: [] };
     });
+  const layerWatchDependencies = Layer.mergeAll(
+    Layer.mock(Orchestrator.OrchestratorV2)({
+      getThreadShell: (id) =>
+        Effect.succeed(id === thread?.id ? v2PullRequestThread(thread) : null),
+      dispatch,
+    }),
+    Layer.mock(PullRequestService.PullRequestService)({
+      addressedProject: () => Effect.succeed(project ?? undefined),
+      ...options.pullRequests,
+    }),
+    Layer.succeed(SecureRandom.SecureRandom, testCrypto),
+  );
   const layerDependencies = Layer.mergeAll(
-    Layer.mock(PullRequestWatchService.PullRequestWatchService)({}),
+    layerWatchDependencies,
+    PullRequestWatchService.layer.pipe(Layer.provide(layerWatchDependencies)),
     Layer.mock(ProjectService.ProjectService)({
       getShell: () => Effect.succeed(Option.fromNullishOr(project)),
       listShells: () => Effect.succeed(options.projects ?? (project ? [project] : [])),
@@ -209,15 +226,6 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
           ),
         ),
     }),
-    Layer.mock(Orchestrator.OrchestratorV2)({
-      getThreadShell: (id) =>
-        Effect.succeed(id === thread?.id ? v2PullRequestThread(thread) : null),
-      dispatch,
-    }),
-    Layer.mock(PullRequestService.PullRequestService)({
-      addressedProject: () => Effect.succeed(project ?? undefined),
-      ...options.pullRequests,
-    }),
     Layer.mock(GitManager.GitManager)({
       pullRequestDetail: ({ reference }) =>
         options.pullRequests?.detail?.({ ...reference, allowStale: false }) ??
@@ -235,7 +243,6 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
           extraRoots: [],
         }),
     }),
-    Layer.succeed(SecureRandom.SecureRandom, testCrypto),
     NodeServices.layer,
     ServerSettings.layerTest({}, options.managedPolicy),
     McpToolAccessTestkit.liveThreadsLayer,
@@ -251,6 +258,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     name: Name,
     params: Parameters<typeof toolkit.handle<Name>>[1],
     capabilities: ReadonlyArray<McpInvocationContext.McpCapability> = ["pull-requests"],
+    inThread = true,
   ) =>
     toolkit.handle(name, params).pipe(
       Stream.unwrap,
@@ -258,7 +266,10 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       Effect.map(
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof PullRequestsToolkit.tools)[Name]>,
       ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(
+        McpInvocationContext.McpInvocationContext,
+        invocation(capabilities, inThread),
+      ),
       Effect.provide(layerDependencies),
     );
   return { commands, guideRequests, call };
@@ -492,6 +503,23 @@ describe("pull request toolkit handlers", () => {
       expect(yield* Ref.get(harness.commands)).toMatchObject([
         { type: "thread.pull-request.unlink", number: 5 },
       ]);
+    }),
+  );
+
+  it.effect("takes a number alone as the project's own PR, but not on another host", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ thread: makeThread([makeLink(5)]) });
+      expect(yield* harness.call("unlink_pull_request", { number: 5 })).toEqual({
+        host: "github.com",
+        repository: "t3tools/t3code",
+        number: 5,
+        wasLinked: true,
+      });
+      expect(
+        yield* harness
+          .call("unlink_pull_request", { host: "gitlab.com", number: 5 })
+          .pipe(Effect.flip),
+      ).toMatchObject({ _tag: "PullRequestTargetIncompleteError" });
     }),
   );
 
@@ -878,6 +906,62 @@ describe("source control tools", () => {
         .call("pull_request_read", { cursor: "not-a-cursor" })
         .pipe(Effect.flip);
       expect(invalid._tag).toBe("PullRequestCursorInvalidError");
+    }),
+  );
+
+  it.effect("reads the branch PR's guide when the call names none", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ thread: branchThread });
+      expect(yield* harness.call("read_pull_request_guide", {})).toMatchObject({
+        repository: "t3tools/t3code",
+        number: 42,
+      });
+
+      const none = yield* makeHarness();
+      expect(yield* none.call("read_pull_request_guide", {}).pipe(Effect.flip)).toMatchObject({
+        _tag: "PullRequestBranchHasNoneError",
+      });
+
+      // Unlinking and starting a run must not guess, and a client outside a thread has no branch.
+      const unlink = yield* harness.call("unlink_pull_request", {}).pipe(Effect.flip);
+      const outside = yield* harness
+        .call("read_pull_request_guide", {}, ["pull-requests"], false)
+        .pipe(Effect.flip);
+      expect(outside.message).toBe(unlink.message);
+      const { guides } = yield* harness.call("write_pull_request_guides", { pullRequests: [{}] });
+      expect(guides).toMatchObject([{ outcome: "failed", detail: unlink.message }]);
+      expect(yield* Ref.get(harness.commands)).toEqual([]);
+      expect(yield* Ref.get(harness.guideRequests)).toEqual([]);
+    }),
+  );
+
+  it.effect("watches the branch PR and says when its checks cannot be read", () =>
+    Effect.gen(function* () {
+      const detail = "Resource not accessible by personal access token";
+      const harness = yield* makeHarness({
+        thread: branchThread,
+        pullRequests: {
+          summary: () =>
+            Effect.fail(
+              new PullRequestOperationError({
+                operation: "summary",
+                detail,
+                cause: new PullRequestProviderError({
+                  provider: SourceControlProviderKind.make("github"),
+                  operation: "getChangeRequestSummary",
+                  reason: "forbidden",
+                  detail,
+                }),
+              }),
+            ),
+        },
+      });
+      const result = yield* harness.call("watch_pull_request", {});
+      expect(result).toMatchObject({ number: 42, next: CHECKS_UNAVAILABLE_WATCH_NEXT });
+      expect(result).not.toHaveProperty("checksUnavailable");
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        { type: "thread.pull-request.watch", number: 42, watching: true },
+      ]);
     }),
   );
 

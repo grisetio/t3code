@@ -34,7 +34,12 @@ import * as GitManager from "../../../git/GitManager.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as PullRequestWatchService from "../../../pullRequest/PullRequestWatchService.ts";
-import { resolveTarget, type ResolvedTarget } from "../../../pullRequest/pullRequestTarget.ts";
+import {
+  namesPullRequest,
+  resolveBranchTarget,
+  resolveTarget,
+  type ResolvedTarget,
+} from "../../../pullRequest/pullRequestTarget.ts";
 import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../../../pullRequest/PullRequestService.ts";
 import { reviewPositionInPatch } from "../../../pullRequest/pullRequestReviewPosition.ts";
@@ -42,7 +47,6 @@ import {
   ownPullRequestRepositories,
   pullRequestSyncKey,
 } from "../../../pullRequest/pullRequestSyncKey.ts";
-import { sourceControlDefinitions } from "../../../sourceControl/sourceControlDefinitions.ts";
 import {
   normalizeThreadPullRequestKey,
   resolveThreadPullRequestChains,
@@ -60,7 +64,6 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { threadNotFound } from "../../threadAccess.ts";
 import {
   type ListThreadPullRequestsResult,
-  PullRequestBranchHasNoneError,
   PullRequestCursorInvalidError,
   PullRequestForgeError,
   type PullRequestLocalFailure,
@@ -80,6 +83,7 @@ import {
   type ThreadPullRequestEntry,
   alreadyEndedWatchNext,
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
+  CHECKS_UNAVAILABLE_WATCH_NEXT,
   snoozedUnwatchNext,
   CHILD_PULL_REQUEST_REPORT_NEXT,
 } from "./tools.ts";
@@ -541,14 +545,16 @@ const make = Effect.gen(function* () {
     return yield* watches
       .setWatching({ threadId, target: input, watching, until: input.until })
       .pipe(
-        Effect.map((result) =>
+        Effect.map(({ checksUnavailable, ...result }) =>
           result.state !== undefined
             ? { ...result, next: alreadyEndedWatchNext(result.state) }
             : result.checksState === "passing"
               ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }
-              : result.snoozedUntil !== undefined
-                ? { ...result, next: snoozedUnwatchNext(result.snoozedUntil) }
-                : result,
+              : checksUnavailable === true
+                ? { ...result, next: CHECKS_UNAVAILABLE_WATCH_NEXT }
+                : result.snoozedUntil !== undefined
+                  ? { ...result, next: snoozedUnwatchNext(result.snoozedUntil) }
+                  : result,
         ),
         Effect.catchTags({
           PullRequestWatchThreadNotFoundError: (error) =>
@@ -732,6 +738,14 @@ const make = Effect.gen(function* () {
     return comments.map((comment) => placed.get(comment)!);
   });
 
+  const branchTarget = (
+    thread: OrchestrationV2ThreadShell,
+    project: OrchestrationProjectShell | undefined,
+  ) =>
+    resolveBranchTarget(thread, project, (ref) =>
+      pullRequests.summary(ref).pipe(Effect.mapError(forgeFailure)),
+    );
+
   /** The thread's checkout, its project, and the PR the input names (default: the branch's). */
   const locate = Effect.fn("PullRequestsToolkit.locate")(function* (input: ThreadPullRequestInput) {
     const thread = yield* requireThread(PullRequestForgeError, undefined);
@@ -739,40 +753,16 @@ const make = Effect.gen(function* () {
     if (project === undefined) {
       return yield* new PullRequestProjectNotFoundError({ repository: input.repository ?? "" });
     }
-    // Status sync sets branchPullRequest later, so a PR this thread just opened counts too,
-    // unless it is another branch's.
-    const opened =
-      thread.branchPullRequest === null || thread.branchPullRequest === undefined
-        ? threadPullRequestsOf(thread).findLast(
-            (link) =>
-              link.source === "created" &&
-              (link.snapshot === null || link.snapshot.headBranch === thread.branch),
-          )
-        : undefined;
-    const branchPullRequest = thread.branchPullRequest ?? opened ?? null;
-    const branchRepository =
-      project.repositoryIdentity == null
-        ? undefined
-        : (sourceControlDefinitions.repositorySelector(project.repositoryIdentity) ?? undefined);
-    const named =
-      input.number !== undefined
-        ? { number: input.number, repository: input.repository ?? branchRepository }
-        : branchPullRequest === null
-          ? null
-          : { number: branchPullRequest.number, repository: branchPullRequest.repository };
-    if (named === null) return yield* new PullRequestBranchHasNoneError();
-    const target = yield* resolveTarget(named, project);
+    const target =
+      input.number === undefined
+        ? yield* branchTarget(thread, project)
+        : yield* resolveTarget({ number: input.number, repository: input.repository }, project);
     const ref: PullRequestRef = {
       projectId: project.id,
       host: target.host,
       repository: target.repository,
       number: target.number,
     };
-    if (input.number === undefined && opened !== undefined && opened.snapshot === null) {
-      // Not synced yet, so only the host knows which branch it was opened from.
-      const summary = yield* pullRequests.summary(ref).pipe(Effect.mapError(forgeFailure));
-      if (summary.headBranch !== thread.branch) return yield* new PullRequestBranchHasNoneError();
-    }
     return { thread, project, target, ref };
   });
 
@@ -1163,7 +1153,13 @@ const make = Effect.gen(function* () {
     ),
     read_pull_request_guide: McpToolAccess.reads((input) =>
       Effect.gen(function* () {
-        const [entry] = yield* locateAll([input]);
+        const scope = yield* McpInvocationContext.requireMcpCapability("pull-requests");
+        let named: Parameters<typeof locateAll>[0][number] = input;
+        if (scope.thread !== undefined && !namesPullRequest(input)) {
+          const thread = yield* requireThread(PullRequestForgeError, undefined);
+          named = yield* branchTarget(thread, yield* projectOf(thread, PullRequestForgeError));
+        }
+        const [entry] = yield* locateAll([named]);
         if (entry !== undefined && entry.target === null) {
           return yield* new PullRequestGuideFailedError({ detail: entry.failure ?? "" });
         }

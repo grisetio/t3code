@@ -2903,6 +2903,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
                     {
                       commit: {
                         statusCheckRollup: {
+                          state: "FAILURE",
                           contexts: {
                             nodes: [
                               checkRun({
@@ -2998,11 +2999,16 @@ layer("GitHubPullRequestApi.layer", (it) => {
             output(
               encodeJson(
                 coreResponse({
+                  baseRef: {
+                    compare: null,
+                    refUpdateRule: { requiredStatusCheckContexts: ["Done"] },
+                  },
                   commits: {
                     nodes: [
                       {
                         commit: {
                           statusCheckRollup: {
+                            state: "SUCCESS",
                             contexts: {
                               nodes: [checkRun({ name: "first", conclusion: "SUCCESS" })],
                               pageInfo: { hasNextPage: true, endCursor: "c1" },
@@ -3035,10 +3041,11 @@ layer("GitHubPullRequestApi.layer", (it) => {
           expect(variablesOf("PullRequestCore").map((v) => v["requestedReviewers"])).toEqual([
             100, 0,
           ]);
-        expect(detail.checks.map((check) => check.name).sort()).toEqual(["first", "last"]);
+        expect(detail.checks.map((check) => check.name).sort()).toEqual(["Done", "first", "last"]);
+        expect(detail.checks.find((check) => check.name === "Done")?.status).toBe("pending");
         expect(detail.checksState).toBe("failing");
         expect(detail.checksTruncated).toBe(false);
-        expect(variablesOf("CheckContexts")).toEqual([
+        expect(variablesOf("PullRequestCheckContexts")).toEqual([
           expect.objectContaining({ number: 7, after: "c1" }),
         ]);
         expect(mockedExecute).toHaveBeenCalledTimes(refused ? 3 : 2);
@@ -3050,6 +3057,168 @@ layer("GitHubPullRequestApi.layer", (it) => {
           expect(mockedExecute).toHaveBeenCalledTimes(4);
         }
       }),
+  );
+
+  const refusedRules = {
+    ...refusedReviewer,
+    path: ["repository", "pullRequest", "baseRef", "rules"],
+  };
+  const refusedChecks = (
+    suffix: ReadonlyArray<string | number> = [],
+    message = "Resource not accessible by personal access token",
+  ) => ({
+    type: "FORBIDDEN",
+    message,
+    path: [
+      "repository",
+      "pullRequest",
+      "commits",
+      "nodes",
+      0,
+      "commit",
+      "statusCheckRollup",
+      ...suffix,
+    ],
+  });
+  const refusedContexts = refusedChecks(["contexts"]);
+  const rollupOf = (rollup: unknown) =>
+    coreResponse({ body: "Keep the description", commits: { nodes: [{ commit: rollup }] } });
+  const contextsPage = (hasNextPage: boolean) => ({
+    statusCheckRollup: {
+      state: "SUCCESS",
+      contexts: {
+        nodes: [checkRun({ name: "lint", conclusion: "SUCCESS" })],
+        pageInfo: { hasNextPage, endCursor: hasNextPage ? "c1" : null },
+      },
+    },
+  });
+  const allChecks = contextsPage(false);
+  const stateOnly = { statusCheckRollup: { state: "SUCCESS" } };
+
+  // Each row's last three are the reads GitHub was left with: rules, contexts, rollup.
+  it.effect.each([
+    { name: "rules", refused: [[refusedRules]], rollup: allChecks, left: [100, false, true, true] },
+    {
+      name: "contexts",
+      refused: [[refusedContexts]],
+      rollup: stateOnly,
+      left: [100, true, false, true],
+    },
+    {
+      name: "each-context",
+      refused: [[refusedChecks(["contexts", "nodes", 0]), refusedChecks(["contexts", "nodes", 1])]],
+      rollup: stateOnly,
+      left: [100, true, false, true],
+    },
+    { name: "rollup", refused: [[refusedChecks()]], rollup: {}, left: [100, true, false, false] },
+    {
+      name: "rules-contexts-and-reviewer",
+      refused: [[refusedRules, refusedContexts, refusedReviewer]],
+      rollup: stateOnly,
+      left: [0, false, false, true],
+    },
+    {
+      name: "contexts-then-rollup-and-rules",
+      refused: [[refusedContexts], [refusedChecks(), refusedRules]],
+      rollup: {},
+      left: [100, false, false, false],
+    },
+  ])(
+    "reads the rest of the detail once and remembers what was refused: $name",
+    ({ name, refused, rollup, left }) =>
+      Effect.gen(function* () {
+        for (const errors of refused) {
+          mockedExecute.mockReturnValueOnce(
+            Effect.succeed(output(encodeJson({ data: null, errors }))),
+          );
+        }
+        mockedExecute.mockReturnValue(Effect.succeed(output(encodeJson(rollupOf(rollup)))));
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        const input = { ...pullRequestInput, repository: `acme/refused-${name}` };
+        const detail = yield* cli.getPullRequestDetail(input);
+        expect(detail.body).toBe("Keep the description");
+        expect(detail.checksState).toBe("statusCheckRollup" in rollup ? "passing" : null);
+        expect(detail.checks.map((check) => check.name)).toEqual([
+          rollup === allChecks ? "lint" : "Overall check status",
+        ]);
+        yield* cli.getPullRequestDetail(input);
+        const reads = variablesOf("PullRequestCore");
+        expect(reads).toHaveLength(refused.length + 2);
+        for (const read of reads.slice(-2)) {
+          expect([
+            read["requestedReviewers"],
+            read["requiredRules"],
+            read["detailedChecks"],
+            read["checks"],
+          ]).toEqual(left);
+          expect(read["required"]).toBe(true);
+        }
+      }),
+  );
+
+  it.effect("falls back to the overall state when a later check page is refused with a 403", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(output(encodeJson(rollupOf(contextsPage(true))))),
+      );
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(
+          output(encodeJson({ data: null, errors: [refusedContexts] }), false, false, {}, 403),
+        ),
+      );
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(rollupOf(stateOnly)))));
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const detail = yield* cli.getPullRequestDetail({
+        ...pullRequestInput,
+        repository: "acme/refused-later-page",
+      });
+      expect(detail.checks.map((check) => check.name)).toEqual(["Overall check status"]);
+      expect(detail.checksTruncated).toBe(false);
+    }),
+  );
+
+  it.effect.each([
+    { name: "generic-forbidden", errors: [refusedChecks(["contexts"], "Forbidden")] },
+    { name: "unrelated-path", errors: [refusedChecks(["contexts", "totalCount"])] },
+    {
+      name: "unrelated-error",
+      errors: [refusedContexts, { type: "INTERNAL", message: "Internal server error" }],
+    },
+  ])("does not mask other check errors: $name", ({ name, errors }) =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson({ data: null, errors }))));
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const error = yield* Effect.flip(
+        cli.getPullRequestDetail({ ...pullRequestInput, repository: `acme/checks-error-${name}` }),
+      );
+      expect(error._tag).toBe("GitHubApiResponseError");
+      expect(mockedExecute).toHaveBeenCalledOnce();
+    }),
+  );
+
+  it.effect("classifies a refused summary read as a forbidden API response", () =>
+    Effect.gen(function* () {
+      const refusal = refusedChecks();
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(
+          output(
+            encodeJson({
+              data: null,
+              errors: [{ ...refusal, path: ["_0_repository", ...refusal.path.slice(1)] }],
+            }),
+          ),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const summary = yield* cli
+        .getPullRequestSummary({ ...pullRequestInput, repository: "acme/summary-rollup-refused" })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      expect(yield* Effect.flip(Fiber.join(summary))).toMatchObject({
+        _tag: "GitHubApiResponseError",
+        githubErrorTypes: ["FORBIDDEN"],
+      });
+    }),
   );
 
   it.effect("pages an oversized patch by file rather than handing back a severed one", () =>

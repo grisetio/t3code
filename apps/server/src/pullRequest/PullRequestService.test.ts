@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import type {
   OrchestrationProjectShell,
+  PullRequestCheck,
   PullRequestReviewCapabilities,
   PullRequestReviewerCapabilities,
 } from "@t3tools/contracts";
@@ -146,6 +147,55 @@ it.effect("reads maintainer edits and changes them through the update command", 
     assert.strictEqual((yield* service.detail(ref)).maintainerCanModify, true);
     yield* service.update({ ...ref, maintainerCanModify: false });
     assert.strictEqual((yield* service.detail(ref)).maintainerCanModify, false);
+  }),
+);
+
+it.effect("bypasses the cached detail when confirming a freshly pushed head", () =>
+  Effect.gen(function* () {
+    let headSha = "aaaa111";
+    let checks: ReadonlyArray<PullRequestCheck> = [
+      { name: "Done", status: "success", description: null, url: null, required: true },
+    ];
+    let reads = 0;
+    const provider = fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+      getChangeRequest: () =>
+        Effect.sync(() => {
+          reads += 1;
+          return { ...hostedChangeRequest("Body"), headSha, checks };
+        }),
+    });
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/w", repository: "acme/web" })],
+      providers: [provider],
+    });
+    const ref = {
+      projectId: "p1" as ProjectId,
+      repository: "acme/web",
+      number: 1,
+      allowStale: false,
+    };
+    assert.strictEqual((yield* service.detail(ref)).headSha, "aaaa111");
+    assert.strictEqual(reads, 1);
+
+    headSha = "bbbb222";
+    checks = [
+      { name: "bot", status: "success", description: null, url: null },
+      { name: "Done", status: "pending", description: null, url: null, required: true },
+    ];
+    // Within TTL, cached detail still returns the previous head; bypassCache reaches the provider.
+    assert.strictEqual((yield* service.detail(ref)).headSha, "aaaa111");
+    assert.strictEqual(reads, 1);
+    const fresh = yield* service.detail(ref, { bypassCache: true });
+    assert.strictEqual(reads, 2);
+    assert.strictEqual(fresh.headSha, "bbbb222");
+    assert.deepEqual(
+      fresh.checks.map((check) => [check.name, check.status]),
+      [
+        ["bot", "success"],
+        ["Done", "pending"],
+      ],
+    );
+    assert.strictEqual((yield* service.detail(ref)).headSha, "bbbb222");
   }),
 );
 

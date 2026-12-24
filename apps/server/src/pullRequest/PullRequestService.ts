@@ -251,7 +251,13 @@ export class PullRequestService extends Context.Service<
     readonly withSharedProjectReads: <A, E, R>(
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
-    readonly detail: (input: PullRequestRef) => Effect.Effect<PullRequestDetail, PullRequestError>;
+    readonly detail: (
+      input: PullRequestRef,
+      options?: {
+        /** Registration preflights must reach the provider despite a cached detail from an earlier head. */
+        readonly bypassCache?: boolean;
+      },
+    ) => Effect.Effect<PullRequestDetail, PullRequestError>;
     readonly preview: (
       input: PullRequestRef,
     ) => Effect.Effect<PullRequestPreview, PullRequestError>;
@@ -3969,10 +3975,20 @@ export const make = Effect.gen(function* () {
         }),
       ),
     );
-  const detail: PullRequestService["Service"]["detail"] = (input) => {
+  const detail: PullRequestService["Service"]["detail"] = (input, options) => {
     const key = refCacheKey(input);
     // Skip reads older than strict summaries; caching them would preserve regressions without asking the host again.
-    const read = Cache.get(detailCache, key).pipe(
+    const read = (
+      options?.bypassCache === true
+        ? detailUncached(input).pipe(
+            Effect.tap((value) =>
+              Cache.set(detailCache, key, value).pipe(
+                Effect.andThen(Cache.invalidate(checksCache, key)),
+              ),
+            ),
+          )
+        : Cache.get(detailCache, key)
+    ).pipe(
       Effect.tap((value) => {
         if (value.state === "merged") noteMerged(input);
         const summary = summaryFromDetail(value, lastGoodSummary.peek(key));
@@ -3985,7 +4001,7 @@ export const make = Effect.gen(function* () {
         );
       }),
     );
-    return input.allowStale === false
+    return options?.bypassCache === true || input.allowStale === false
       ? read.pipe(Effect.tap((value) => lastGoodDetail.record(key, value)))
       : lastGoodDetail.serveHeld(key, read);
   };

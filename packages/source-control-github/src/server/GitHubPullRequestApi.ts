@@ -345,27 +345,66 @@ const isGitHubServerError = (error: unknown): boolean =>
 const isMissingPullRef = ({ path, type }: GraphQLClientError.GraphQLError): boolean =>
   type === "NOT_FOUND" && path?.join(".") === "repository.pullRequest.baseRef.compare";
 
-const isRefusedRequestedReviewersOnly = (error: unknown): boolean =>
-  isGraphQlClientError(error) &&
-  error.reason._tag === "ResponseError" &&
-  error.reason.status === 200 &&
-  // A missing pull ref can come along; the retried read tolerates it.
-  error.reason.errors.every((graphQlError) => {
-    const { path, type } = graphQlError;
-    return (
-      isMissingPullRef(graphQlError) ||
-      (type === "FORBIDDEN" &&
-        path?.length === 6 &&
-        path[0] === "repository" &&
-        path[1] === "pullRequest" &&
-        path[2] === "reviewRequests" &&
-        path[3] === "nodes" &&
-        typeof path[4] === "number" &&
-        Number.isInteger(path[4]) &&
-        path[4] >= 0 &&
-        path[5] === "requestedReviewer")
-    );
-  });
+/** What a credential can be refused while GitHub still answers the rest of a pull request. */
+type OptionalSelection = "requested-reviewers" | "required-rules" | "check-contexts" | "checks";
+
+const isIndex = (segment: string | number | undefined) =>
+  typeof segment === "number" && Number.isInteger(segment) && segment >= 0;
+
+/** The optional selection an error refuses, or null when the error is about anything else. */
+function refusedSelectionOf({
+  message,
+  path,
+  type,
+}: GraphQLClientError.GraphQLError): OptionalSelection | null {
+  if (type !== "FORBIDDEN" || path?.[0] !== "repository" || path[1] !== "pullRequest") return null;
+  const [field, child, index, leaf, ...rest] = path.slice(2);
+  if (field === "reviewRequests") {
+    return child === "nodes" && isIndex(index) && leaf === "requestedReviewer" && rest.length === 0
+      ? "requested-reviewers"
+      : null;
+  }
+  if (field === "baseRef") {
+    return child === "refUpdateRule" || child === "rules" ? "required-rules" : null;
+  }
+  if (
+    field !== "commits" ||
+    child !== "nodes" ||
+    !isIndex(index) ||
+    leaf !== "commit" ||
+    rest[0] !== "statusCheckRollup" ||
+    (message !== "Resource not accessible by personal access token" &&
+      message !== "Resource not accessible by integration")
+  ) {
+    return null;
+  }
+  if (rest.length === 1) return "checks";
+  // GitHub refuses the whole connection or each check in it.
+  return rest[1] === "contexts" &&
+    (rest.length === 2 || (rest.length === 4 && rest[2] === "nodes" && isIndex(rest[3])))
+    ? "check-contexts"
+    : null;
+}
+
+/** Every optional selection an answer was refused, or none when anything else failed as well. */
+function refusedSelections(error: unknown): ReadonlySet<OptionalSelection> {
+  const refused = new Set<OptionalSelection>();
+  if (
+    !isGraphQlClientError(error) ||
+    error.reason._tag !== "ResponseError" ||
+    (error.reason.status !== 200 && error.reason.status !== 403)
+  ) {
+    return refused;
+  }
+  for (const graphQlError of error.reason.errors) {
+    // A missing pull ref can come along; the retried read tolerates it.
+    if (isMissingPullRef(graphQlError)) continue;
+    const selection = refusedSelectionOf(graphQlError);
+    if (selection === null) return new Set();
+    refused.add(selection);
+  }
+  return refused;
+}
 
 const isMissingPullRefOnly = <E>(
   error: E,
@@ -1593,23 +1632,19 @@ export const make = Effect.gen(function* () {
    */
   const readAllCheckContexts = Effect.fn("GitHubPullRequestApi.readAllCheckContexts")(function* (
     input: Parameters<GitHubPullRequestApi["Service"]["getPullRequestDetail"]>[0],
-    allowReserve: boolean,
     first: NonNullable<ReturnType<typeof toPullRequestCheckContextsPage>>,
   ) {
     const { owner, name } = parseRepositorySelector(input.repository);
-    const target = { ...input, operation: "getPullRequestDetail", allowReserve };
     const contexts = [...first.contexts];
     let after = first.nextCursor;
     for (let page = 1; after !== null && page < CHECK_CONTEXT_PAGES; page++) {
-      const result = yield* client
-        .PullRequestCheckContexts({
-          owner,
-          name,
-          number: input.number,
-          required: asksRequired(input.host),
-          after,
-        })
-        .pipe(graphql(target));
+      const result = yield* client.PullRequestCheckContexts({
+        owner,
+        name,
+        number: input.number,
+        required: asksRequired(input.host),
+        after,
+      });
       const next = toPullRequestCheckContextsPage(result);
       if (next === null || next.headSha !== first.headSha) {
         return yield* readError(
@@ -1625,73 +1660,85 @@ export const make = Effect.gen(function* () {
     return { contexts, truncated: first.nextCursor === null || after !== null };
   });
 
-  // GitHub refuses a requested-reviewer list holding a team the viewer cannot see. Remember the
-  // refusal so later reads of that pull request skip straight to the read without reviewers.
-  const refusedReviewers = yield* Cache.make({
-    capacity: 512,
+  // Some credentials are refused parts of a pull request, such as a reviewer team the viewer cannot
+  // see, and one refused part fails the whole answer. Remember each refusal so later reads leave
+  // that part out up front.
+  const refusals = yield* Cache.make({
+    capacity: 1_024,
     timeToLive: "10 minutes",
     lookup: (_key: string) => Effect.void,
   });
-  const readRequestedReviewers = Effect.fn("GitHubPullRequestApi.readRequestedReviewers")(
-    function* <A, E, R>(
-      input: { readonly host: string; readonly repository: string; readonly number: number },
-      wanted: number,
-      read: (requestedReviewers: number) => Effect.Effect<A, E, R>,
-    ) {
-      const host = normalizeHost(input.host);
-      const { fingerprint } = yield* api.credential(host);
-      const key = `${fingerprint}\0${host}\0${input.repository.toLowerCase()}\0${input.number}`;
-      if (yield* Cache.has(refusedReviewers, key)) return yield* read(0);
-      return yield* read(wanted).pipe(
-        Effect.catchIf(isRefusedRequestedReviewersOnly, () =>
-          Cache.set(refusedReviewers, key, undefined).pipe(Effect.andThen(read(0))),
-        ),
+  const readPermitted = Effect.fn("GitHubPullRequestApi.readPermitted")(function* <A, E, R>(
+    input: { readonly host: string; readonly repository: string; readonly number: number },
+    read: (refused: ReadonlySet<OptionalSelection>) => Effect.Effect<A, E, R>,
+  ) {
+    const host = normalizeHost(input.host);
+    const { fingerprint } = yield* api.credential(host);
+    // A hidden reviewer affects its own pull request; the rest is access to the repository.
+    const keyOf = (selection: OptionalSelection) =>
+      [
+        fingerprint,
+        host,
+        input.repository.toLowerCase(),
+        selection,
+        ...(selection === "requested-reviewers" ? [input.number] : []),
+      ].join("\0");
+    const attempt = (refused: ReadonlySet<OptionalSelection>): Effect.Effect<A, E, R> =>
+      read(refused).pipe(
+        Effect.catch((error) => {
+          const added = [...refusedSelections(error)].filter((part) => !refused.has(part));
+          return added.length === 0
+            ? Effect.fail(error)
+            : Effect.forEach(added, (part) => Cache.set(refusals, keyOf(part), undefined), {
+                discard: true,
+              }).pipe(Effect.andThen(attempt(new Set([...refused, ...added]))));
+        }),
       );
-    },
-  );
-
-  const getPullRequestDetail: GitHubPullRequestApi["Service"]["getPullRequestDetail"] = (input) => {
-    const { owner, name } = parseRepositorySelector(input.repository);
-    const operation = "getPullRequestDetail";
-    const read = (requestedReviewers: number) =>
-      client
-        .PullRequestCore({
-          owner,
-          name,
-          number: input.number,
-          headRef: `refs/pull/${input.number}/head`,
-          required: asksRequired(input.host),
-          requestedReviewers,
-          mergeQueue: input.host.toLowerCase() === "github.com",
-        })
-        .pipe(toleratingMissingPullRef(decodePullRequestCore));
-    return SourceControlRateLimit.Interactive.pipe(
-      Effect.flatMap((allowReserve) =>
-        readRequestedReviewers(input, 100, read).pipe(
-          graphql({ ...input, operation, allowReserve }),
-          Effect.flatMap((result) =>
-            found({ ...input, operation })(toPullRequestCore(result)).pipe(
-              Effect.filterOrElse(
-                (core) => !core.checksTruncated,
-                (core) =>
-                  readAllCheckContexts(
-                    input,
-                    allowReserve,
-                    toPullRequestCheckContextsPage(result)!,
-                  ).pipe(
-                    Effect.map((all) => ({
-                      ...core,
-                      ...pullRequestChecksFromContexts(all.contexts),
-                      checksTruncated: all.truncated,
-                    })),
-                  ),
-              ),
-            ),
-          ),
-        ),
-      ),
+    const known = yield* Effect.filter(
+      ["requested-reviewers", "required-rules", "check-contexts", "checks"] as const,
+      (selection) => Cache.has(refusals, keyOf(selection)),
     );
-  };
+    return yield* attempt(new Set(known));
+  });
+
+  const getPullRequestDetail: GitHubPullRequestApi["Service"]["getPullRequestDetail"] = Effect.fn(
+    "GitHubPullRequestApi.getPullRequestDetail",
+  )(function* (input) {
+    const { owner, name } = parseRepositorySelector(input.repository);
+    const target = {
+      ...input,
+      operation: "getPullRequestDetail",
+      allowReserve: yield* SourceControlRateLimit.Interactive,
+    };
+    const required = asksRequired(input.host);
+    return yield* readPermitted(input, (refused) =>
+      Effect.gen(function* () {
+        const checks = !refused.has("checks");
+        const result = yield* client
+          .PullRequestCore({
+            owner,
+            name,
+            number: input.number,
+            headRef: `refs/pull/${input.number}/head`,
+            required,
+            requiredRules: required && !refused.has("required-rules"),
+            requestedReviewers: refused.has("requested-reviewers") ? 0 : 100,
+            detailedChecks: checks && !refused.has("check-contexts"),
+            checks,
+            mergeQueue: input.host.toLowerCase() === "github.com",
+          })
+          .pipe(toleratingMissingPullRef(decodePullRequestCore));
+        const core = yield* found(target)(toPullRequestCore(result));
+        if (!core.checksTruncated) return core;
+        const all = yield* readAllCheckContexts(input, toPullRequestCheckContextsPage(result)!);
+        return {
+          ...core,
+          ...pullRequestChecksFromContexts(all.contexts, core.requiredCheckNames),
+          checksTruncated: all.truncated,
+        };
+      }),
+    ).pipe(graphql(target));
+  });
 
   const workflowApprovalLimit = 1_000;
   const workflowApprovalReadError = (cwd: string, cause: unknown) =>
@@ -1884,36 +1931,6 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  /** Preserve policy errors; map not-found per lookup and other failures to read errors. */
-  const batchedRead = <A, E, R>(
-    input: { readonly cwd: string; readonly host: string; readonly operation: string },
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<
-    A,
-    | Exclude<E, GraphQLClientError.GraphQLClientError>
-    | GitHubPullRequestReadError
-    | GitHubRequestPolicy.GitHubApiNotFoundError,
-    Exclude<R, GitHubGraphQlClient.GitHubGraphQlTarget>
-  > =>
-    effect.pipe(
-      Effect.provideService(GitHubGraphQlClient.GitHubGraphQlTarget, {
-        host: input.host,
-        operation: input.operation,
-      }),
-      Effect.mapError((error) =>
-        !isGraphQlClientError(error)
-          ? (error as Exclude<E, GraphQLClientError.GraphQLClientError>)
-          : isNotFoundOnly(error)
-            ? new GitHubRequestPolicy.GitHubApiNotFoundError({
-                host: input.host,
-                operation: input.operation,
-                githubErrors: GitHubGraphQlClient.describeErrors(error),
-                ...GitHubGraphQlClient.refusedCredential(error),
-              })
-            : readError(input.cwd, input.operation, error),
-      ),
-    );
-
   // Batch by host/credential; isolate missing PRs.
   const summaryResolver = GraphQLResolver.aliased(client.PullRequestSummary, {
     batchKey: GitHubGraphQlClient.batchKey,
@@ -1952,10 +1969,7 @@ export const make = Effect.gen(function* () {
       }
       return toPullRequestSummary(pullRequest);
     },
-    (effect, input) =>
-      effect.pipe((effect) =>
-        batchedRead({ ...input, operation: "getPullRequestSummary" }, effect),
-      ),
+    (effect, input) => effect.pipe(graphql({ ...input, operation: "getPullRequestSummary" })),
   );
 
   // A missing fingerprint triggers a full watch read; a failed request fails the whole batch.
@@ -1978,7 +1992,7 @@ export const make = Effect.gen(function* () {
           return pullRequest == null ? null : toPullRequestWatchFingerprint(pullRequest);
         }),
         Effect.catchIf(isNotFoundOnly, () => Effect.succeed(null)),
-        (effect) => batchedRead({ ...input, operation: "getPullRequestWatchFingerprint" }, effect),
+        graphql({ ...input, operation: "getPullRequestWatchFingerprint" }),
       );
     };
 
@@ -2241,10 +2255,7 @@ export const make = Effect.gen(function* () {
         );
         return stats.flat();
       },
-      (effect, input) =>
-        effect.pipe((effect) =>
-          batchedRead({ ...input, operation: "listPullRequestStats" }, effect),
-        ),
+      (effect, input) => effect.pipe(graphql({ ...input, operation: "listPullRequestStats" })),
     ),
 
     getPullRequestSummary,
@@ -2501,11 +2512,13 @@ export const make = Effect.gen(function* () {
       function* (input) {
         const { owner, name } = parseRepositorySelector(input.repository);
         const target = { ...input, operation: "listReviewThreadComments" };
-        const first: GitHubReviewThreadPage = yield* readRequestedReviewers(
-          input,
-          50,
-          (requestedReviewers) =>
-            client.ReviewThreads({ owner, name, number: input.number, requestedReviewers }),
+        const first: GitHubReviewThreadPage = yield* readPermitted(input, (refused) =>
+          client.ReviewThreads({
+            owner,
+            name,
+            number: input.number,
+            requestedReviewers: refused.has("requested-reviewers") ? 0 : 50,
+          }),
         ).pipe(graphql(target), Effect.map(toReviewThreadPage), Effect.flatMap(found(target)));
         const entries: GitHubReviewThreadEntry[] = [...first.threads];
         const avatarsByLogin = new Map(first.avatarsByLogin);

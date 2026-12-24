@@ -7,6 +7,7 @@ import {
   MessageId,
   NodeId,
   type OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2ProviderThread,
   ProviderThreadId,
@@ -27,6 +28,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -39,11 +41,14 @@ import { traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
+import { type CapturedTurn, makeCapturingCodexAdapter } from "./testkit/CapturingCodexAdapter.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
   ThreadWorktreeRestore,
   WorktreeRecreateError,
@@ -1085,7 +1090,7 @@ it.effect.each([
   { status: "completed" as const, followUp: "delegated", settles: true },
   { status: "completed" as const, followUp: "user", settles: false },
   { status: "completed" as const, followUp: "steered-notification", settles: false },
-])("settleAfterRun handles $status with $followUp follow-up", ({ status, followUp, settles }) =>
+])("closeAfterRun handles $status with $followUp follow-up", ({ status, followUp, settles }) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:settle-after-run");
     const threadId = ThreadId.make("thread:thread-management:settle-after-run");
@@ -1162,27 +1167,27 @@ it.effect.each([
                   ),
                 }) as unknown as OrchestrationV2ThreadProjection,
             ),
-          dispatch: (command) =>
+          closeThreadIfUnchanged: ({ action, commandId }) =>
             Effect.gen(function* () {
               if (followUp !== "none" && !raced) {
                 raced = true;
-                rejectedCommandId = command.commandId;
+                rejectedCommandId = commandId;
                 return yield* new Orchestrator.OrchestratorDispatchError({
-                  commandId: command.commandId,
-                  commandType: command.type,
+                  commandId,
+                  commandType: `thread.${action}`,
                   cause: "Thread is still running",
                 });
               }
-              if (followUp === "replayed-notification" && command.commandId === rejectedCommandId) {
+              if (followUp === "replayed-notification" && commandId === rejectedCommandId) {
                 yield* Deferred.succeed(replayRejected, undefined);
                 return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
-                  commandId: command.commandId,
-                  commandType: command.type,
+                  commandId,
+                  commandType: `thread.${action}`,
                   detail: "Thread is still running",
                 });
               }
-              dispatched.push(command.type);
-              return { sequence: 1, storedEvents: [] } as never;
+              dispatched.push(action);
+              return "applied" as const;
             }),
         }),
       ),
@@ -1193,7 +1198,7 @@ it.effect.each([
       Effect.provide(layerTest),
     );
     const fiber = yield* service
-      .settleAfterRun({ projectId, threadId, runId })
+      .closeAfterRun({ action: "settle", projectId, threadId, runId })
       .pipe(Effect.forkChild);
     if (followUp !== "none") {
       yield* Deferred.await(subscribed);
@@ -1221,13 +1226,13 @@ it.effect.each([
       } as unknown as OrchestrationV2StoredEvent);
     }
     yield* Fiber.join(fiber);
-    expect(dispatched).toEqual(settles ? ["thread.settle"] : []);
+    expect(dispatched).toEqual(settles ? ["settle"] : []);
   }),
 );
 
 // The agent reads a message steered in after it asked to settle and ends on a question.
 it.effect.each(["steer"] as const)(
-  "settleAfterRun keeps the thread open after a %s read once the settle was requested",
+  "closeAfterRun keeps the thread open after a %s read once the close was requested",
   (inputIntent) =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("project:thread-management:settle-after-steer");
@@ -1261,10 +1266,10 @@ it.effect.each(["steer"] as const)(
                   },
                 ],
               } as unknown as OrchestrationV2ThreadProjection),
-            dispatch: (command) =>
+            closeThreadIfUnchanged: ({ action }) =>
               Effect.sync(() => {
-                dispatched.push(command.type);
-                return { sequence: 1, storedEvents: [] } as never;
+                dispatched.push(action);
+                return "applied" as const;
               }),
           }),
         ),
@@ -1274,9 +1279,239 @@ it.effect.each(["steer"] as const)(
       const service = yield* ThreadManagementService.ThreadManagementService.pipe(
         Effect.provide(layerTest),
       );
-      yield* service.settleAfterRun({ projectId, threadId, runId });
+      yield* service.closeAfterRun({ action: "settle", projectId, threadId, runId });
       expect(dispatched).toEqual([]);
     }),
+);
+
+// Cancelling a delegated task ends it with no wake, so no run update follows.
+it.effect.each([
+  { change: "its background work ends", archives: true },
+  { change: "the user rewinds its run", archives: false },
+] as const)("a held self-archive resolves when $change", ({ change, archives }) =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:thread-management:held-archive");
+    const threadId = ThreadId.make("thread:thread-management:held-archive");
+    const runId = RunId.make("run:thread-management:held-archive");
+    const held = yield* Deferred.make<void>();
+    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    const attempts: Array<string> = [];
+    const run = { id: runId, ordinal: 1, status: "completed", userMessageId: "original" };
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: (input) =>
+            input?.throughSequence !== undefined
+              ? Stream.empty
+              : input?.eventType === "turn-item.updated"
+                ? Stream.fromQueue(events)
+                : Stream.never,
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  thread: { id: threadId, projectId, deletedAt: null },
+                  runs: [run],
+                  turnItems: [],
+                  messages: [],
+                }) as unknown as OrchestrationV2ThreadProjection,
+            ),
+          closeThreadIfUnchanged: ({ action, commandId }) =>
+            Effect.gen(function* () {
+              attempts.push(action);
+              if (attempts.length > 1) return "applied" as const;
+              yield* Deferred.succeed(held, undefined);
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId,
+                commandType: "thread.archive",
+                cause: "The thread still has work to finish before archival.",
+              });
+            }),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    const fiber = yield* service
+      .closeAfterRun({ action: "archive", projectId, threadId, runId })
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(held);
+    if (change === "the user rewinds its run") run.status = "rolled_back";
+    yield* Queue.offerAll(
+      events,
+      (["running", "cancelled"] as const).map(
+        (status) =>
+          ({
+            event: { type: "turn-item.updated", threadId, payload: { type: "subagent", status } },
+          }) as unknown as OrchestrationV2StoredEvent,
+      ),
+    );
+    yield* Fiber.join(fiber);
+    expect(attempts).toEqual(archives ? ["archive", "archive"] : ["archive"]);
+  }),
+);
+
+// The turn ends once the provider reports what became of a steer sent before the close was asked for.
+it.effect.each([
+  { action: "settle", outcome: "confirmed at turn end", closes: true, read: true },
+  { action: "archive", outcome: "confirmed at turn end", closes: true, read: null },
+  { action: "archive", outcome: "read at the next prompt", closes: false, read: true },
+  { action: "archive", outcome: "dropped unread", closes: false, read: false },
+  { action: "settle", outcome: "still unread", closes: false, read: null },
+] as const)(
+  "closeAfterRun ($action) and sendToThread for an earlier steer $outcome",
+  ({ action, outcome, closes, read: readAfter }) => {
+    const projectId = ProjectId.make("project:close-steer");
+    const threadId = ThreadId.make("thread:close-steer");
+    const driver = ProviderDriverKind.make("codex");
+    const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+    const pending = Deferred.makeUnsafe<ProviderAdapter.ProviderAdapterV2Event>();
+    const reported = Deferred.makeUnsafe<ProviderAdapter.ProviderAdapterV2Event>();
+    const steerEvents = Stream.concat(
+      Stream.fromEffect(Deferred.await(pending)),
+      Stream.fromEffect(Deferred.await(reported)),
+    );
+    const adapter = makeCapturingCodexAdapter(Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]), {
+      modelSelection,
+      response: "Done",
+      holdTurn: Effect.asVoid(Deferred.await(reported)),
+    });
+    const layerDb = SqlitePersistence.layerMemory;
+    const layerCore = ProviderReplayHarness.layerWithRegistry(
+      { name: "close-steer" },
+      ProviderAdapterRegistry.layerFromAdapters([
+        {
+          ...adapter,
+          openSession: (input) =>
+            adapter.openSession(input).pipe(
+              Effect.map((session) => ({
+                ...session,
+                events: session.events.pipe(
+                  Stream.flatMap((event) =>
+                    event.type === "provider_turn.updated" &&
+                    event.providerTurn.status === "running"
+                      ? Stream.concat(Stream.succeed(event), steerEvents)
+                      : Stream.succeed(event),
+                  ),
+                ),
+              })),
+            ),
+        },
+      ]),
+      { databaseLayer: layerDb, runEffectWorker: true },
+    );
+    const layerTest = Layer.fresh(ThreadManagementService.layerWithLegacyImporter).pipe(
+      Layer.provideMerge(layerCore),
+      Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDb))),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provideMerge(NodeCrypto.layer),
+    );
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const awaitEvent = (
+        eventType: OrchestrationV2DomainEvent["type"],
+        matches: (event: OrchestrationV2DomainEvent) => boolean,
+      ) =>
+        orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0, eventType }).pipe(
+          Stream.filter(({ event }) => matches(event)),
+          Stream.runHead,
+        );
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("close-steer:create"),
+        threadId,
+        projectId,
+        title: "Close after steer",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+        initialMessage: {
+          messageId: MessageId.make("close-steer:first"),
+          text: "Start",
+          attachments: [],
+        },
+      });
+      yield* awaitEvent(
+        "provider-turn.updated",
+        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+      );
+      const send = threads.sendToThread({
+        projectId,
+        threadId,
+        commandId: CommandId.make("close-steer:send"),
+        messageId: MessageId.make("close-steer:send"),
+        text: "Keep it brief",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const { run, message, delivery, read } = yield* send;
+      expect({ delivery, read }).toEqual({ delivery: "steered", read: false });
+      const steer = {
+        type: "steer.updated",
+        driver,
+        threadId,
+        runId: run.id,
+        messageId: message.id,
+      } as const;
+      yield* Deferred.succeed(pending, { ...steer, status: "pending" });
+      yield* awaitEvent(
+        "turn-item.updated",
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "user_message" &&
+          event.payload.messageId === message.id &&
+          event.payload.status === "pending",
+      );
+
+      yield* TestClock.adjust("1 second");
+      const close = yield* threads
+        .closeAfterRun({ action, projectId, threadId, runId: run.id })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(reported, {
+        ...steer,
+        status:
+          outcome === "still unread"
+            ? "pending"
+            : outcome === "dropped unread"
+              ? "cancelled"
+              : "completed",
+        ...(outcome === "read at the next prompt" ? { atPromptStart: true } : {}),
+      });
+      yield* Fiber.join(close);
+      // Even a close the next turn undoes revokes the thread's leases, so look for the event.
+      const closed = yield* orchestrator
+        .streamStoredEventsFrom({
+          threadId,
+          afterSequence: 0,
+          throughSequence: yield* orchestrator.getThreadEventSequence(threadId),
+          eventType: action === "archive" ? "thread.archived" : "thread.settled",
+        })
+        .pipe(Stream.runCount);
+      expect(closed).toBe(closes ? 1 : 0);
+      // An archived thread refuses the retry, and an unread steer is by now its own turn.
+      if (readAfter === null) return;
+      const replay = yield* send;
+      expect({ replayed: replay.dispatch.replayed, read: replay.read }).toEqual({
+        replayed: true,
+        read: readAfter,
+      });
+    }).pipe(Effect.provide(layerTest));
+  },
 );
 
 it.effect.each([

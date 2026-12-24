@@ -4,6 +4,7 @@ import {
   ThreadId,
   PullRequestOperationError,
   PullRequestUnavailableError,
+  type PullRequestDetail,
   type PullRequestSummary,
   type OrchestrationV2ServerCommand as OrchestrationCommand,
   type OrchestrationProjectShell,
@@ -11,6 +12,7 @@ import {
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -57,7 +59,10 @@ function makeProject(
   };
 }
 
-function makeThread(pullRequests: ReadonlyArray<ThreadPullRequestLink>): PullRequestTestThread {
+function makeThread(
+  pullRequests: ReadonlyArray<ThreadPullRequestLink>,
+  overrides: Partial<PullRequestTestThread> = {},
+): PullRequestTestThread {
   return {
     id: THREAD_ID,
     projectId: PROJECT_ID,
@@ -74,6 +79,7 @@ function makeThread(pullRequests: ReadonlyArray<ThreadPullRequestLink>): PullReq
     settledOverride: null,
     settledAt: null,
     latestUserMessageAt: "2026-08-20T00:00:00.000Z",
+    ...overrides,
   };
 }
 
@@ -115,6 +121,8 @@ interface HarnessOptions {
   readonly readFailure?: PullRequestService.PullRequestError;
   readonly readState?: PullRequestSummary["state"];
   readonly readChecksState?: PullRequestSummary["checksState"];
+  /** The full read's checks, or why it failed. */
+  readonly readChecks?: PullRequestDetail["checks"] | PullRequestOperationError;
   /** Holds only the first project lookup, so a later call can finish first. */
   readonly holdProject?: {
     readonly reached: Deferred.Deferred<void>;
@@ -135,6 +143,9 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   const { holdReadsUntil } = options;
   let reads = 0;
   const readsArrived = yield* Deferred.make<void>();
+  const detailOptions = yield* Ref.make<
+    ReadonlyArray<{ readonly bypassCache?: boolean } | undefined>
+  >([]);
   const dependencies = Layer.mergeAll(
     Layer.mock(Orchestrator.OrchestratorV2)({
       getThreadShell: (id) =>
@@ -161,6 +172,15 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
               Effect.andThen(Deferred.await(options.holdProject.release)),
             )
         ).pipe(Effect.as(project ?? undefined)),
+      detail: (_input, detailCallOptions) =>
+        Ref.update(detailOptions, (recorded) => [...recorded, detailCallOptions]).pipe(
+          Effect.andThen(() => {
+            const checks = options.readChecks ?? [];
+            return "_tag" in checks
+              ? Effect.fail(checks)
+              : Effect.succeed({ checks } as unknown as PullRequestDetail);
+          }),
+        ),
       summary: (input) =>
         (holdReadsUntil === undefined
           ? Effect.void
@@ -196,6 +216,7 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   );
   return {
     commands,
+    detailOptions,
     setWatching: (watching: boolean, target: PullRequestTarget) =>
       service.setWatching({ threadId: THREAD_ID, target, watching }),
   };
@@ -248,6 +269,123 @@ describe("PullRequestWatchService", () => {
         url: "https://github.com/t3tools/t3code/pull/9",
       });
       expect(result).toMatchObject({ wasWatching: false, checksState: "passing" });
+    }),
+  );
+
+  it.effect(
+    "does not call checks passed while a required one has yet to start or cannot be verified",
+    () =>
+      Effect.gen(function* () {
+        const placeholder = {
+          name: "Overall check status",
+          status: "pending",
+          description:
+            "Required checks cannot be verified because individual checks are unavailable with the current GitHub credential.",
+          url: null,
+          placeholder: true,
+        } as const;
+        const cases = [
+          [
+            "passing",
+            [
+              { name: "bot", status: "success", description: null, url: null },
+              { name: "Done", status: "pending", description: null, url: null, required: true },
+            ],
+            { checksState: "pending", checksPending: true, checksUnavailable: undefined },
+          ],
+          [
+            "passing",
+            [placeholder],
+            { checksState: undefined, checksPending: undefined, checksUnavailable: true },
+          ],
+          [
+            "pending",
+            [placeholder],
+            { checksState: undefined, checksPending: undefined, checksUnavailable: true },
+          ],
+          [
+            "pending",
+            [placeholder, { name: "CI", status: "pending", description: null, url: null }],
+            { checksState: undefined, checksPending: undefined, checksUnavailable: true },
+          ],
+          [
+            "passing",
+            new PullRequestOperationError({
+              operation: "detail",
+              detail: "Resource not accessible by personal access token",
+              cause: new PullRequestProviderError({
+                provider: SourceControlProviderKind.make("github"),
+                operation: "getChangeRequest",
+                reason: "forbidden",
+                detail: "Resource not accessible by personal access token",
+              }),
+            }),
+            { checksState: undefined, checksPending: undefined, checksUnavailable: true },
+          ],
+          // Unread, the summary's pass is unconfirmed, so nothing is claimed or seeded.
+          [
+            "passing",
+            new PullRequestOperationError({ operation: "detail", detail: "The host timed out." }),
+            { checksState: undefined, checksPending: undefined, checksUnavailable: undefined },
+          ],
+        ] as const;
+        for (const [readChecksState, readChecks, expected] of cases) {
+          const harness = yield* makeHarness({ readChecksState, readChecks });
+          const { checksState, checksUnavailable } = yield* harness.setWatching(true, {
+            number: 9,
+          });
+          const [command] = yield* Ref.get(harness.commands);
+          expect(yield* Ref.get(harness.detailOptions)).toEqual([{ bypassCache: true }]);
+          expect({
+            checksState,
+            checksPending:
+              command?.type === "thread.pull-request.watch" ? command.checksPending : null,
+            checksUnavailable,
+          }).toEqual(expected);
+        }
+      }),
+  );
+
+  it.effect("watches the branch's PR when the call names none, even with its checks refused", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        thread: makeThread([makeLink(7)], {
+          branch: "feature",
+          branchPullRequest: {
+            projectId: PROJECT_ID,
+            repository: "t3tools/t3code",
+            number: 9,
+            url: "https://github.com/t3tools/t3code/pull/9",
+          },
+        }),
+        readFailure: new PullRequestOperationError({
+          operation: "summary",
+          detail: "Resource not accessible by personal access token",
+          cause: new PullRequestProviderError({
+            provider: SourceControlProviderKind.make("github"),
+            operation: "getChangeRequestSummary",
+            reason: "forbidden",
+            detail: "Resource not accessible by personal access token",
+          }),
+        }),
+      });
+      const started = yield* harness.setWatching(true, {});
+      expect(started).toMatchObject({ number: 9, checksUnavailable: true });
+      expect(started.checksState).toBeUndefined();
+      yield* harness.setWatching(false, {});
+      expect(yield* Ref.get(harness.commands)).toMatchObject([
+        { type: "thread.pull-request.watch", number: 9, watching: true },
+        { type: "thread.pull-request.watch", number: 9, watching: false },
+      ]);
+      // A repository alone names no pull request, and may not be the branch's.
+      expect(
+        yield* harness.setWatching(false, { repository: "acme/web" }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "PullRequestTargetIncompleteError" });
+
+      const none = yield* makeHarness({ thread: makeThread([makeLink(7)]) });
+      expect(yield* none.setWatching(false, {}).pipe(Effect.flip)).toMatchObject({
+        _tag: "PullRequestBranchHasNoneError",
+      });
     }),
   );
 

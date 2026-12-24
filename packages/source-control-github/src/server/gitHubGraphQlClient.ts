@@ -28,7 +28,7 @@ const isCredentialSource = Schema.is(GitHubCredentials.GitHubCredentialSource);
  * The credential a refused answer was given to, as the not-found error records it, and whether
  * every miss is under `repository`: GitHub then read the repository with that credential.
  */
-export const refusedCredential = (
+const refusedCredential = (
   error: GraphQLClientError.GraphQLClientError,
 ): {
   readonly credential?: GitHubCredentials.GitHubCredentialSource;
@@ -104,7 +104,7 @@ export const isNotFoundOnly = (error: unknown): boolean =>
   );
 
 /** GitHub's message for each error in an answer, with the field it names. */
-export const describeErrors = (error: GraphQLClientError.GraphQLClientError) =>
+const describeErrors = (error: GraphQLClientError.GraphQLClientError) =>
   error.reason._tag === "ResponseError"
     ? error.reason.errors.map(({ message, path }) =>
         path === undefined || path.length === 0 ? message : `${message} (at ${path.join(".")})`,

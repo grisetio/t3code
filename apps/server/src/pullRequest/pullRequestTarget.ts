@@ -1,10 +1,19 @@
-import type { OrchestrationProjectShell, SourceControlProviderKind } from "@t3tools/contracts";
+import type {
+  OrchestrationProjectShell,
+  OrchestrationV2ThreadShell,
+  PullRequestRef,
+  PullRequestSummary,
+  SourceControlProviderKind,
+} from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { normalizeThreadPullRequestKey } from "../sourceControl/threadPullRequests.ts";
+import {
+  normalizeThreadPullRequestKey,
+  threadPullRequestsOf,
+} from "../sourceControl/threadPullRequests.ts";
 import { pullRequestSyncKey } from "./pullRequestSyncKey.ts";
 
 export interface PullRequestTarget {
@@ -28,7 +37,16 @@ export class PullRequestTargetIncompleteError extends Schema.TaggedError<PullReq
   {},
 ) {
   override get message(): string {
-    return "Pass either url, or both repository and number.";
+    return "Pass url, or number and repository (default: this project's).";
+  }
+}
+
+export class PullRequestBranchHasNoneError extends Schema.TaggedError<PullRequestBranchHasNoneError>()(
+  "PullRequestBranchHasNoneError",
+  {},
+) {
+  override get message(): string {
+    return "This thread's branch has no known PR. Pass number, or open one with pull_request_create.";
   }
 }
 
@@ -124,29 +142,40 @@ export const resolveTarget = Effect.fn("PullRequestsToolkit.resolveTarget")(func
       url: canonicalizeGitCafePullRequestUrl(input.url),
     } satisfies ResolvedTarget;
   }
-  if (input.repository === undefined || input.number === undefined) {
+  // A bare number names a PR in the project's own repository.
+  const projectHost = projectHostAndProvider(project);
+  const onProjectHost =
+    input.host === undefined ||
+    projectHost.host === null ||
+    URL.parse(`https://${input.host}`)?.hostname ===
+      URL.parse(`https://${projectHost.host}`)?.hostname;
+  const inputRepository =
+    input.repository ??
+    (project?.repositoryIdentity != null && onProjectHost
+      ? (sourceControlDefinitions.repositorySelector(project.repositoryIdentity) ?? undefined)
+      : undefined);
+  if (inputRepository === undefined || input.number === undefined) {
     return yield* new PullRequestTargetIncompleteError({});
   }
   // Azure DevOps tools name the project's repository by its bare name, which no URL can be built
   // from, so it is read as the project's full repository path.
   const own =
-    project?.repositoryIdentity == null || input.repository.includes("/")
+    project?.repositoryIdentity == null || inputRepository.includes("/")
       ? null
       : pullRequestSyncKey(
           {
             projectId: project.id,
             host: input.host,
-            repository: input.repository,
+            repository: inputRepository,
             number: input.number,
           },
           project.repositoryIdentity,
         );
-  const projectHost = projectHostAndProvider(project);
   const host = (own?.host ?? input.host ?? projectHost.host)?.toLowerCase();
   if (host === undefined) {
     return yield* new PullRequestHostRequiredError({});
   }
-  const repository = (own?.repository ?? input.repository).toLowerCase();
+  const repository = (own?.repository ?? inputRepository).toLowerCase();
   // Without a URL, a public forge host says what shape its change request URLs take;
   // any other host is taken to run the project's own forge.
   const recognizedKind = sourceControlDefinitions.recognizeRemote(`https://${host}`)?.kind;
@@ -171,4 +200,49 @@ export const resolveTarget = Effect.fn("PullRequestsToolkit.resolveTarget")(func
     ...normalizeThreadPullRequestKey({ host, repository, number: input.number, url }),
     url: canonicalizeGitCafePullRequestUrl(url),
   } satisfies ResolvedTarget;
+});
+
+/** Whether a call names a pull request, even incompletely. One that does never gets a default. */
+export const namesPullRequest = (input: PullRequestTarget) =>
+  input.url !== undefined ||
+  input.repository !== undefined ||
+  input.number !== undefined ||
+  input.host !== undefined;
+
+/** The PR of the thread's branch, for a call that names none. */
+export const resolveBranchTarget = Effect.fn("PullRequestsToolkit.resolveBranchTarget")(function* <
+  E,
+>(
+  thread: OrchestrationV2ThreadShell,
+  project: OrchestrationProjectShell | undefined,
+  readSummary: (ref: PullRequestRef) => Effect.Effect<PullRequestSummary, E>,
+) {
+  // Status sync sets branchPullRequest later, so a PR this thread just opened counts too,
+  // unless it is another branch's.
+  const opened =
+    thread.branchPullRequest == null
+      ? threadPullRequestsOf(thread).findLast(
+          (link) =>
+            link.source === "created" &&
+            (link.snapshot === null || link.snapshot.headBranch === thread.branch),
+        )
+      : undefined;
+  const known = thread.branchPullRequest ?? opened;
+  if (known === undefined) return yield* new PullRequestBranchHasNoneError();
+  // Its own URL names its host, which a project without a recognised remote cannot.
+  const target = yield* resolveTarget(
+    { url: known.url, repository: known.repository, number: known.number },
+    project,
+  );
+  if (opened !== undefined && opened.snapshot === null) {
+    // Not synced yet, so only the host knows which branch it was opened from.
+    const summary = yield* readSummary({
+      projectId: thread.projectId,
+      host: target.host,
+      repository: target.repository,
+      number: target.number,
+    });
+    if (summary.headBranch !== thread.branch) return yield* new PullRequestBranchHasNoneError();
+  }
+  return target;
 });

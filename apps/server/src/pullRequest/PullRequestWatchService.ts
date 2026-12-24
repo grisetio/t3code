@@ -3,9 +3,12 @@ import {
   ThreadId,
   type OrchestrationV2ThreadShell,
   type PullRequestChecksState,
+  type PullRequestRef,
   type PullRequestUnavailableError,
   type PullRequestWatchUntil,
 } from "@t3tools/contracts";
+import { rollupCheckStatuses } from "@t3tools/source-control-core/server/pullRequestChecks";
+import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -17,7 +20,10 @@ import * as Schema from "effect/Schema";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
+  namesPullRequest,
+  resolveBranchTarget,
   resolveTarget,
+  type PullRequestBranchHasNoneError,
   type PullRequestTarget,
   type PullRequestTargetError,
   type ResolvedTarget,
@@ -61,6 +67,7 @@ export class PullRequestWatchService extends Context.Service<
   {
     readonly setWatching: (input: {
       readonly threadId: ThreadId;
+      /** Default: the PR of the thread's branch. */
       readonly target: PullRequestTarget;
       readonly watching: boolean;
       readonly until?: PullRequestWatchUntil | undefined;
@@ -74,15 +81,20 @@ export class PullRequestWatchService extends Context.Service<
         readonly checksState?: PullRequestChecksState;
         /** Set when a stop leaves the thread snoozed, so it does not return to the inbox yet. */
         readonly snoozedUntil?: string;
+        /** Set when the host refused the start read, so the state of checks is unknown. */
+        readonly checksUnavailable?: boolean;
       },
       | PullRequestWatchFailedError
       | PullRequestWatchFromSubagentError
       | PullRequestWatchThreadNotFoundError
       | PullRequestTargetError
+      | PullRequestBranchHasNoneError
       | PullRequestUnavailableError
     >;
   }
 >()("t3/pullRequest/PullRequestWatchService") {}
+
+const isProviderError = Schema.is(PullRequestProviderError);
 
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
@@ -107,6 +119,38 @@ const make = Effect.gen(function* () {
       return yield* new PullRequestWatchThreadNotFoundError({ threadId });
     }
     return thread;
+  });
+
+  /**
+   * A summary's rollup cannot prove unstarted required checks ran or that contexts are readable.
+   * The full read decides for passing and pending summaries; returns refused when checks are
+   * unavailable or unverifiable, or undefined on transient errors for a passing summary.
+   */
+  const confirmChecks = Effect.fn("PullRequestWatchService.confirmChecks")(function* (
+    reference: PullRequestRef,
+    summaryChecksState: "passing" | "pending",
+  ) {
+    const detail = yield* pullRequests.detail(reference, { bypassCache: true }).pipe(
+      Effect.catchTags({
+        PullRequestOperationError: ({ cause }) =>
+          Effect.succeed(
+            isProviderError(cause) && cause.reason === "forbidden"
+              ? ("refused" as const)
+              : undefined,
+          ),
+      }),
+    );
+    if (detail === "refused") return "refused" as const;
+    if (detail === undefined) {
+      return summaryChecksState === "passing" ? undefined : summaryChecksState;
+    }
+    const unread = detail.checks.some((check) => check.placeholder === true);
+    const statuses = detail.checks
+      .filter((check) => check.placeholder !== true)
+      .map((check) => check.status);
+    const rollup = rollupCheckStatuses(statuses);
+    if (unread && rollup !== "failing") return "refused" as const;
+    return rollup ?? summaryChecksState;
   });
 
   // Keep the registration span stable across the service extraction.
@@ -135,7 +179,16 @@ const make = Effect.gen(function* () {
     const project = yield* pullRequests
       .addressedProject(thread.projectId)
       .pipe(Effect.mapError((cause) => new PullRequestWatchFailedError({ cause })));
-    const target = yield* resolveTarget(input.target, project);
+    const target = namesPullRequest(input.target)
+      ? yield* resolveTarget(input.target, project)
+      : yield* resolveBranchTarget(thread, project, (ref) =>
+          pullRequests.summary(ref).pipe(
+            Effect.catchTags({
+              PullRequestOperationError: (cause) =>
+                Effect.fail(new PullRequestWatchFailedError({ cause })),
+            }),
+          ),
+        );
     const visibleLinks = threadPullRequestsOf(thread).filter(
       (link) => link.source !== "stack-dismissed",
     );
@@ -169,28 +222,47 @@ const make = Effect.gen(function* () {
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
+    let checksUnavailable = false;
     if (watching && !wasWatching) {
+      const reference: PullRequestRef = {
+        projectId: thread.projectId,
+        host: target.host,
+        repository: target.repository,
+        number: target.number,
+        allowStale: false,
+      };
       const read = yield* pullRequests
-        .summary(
-          {
-            projectId: thread.projectId,
-            host: target.host,
-            repository: target.repository,
-            number: target.number,
-            allowStale: false,
-          },
-          { recoverTransientFailure: false, bypassCache: true },
-        )
+        .summary(reference, { recoverTransientFailure: false, bypassCache: true })
         .pipe(
           Effect.catchTags({
             // Host and transport errors can recover while the watch is active.
             // A failed read leaves the seed to the link's last sync.
-            PullRequestOperationError: () => Effect.undefined,
+            // A refusal does not recover, so the caller hears that the watch may never see checks.
+            PullRequestOperationError: ({ cause }) =>
+              Effect.succeed(
+                isProviderError(cause) && cause.reason === "forbidden"
+                  ? ("refused" as const)
+                  : undefined,
+              ),
           }),
         );
-      if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
-      checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
-      checksStateAtStart = read?.checksState ?? undefined;
+      if (read === "refused") {
+        checksUnavailable = true;
+      } else if (read !== undefined) {
+        if (read.state === "merged" || read.state === "closed") return alreadyEnded(read.state);
+        if (read.checksState === "passing" || read.checksState === "pending") {
+          const confirmed = yield* confirmChecks(reference, read.checksState);
+          if (confirmed === "refused") {
+            checksUnavailable = true;
+          } else if (confirmed !== undefined) {
+            checksStateAtStart = confirmed;
+            checksPendingAtStart = confirmed === "pending";
+          }
+        } else {
+          checksStateAtStart = read.checksState ?? undefined;
+          checksPendingAtStart = false;
+        }
+      }
     }
     if (watching && (stoppedBy.get(callKey) ?? 0) > call) {
       const current = yield* requireThread(thread.id);
@@ -246,6 +318,7 @@ const make = Effect.gen(function* () {
       wasWatching,
       ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
       ...(snoozedUntil !== undefined && { snoozedUntil }),
+      ...(checksUnavailable && { checksUnavailable: true }),
     };
   }, Effect.scoped);
 

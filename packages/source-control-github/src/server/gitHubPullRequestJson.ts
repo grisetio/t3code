@@ -159,6 +159,8 @@ interface CheckFields {
   readonly completedAt?: string | null | undefined;
   /** Branch protection requires this check; asked for on github.com only. */
   readonly isRequired?: boolean | null | undefined;
+  /** Stands for checks the host could not list, so it is not counted as a real check. */
+  readonly placeholder?: boolean | undefined;
 }
 
 interface PageInfoFields {
@@ -710,6 +712,7 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
           description: trimmed(check.description),
           url: trimmed(check.detailsUrl) ?? trimmed(check.targetUrl),
           ...(typeof check.isRequired === "boolean" ? { required: check.isRequired } : {}),
+          ...(check.placeholder === true ? { placeholder: true } : {}),
         },
         workflowName: trimmed(check.workflowName),
         at:
@@ -725,7 +728,9 @@ function rollupChecksState(
   raw: ReadonlyArray<CheckFields> | null | undefined,
 ): PullRequestChecksState | null {
   return rollupCheckStatuses([
-    ...toChecks(raw).map((check) => check.status),
+    ...toChecks(raw)
+      .filter((check) => check.placeholder !== true)
+      .map((check) => check.status),
     ...(raw ?? []).filter(isNamelessCheck).map((check) => toCheckStatus(check)),
   ]);
 }
@@ -1120,20 +1125,80 @@ export interface GitHubPullRequestCore extends GitHubPullRequestDetail {
   readonly viewerAccess: GitHubViewerAccess & GitHubRepositoryAccess;
   readonly comparison: GitHubBaseComparison | null;
   readonly checksTruncated: boolean;
+  readonly requiredCheckNames: ReadonlyArray<string>;
 }
 
+type CorePullRequest = NonNullable<
+  NonNullable<PullRequestCore.Result["repository"]>["pullRequest"]
+>;
+
 type CoreRequestedReviewer = NonNullable<
-  NonNullable<
-    NonNullable<NonNullable<PullRequestCore.Result["repository"]>["pullRequest"]>["reviewRequests"]
-  >["nodes"]
+  NonNullable<CorePullRequest["reviewRequests"]>["nodes"]
 >[number];
+
+function toRequiredCheckNames(baseRef: CorePullRequest["baseRef"]): ReadonlyArray<string> {
+  const names = [
+    ...(baseRef?.refUpdateRule?.requiredStatusCheckContexts ?? []),
+    ...nodesOf(baseRef?.rules).flatMap(({ parameters }) =>
+      parameters?.__typename === "RequiredStatusChecksParameters"
+        ? parameters.requiredStatusChecks.map((check) => check.context)
+        : [],
+    ),
+  ];
+  return [...new Set(names.flatMap((name) => trimmed(name) ?? []))];
+}
+
+/**
+ * Stands in for the checks of a head whose contexts the credential may not list. Without the
+ * rollup's `state`, or when a passing rollup cannot prove required checks ran, it may hide
+ * unstarted or running checks, so nothing counts it as a check.
+ */
+function toOverallCheck(
+  url: string,
+  state: string | undefined,
+  requiredUnverifiable = false,
+): GitHubCheckContext {
+  return {
+    context: "Overall check status",
+    targetUrl: `${url}/checks`,
+    ...(state === undefined || requiredUnverifiable
+      ? {
+          state: "PENDING",
+          description: requiredUnverifiable
+            ? "Required checks cannot be verified because individual checks are unavailable with the current GitHub credential."
+            : "Checks are unavailable with the current GitHub credential.",
+          placeholder: true,
+        }
+      : {
+          state,
+          description: "Individual checks are unavailable with the current GitHub credential.",
+        }),
+  };
+}
 
 export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullRequestCore | null {
   const repository = result.repository;
   const pr = repository?.pullRequest;
   if (repository == null || pr == null) return null;
-  const contexts = nodesOf(pr.commits)[0]?.commit.statusCheckRollup?.contexts;
+  const commit = nodesOf(pr.commits)[0]?.commit;
+  const rollup = commit?.statusCheckRollup;
+  const contexts = rollup?.contexts;
   const removal = nodesOf(pr.mergeQueueRemovals).at(-1);
+  // Rules are read as they are now, which says nothing of a pull request already settled.
+  const requiredCheckNames = pr.state === "OPEN" ? toRequiredCheckNames(pr.baseRef) : [];
+  const unlisted = commit !== undefined && rollup !== null && contexts === undefined;
+  const overallStatus =
+    rollup?.state === undefined ? undefined : toCheckStatus({ state: rollup.state });
+  const requiredUnverifiable =
+    unlisted &&
+    requiredCheckNames.length > 0 &&
+    overallStatus !== undefined &&
+    overallStatus !== "failure" &&
+    overallStatus !== "cancelled" &&
+    overallStatus !== "action-required";
+  const statusCheckRollup = unlisted
+    ? [toOverallCheck(pr.url, rollup?.state, requiredUnverifiable)]
+    : toCheckContexts(nodesOf(contexts));
   return {
     ...(removal === undefined || !("id" in removal)
       ? {}
@@ -1168,8 +1233,10 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
               ],
       ),
       labels: nodesOf(pr.labels),
-      statusCheckRollup: toCheckContexts(nodesOf(contexts)),
+      statusCheckRollup,
     }),
+    // Any unlisted check may have started, so none can be told to be missing.
+    ...pullRequestChecksFromContexts(statusCheckRollup, unlisted ? [] : requiredCheckNames),
     headRepositoryNameWithOwner: trimmed(pr.headRepository?.nameWithOwner),
     maintainerCanModify: pr.maintainerCanModify,
     canEditMaintainerEdits:
@@ -1202,6 +1269,7 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
             viewerCanUpdate: pr.viewerCanUpdateBranch,
           },
     checksTruncated: contexts?.pageInfo.hasNextPage === true,
+    requiredCheckNames,
   };
 }
 
@@ -1343,14 +1411,16 @@ function toCheckContexts(nodes: ReadonlyArray<CheckContext>): ReadonlyArray<GitH
   );
 }
 
-export function toPullRequestCheckContextsPage(result: PullRequestCheckContexts.Result): {
+export function toPullRequestCheckContextsPage(
+  result: PullRequestCheckContexts.Result | PullRequestCore.Result,
+): {
   readonly headSha: string;
   readonly contexts: ReadonlyArray<GitHubCheckContext>;
   readonly nextCursor: string | null;
 } | null {
   const pr = result.repository?.pullRequest;
   if (pr == null) return null;
-  const contexts = nodesOf(pr.commits)[0]?.commit.statusCheckRollup?.contexts;
+  const contexts = pr.commits.nodes?.[0]?.commit.statusCheckRollup?.contexts;
   return {
     headSha: pr.headRefOid,
     contexts: toCheckContexts(nodesOf(contexts)),
@@ -1358,11 +1428,38 @@ export function toPullRequestCheckContextsPage(result: PullRequestCheckContexts.
   };
 }
 
-export function pullRequestChecksFromContexts(contexts: ReadonlyArray<GitHubCheckContext>): {
+/**
+ * A check the base branch requires is matched by exact name and appears on the head only once it
+ * starts (a job with `needs:`), so a required name no context carries yet is still pending. A head
+ * with no context at all stays empty, so a watch can still tell that no check ever reported.
+ */
+export function pullRequestChecksFromContexts(
+  contexts: ReadonlyArray<GitHubCheckContext>,
+  requiredCheckNames: ReadonlyArray<string>,
+): {
   readonly checks: ReadonlyArray<PullRequestCheck>;
   readonly checksState: PullRequestChecksState | null;
 } {
-  return { checks: toChecks(contexts), checksState: rollupChecksState(contexts) };
+  const checks = toChecks(contexts);
+  const checksState = rollupChecksState(contexts);
+  if (contexts.length === 0) return { checks, checksState };
+  // Raw names, since deduping prefixes same-named jobs of different workflows with the workflow. A
+  // context GitHub calls not required is another app's namesake of an app-bound requirement.
+  const started = new Set(
+    contexts.flatMap((context) =>
+      context.isRequired === false ? [] : [trimmed(context.name) ?? trimmed(context.context)],
+    ),
+  );
+  const missing = requiredCheckNames.flatMap((name) =>
+    started.has(name)
+      ? []
+      : [{ name, status: "pending", description: null, url: null, required: true } as const],
+  );
+  if (missing.length === 0) return { checks, checksState };
+  return {
+    checks: [...checks, ...missing],
+    checksState: checksState === "failing" ? "failing" : "pending",
+  };
 }
 
 export interface GitHubReviewThreadComments {
