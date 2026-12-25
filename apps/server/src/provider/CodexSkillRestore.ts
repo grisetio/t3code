@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 
 export const SKILL_BODY_MAX_LENGTH = 32_768;
 export const SKILL_RESTORE_MAX_LENGTH = 128_000;
+const REAL_PATH_CONCURRENCY = 8;
 const TRUNCATION_NOTE = "\n\n[Truncated to fit post-compaction skill budget.]";
 
 /** A skill from Codex `skills/list`. */
@@ -144,40 +145,62 @@ export const matchLoadedCatalogSkills = Effect.fn("CodexSkillRestore.matchLoaded
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
-    const realPaths = new Map<string, string | undefined>();
-    const realPath = Effect.fnUntraced(function* (resolved: string) {
-      if (realPaths.has(resolved)) return realPaths.get(resolved);
-      const real = yield* fileSystem.realPath(resolved).pipe(Effect.option);
-      const value = Option.getOrUndefined(real);
-      realPaths.set(resolved, value);
-      return value;
-    });
+    const enabled = input.catalog.filter(
+      (skill) => skill.enabled && !isSkillDisabled(input.disabledSkills, skill.name),
+    );
+    if (enabled.length === 0) return [];
 
     const byName = new Map<string, CodexCatalogSkill>();
-    const byPath = new Map<string, CodexCatalogSkill>();
-    for (const skill of input.catalog) {
-      if (!skill.enabled || isSkillDisabled(input.disabledSkills, skill.name)) continue;
+    for (const skill of enabled) {
       if (!byName.has(skill.name)) byName.set(skill.name, skill);
-      const resolved = path.resolve(expandHomePath(skill.path, home));
-      if (!byPath.has(resolved)) byPath.set(resolved, skill);
-      const real = yield* realPath(resolved);
-      if (real !== undefined && !byPath.has(real)) byPath.set(real, skill);
     }
-    if (byName.size === 0) return [];
+
+    const realPaths = new Map<string, string | undefined>();
+    const resolveRealPaths = (paths: ReadonlyArray<string>) =>
+      Effect.forEach(
+        new Set(paths),
+        (resolved) =>
+          fileSystem.realPath(resolved).pipe(
+            Effect.option,
+            Effect.map((real) => realPaths.set(resolved, Option.getOrUndefined(real))),
+          ),
+        { concurrency: REAL_PATH_CONCURRENCY, discard: true },
+      );
+
+    const references = input.history.references.map((reference) =>
+      reference.type === "name"
+        ? reference
+        : {
+            type: reference.type,
+            path: path.resolve(reference.cwd, expandHomePath(reference.path, home)),
+          },
+    );
+    const readPaths = references.flatMap((reference) =>
+      reference.type === "path" ? [reference.path] : [],
+    );
+    const byPath = new Map<string, CodexCatalogSkill>();
+    if (readPaths.length > 0) {
+      const catalog = enabled.map((skill) => ({
+        skill,
+        resolved: path.resolve(expandHomePath(skill.path, home)),
+      }));
+      yield* resolveRealPaths(catalog.map(({ resolved }) => resolved));
+      // Both keys of a skill go in together: an earlier skill's realpath beats a later skill's path.
+      for (const { skill, resolved } of catalog) {
+        if (!byPath.has(resolved)) byPath.set(resolved, skill);
+        const real = realPaths.get(resolved);
+        if (real !== undefined && !byPath.has(real)) byPath.set(real, skill);
+      }
+      yield* resolveRealPaths(readPaths.filter((resolved) => !byPath.has(resolved)));
+    }
 
     const loaded = new Set<CodexCatalogSkill>();
-    for (const reference of input.history.references) {
-      let skill: CodexCatalogSkill | undefined;
-      if (reference.type === "name") {
-        skill = byName.get(reference.name);
-      } else {
-        const resolved = path.resolve(reference.cwd, expandHomePath(reference.path, home));
-        skill = byPath.get(resolved);
-        if (skill === undefined) {
-          const real = yield* realPath(resolved);
-          if (real !== undefined) skill = byPath.get(real);
-        }
-      }
+    for (const reference of references) {
+      const skill =
+        reference.type === "name"
+          ? byName.get(reference.name)
+          : (byPath.get(reference.path) ??
+            byPath.get(realPaths.get(reference.path) ?? reference.path));
       if (skill === undefined) continue;
       loaded.delete(skill);
       loaded.add(skill);
