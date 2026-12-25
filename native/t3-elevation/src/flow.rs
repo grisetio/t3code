@@ -14,6 +14,7 @@ use crate::sys::{self, ChainEntry};
 use crate::verify::{self, Response};
 use crate::{MAX_LINE_BYTES, MAX_PAYLOAD_BYTES, json};
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -214,13 +215,18 @@ pub fn authenticate(invocation: &Invocation, environment: &Environment) -> Decis
     } else {
         Outcome::Ignore
     };
-    let Some(prepared) = prepare(invocation, environment, &user, &config_path) else {
+    let Some(prepared) = prepare(invocation, environment, user, &config_path) else {
         return soft.into();
     };
     let grouping = (prepared.config.session_max_uses > 0)
         .then(|| {
-            let (gids, _) = sys::groups_of(&user);
-            let shells = Shells::load(&environment.shells, &environment.policy, user.uid, &gids);
+            let (gids, _) = prepared.groups();
+            let shells = Shells::load(
+                &environment.shells,
+                &environment.policy,
+                prepared.user.uid,
+                gids,
+            );
             environment.grouping(&prepared.chain, &shells)
         })
         .flatten();
@@ -230,8 +236,7 @@ pub fn authenticate(invocation: &Invocation, environment: &Environment) -> Decis
             invocation.uid,
             grouping.anchor.session,
         )
-        && let Some(decision) =
-            use_grant(invocation, environment, &user, &parsed, &prepared, grouping)
+        && let Some(decision) = use_grant(invocation, environment, &parsed, &prepared, grouping)
     {
         return decision;
     }
@@ -239,7 +244,6 @@ pub fn authenticate(invocation: &Invocation, environment: &Environment) -> Decis
     match exchange(
         invocation,
         environment,
-        &user,
         &argv_lossy,
         &parsed,
         prepared,
@@ -267,12 +271,11 @@ fn is_helper(command: &payload::Command) -> bool {
 fn use_grant(
     invocation: &Invocation,
     environment: &Environment,
-    user: &sys::Passwd,
     parsed: &sudo_argv::Parsed,
     prepared: &Prepared,
     grouping: &Grouping,
 ) -> Option<Decision> {
-    let request = describe_request(invocation, environment, user, parsed, prepared)?;
+    let request = describe_request(invocation, environment, parsed, prepared)?;
     if let Some(hint) = request.decline {
         return Some(fail_with(hint));
     }
@@ -282,7 +285,7 @@ fn use_grant(
         &environment.policy,
         &grant::Request {
             uid: invocation.uid,
-            user: &user.name,
+            user: &prepared.user.name,
             anchor: grouping.anchor,
             leading: grouping.leading,
             args: request.argv.get(1..)?,
@@ -316,7 +319,6 @@ fn use_grant(
 fn plan_session(
     invocation: &Invocation,
     environment: &Environment,
-    user: &sys::Passwd,
     prepared: &Prepared,
     request: &Described,
     scope: Scope,
@@ -337,7 +339,7 @@ fn plan_session(
                 ..invocation.clone()
             };
             let parsed = sudo_argv::parse(&argv);
-            let described = describe_request(&other, environment, user, &parsed, prepared)?;
+            let described = describe_request(&other, environment, &parsed, prepared)?;
             let command = described.described.command;
             if described.decline.is_some() || is_helper(&command) || !command.warnings.is_empty() {
                 return None;
@@ -380,6 +382,8 @@ struct Planned {
 }
 
 struct Prepared {
+    user: sys::Passwd,
+    groups: OnceCell<(Vec<u32>, Vec<String>)>,
     config: UserConfig,
     keys: Vec<EnrolledKey>,
     machine_id: String,
@@ -387,10 +391,19 @@ struct Prepared {
     chain: Vec<ChainEntry>,
 }
 
+impl Prepared {
+    /// The invoking user's group ids and names, looked up on first use. NSS
+    /// can take milliseconds, so one lookup serves every sudo this one plans
+    /// for, and a sudo that ends before needing groups makes none.
+    fn groups(&self) -> &(Vec<u32>, Vec<String>) {
+        self.groups.get_or_init(|| sys::groups_of(&self.user))
+    }
+}
+
 fn prepare(
     invocation: &Invocation,
     environment: &Environment,
-    user: &sys::Passwd,
+    user: sys::Passwd,
     config_path: &Path,
 ) -> Option<Prepared> {
     rootsafe::check_path(config_path, &environment.policy, rootsafe::Kind::File).ok()?;
@@ -424,6 +437,8 @@ fn prepare(
         return None;
     }
     Some(Prepared {
+        user,
+        groups: OnceCell::new(),
         config,
         keys,
         machine_id: sys::machine_id()?,
@@ -496,7 +511,6 @@ fn send_result(connection: &mut Connection, outcome: &str) {
 fn exchange(
     invocation: &Invocation,
     environment: &Environment,
-    user: &sys::Passwd,
     argv_lossy: &[String],
     parsed: &sudo_argv::Parsed,
     prepared: Prepared,
@@ -508,7 +522,7 @@ fn exchange(
     }
     let hello = hello_line(
         invocation,
-        &user.name,
+        &prepared.user.name,
         (&prepared.host_name, &prepared.machine_id),
         argv_lossy,
         &prepared.chain,
@@ -546,7 +560,7 @@ fn exchange(
     // itself runs: a probe, or the helper.
     let own_sudo = reply.get("ownSudo") == Some(&Value::Bool(true));
 
-    let Some(request) = describe_request(invocation, environment, user, parsed, &prepared) else {
+    let Some(request) = describe_request(invocation, environment, parsed, &prepared) else {
         send_result(&mut connection, "invalid_encoding");
         return Exchange::Decided(fail_with(decline::INVALID_ENCODING));
     };
@@ -558,11 +572,10 @@ fn exchange(
     }
     let mut planned = scope
         .filter(|_| !own_sudo && !is_helper(&request.described.command))
-        .and_then(|scope| plan_session(invocation, environment, user, &prepared, &request, scope));
+        .and_then(|scope| plan_session(invocation, environment, &prepared, &request, scope));
     let Some(mut payload) = build_payload(
         invocation,
         environment,
-        user,
         &prepared,
         request.clone(),
         planned.as_ref().map(|planned| planned.session.clone()),
@@ -572,8 +585,7 @@ fn exchange(
     let mut bytes = payload.to_bytes();
     // A long command string costs the grant, not the request.
     if bytes.len() > MAX_PAYLOAD_BYTES && planned.take().is_some() {
-        let Some(alone) = build_payload(invocation, environment, user, &prepared, request, None)
-        else {
+        let Some(alone) = build_payload(invocation, environment, &prepared, request, None) else {
             return Exchange::Decided(Outcome::Fail.into());
         };
         payload = alone;
@@ -636,7 +648,7 @@ fn exchange(
                         // The window counts from the request, so a late
                         // approval doesn't stretch the grant past it.
                         let grant = grant::Grant::new(
-                            (invocation.uid, &user.name),
+                            (invocation.uid, &prepared.user.name),
                             &planned.session,
                             &planned.leader_argv,
                             &payload.cwd,
@@ -683,13 +695,13 @@ struct Described {
 fn describe_request(
     invocation: &Invocation,
     environment: &Environment,
-    user: &sys::Passwd,
     parsed: &sudo_argv::Parsed,
     prepared: &Prepared,
 ) -> Option<Described> {
+    let user = &prepared.user;
     let argv = payload::utf8_strings(&invocation.argv)?;
     let cwd = String::from_utf8(invocation.cwd.clone()?).ok()?;
-    let (gids, group_names) = sys::groups_of(user);
+    let (gids, group_names) = prepared.groups();
     let run_as_for_sudoers = match (&parsed.user, &parsed.group) {
         (Some(target), _) => sudo_argv::numeric_id(target)
             .and_then(sys::user_by_uid)
@@ -700,7 +712,7 @@ fn describe_request(
     let subject = crate::sudoers::Subject {
         user: &user.name,
         uid: user.uid,
-        groups: &group_names,
+        groups: group_names,
         host: &prepared.host_name,
         run_as: &run_as_for_sudoers,
     };
@@ -739,7 +751,7 @@ fn describe_request(
     let context = sudo_argv::Context {
         user: &user.name,
         uid: user.uid,
-        gids: &gids,
+        gids,
         cwd: &cwd,
         caller_shell: caller_shell.as_deref(),
         target_shell: target_shell.as_deref(),
@@ -775,7 +787,6 @@ fn describe_request(
 fn build_payload(
     invocation: &Invocation,
     environment: &Environment,
-    user: &sys::Passwd,
     prepared: &Prepared,
     request: Described,
     session: Option<payload::Session>,
@@ -798,7 +809,7 @@ fn build_payload(
         expires_at: issued_at + window,
         host_name: prepared.host_name.clone(),
         machine_id: prepared.machine_id.clone(),
-        user: user.name.clone(),
+        user: prepared.user.name.clone(),
         uid: invocation.uid,
         run_as: described.run_as,
         run_as_group: described.run_as_group,
