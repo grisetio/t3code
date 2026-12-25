@@ -2019,15 +2019,26 @@ const make = Effect.gen(function* () {
     };
   });
 
+  /**
+   * The most commits that fit next to the tip on a `git diff-tree --stdin` line. Git splits a line
+   * after 999 bytes without an error, and a SHA-256 id takes 65.
+   */
+  const MAX_LFS_PREFLIGHT_BOUNDARIES = 14;
+
+  const addDiffBlob = (
+    blobs: Set<string>,
+    mode: string | undefined,
+    oid: string | undefined,
+  ): void => {
+    if (mode !== "160000" && oid !== undefined && !/^0+$/.test(oid)) blobs.add(oid);
+  };
+
   /** Adds the blobs `to` holds where it differs from `from`, and with `both` the ones it replaced. */
   const collectChangedBlobs = Effect.fn("HandoffGit.collectChangedBlobs")(function* (
     cwd: string,
     diff: { readonly from: string; readonly to: string; readonly both: boolean },
     blobs: Set<string>,
   ) {
-    const add = (mode: string | undefined, oid: string | undefined) => {
-      if (mode !== "160000" && oid !== undefined && !/^0+$/.test(oid)) blobs.add(oid);
-    };
     let header = true;
     let malformed = 0;
     yield* streamNullRecords(
@@ -2038,14 +2049,66 @@ const make = Effect.gen(function* () {
           const entry = /^:(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) [A-Z]$/.exec(record);
           if (entry === null) malformed++;
           else {
-            if (diff.both) add(entry[1], entry[3]);
-            add(entry[2], entry[4]);
+            if (diff.both) addDiffBlob(blobs, entry[1], entry[3]);
+            addDiffBlob(blobs, entry[2], entry[4]);
           }
         }
         header = !header;
       },
     );
     if (malformed > 0 || !header) return yield* new HandoffGitStepError({ step: "diff-tree" });
+  });
+
+  /** Adds the blobs `tip` holds where it differs from every one of `bases`. */
+  const collectMergedBlobs = Effect.fn("HandoffGit.collectMergedBlobs")(function* (
+    cwd: string,
+    diff: { readonly tip: string; readonly bases: ReadonlyArray<string> },
+    blobs: Set<string>,
+  ) {
+    const count = diff.bases.length;
+    // Each base has a colon, mode, id and status. The tip's mode and id follow those of the bases.
+    const entryPattern = new RegExp(
+      `^:{${count}}(?:\\d{6} ){${count}}(\\d{6})(?: [0-9a-f]{40,64}){${count}} ([0-9a-f]{40,64}) [A-Z]{${count}}$`,
+    );
+    let header = true;
+    let malformed = false;
+    let partial = "";
+    yield* processes
+      .run({
+        operation: "HandoffGit",
+        command: "git",
+        cwd,
+        args: [
+          "diff-tree",
+          "--stdin",
+          "-c",
+          "-r",
+          "--raw",
+          "--no-renames",
+          "--no-abbrev",
+          "--no-commit-id",
+          "-z",
+        ],
+        stdin: `${[diff.tip, ...diff.bases].join(" ")}\n`,
+        timeoutMs: 120_000,
+        onStdoutChunk: (chunk) => {
+          // Not "ascii": it clears the high bit, which turns some bytes of a UTF-8 path into NUL.
+          const records = (partial + Buffer.from(chunk).toString("latin1")).split("\0");
+          partial = records.pop() ?? "";
+          for (const record of records) {
+            if (header) {
+              const entry = entryPattern.exec(record);
+              if (entry === null) malformed = true;
+              else addDiffBlob(blobs, entry[1], entry[2]);
+            } else if (record === "") malformed = true;
+            header = !header;
+          }
+        },
+      })
+      .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "diff-tree", cause })));
+    if (malformed || !header || partial !== "") {
+      return yield* new HandoffGitStepError({ step: "diff-tree" });
+    }
   });
 
   /** The blobs small enough to be Git LFS pointers. Fails unless git describes each one once. */
@@ -2088,9 +2151,9 @@ const make = Effect.gen(function* () {
 
   /**
    * Whether a delegated pack can skip `requireLfsOnRemote`. That refuses only pointers the remote
-   * lacks and pointers with unstaged changes, and both show up in the diffs from a commit the remote
-   * has to the working tree. When one of those blobs may be a pointer, or a step fails, the full
-   * check decides.
+   * lacks and pointers with unstaged changes, and both show up in the diffs from the commits the
+   * remote has to the working tree. When one of those blobs may be a pointer, or a step fails, the
+   * full check decides.
    */
   const preflightDelegatedLfs = Effect.fn("HandoffGit.preflightDelegatedLfs")(
     function* (input: {
@@ -2102,29 +2165,31 @@ const make = Effect.gen(function* () {
       readonly tree: string;
     }) {
       const { topLevel, tip, remote, tipTree, indexTree, tree } = input;
-      let unpublished = 0;
+      let unpublished = false;
       const boundaries: string[] = [];
-      yield* revList(
-        topLevel,
-        ["--boundary", "--date-order", tip, "--not", `--remotes=${remote}`],
-        (line) => {
-          unpublished++;
-          if (line.startsWith("-")) boundaries.push(line.slice(1));
-        },
-      );
-      // The remote has every boundary, so any would do. `--date-order` lists the newest first, which
-      // after a merge usually differs least from the tip.
-      const base = unpublished === 0 ? tipTree : boundaries[0];
-      if (base === undefined) return false;
+      yield* revList(topLevel, ["--boundary", tip, "--not", `--remotes=${remote}`], (line) => {
+        unpublished = true;
+        if (line.startsWith("-")) boundaries.push(line.slice(1));
+      });
+      if (
+        unpublished &&
+        (boundaries.length === 0 || boundaries.length > MAX_LFS_PREFLIGHT_BOUNDARIES)
+      ) {
+        return false;
+      }
 
       const blobs = new Set<string>();
-      yield* Effect.forEach(
+      const collect = (from: string, to: string, both: boolean) =>
+        from === to ? Effect.void : collectChangedBlobs(topLevel, { from, to, both }, blobs);
+      yield* Effect.all(
         [
-          { from: base, to: tipTree, both: false },
-          { from: tipTree, to: indexTree, both: false },
-          { from: indexTree, to: tree, both: true },
-        ].filter(({ from, to }) => from !== to),
-        (diff) => collectChangedBlobs(topLevel, diff, blobs),
+          // The remote has every boundary, so after a merge only files that match none are new.
+          boundaries.length > 1
+            ? collectMergedBlobs(topLevel, { tip, bases: boundaries }, blobs)
+            : collect(boundaries[0] ?? tipTree, tipTree, false),
+          collect(tipTree, indexTree, false),
+          collect(indexTree, tree, true),
+        ],
         { concurrency: 3, discard: true },
       );
       if (blobs.size === 0) return true;

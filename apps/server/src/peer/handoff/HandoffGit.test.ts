@@ -487,13 +487,7 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      // Git dates commits to the second, so date the first one apart from those pushed after it.
-      const { laptop, outDir } = yield* repos.pipe(
-        Effect.updateService(VcsProcess.VcsProcess, ({ run }) => ({
-          run: (input) =>
-            run({ ...input, env: { ...input.env, GIT_COMMITTER_DATE: "2001-01-01T00:00:00Z" } }),
-        })),
-      );
+      const { laptop, outDir } = yield* repos;
       const { handoff, commands } = yield* observedHandoff();
       const at = (name: string) => path.join(laptop, name);
       const git = (...args: ReadonlyArray<string>) => sh(laptop, args);
@@ -507,6 +501,28 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
       yield* git("rm", "--quiet", "removed.bin");
       yield* git("commit", "--quiet", "-m", "remove one");
       yield* git("push", "--quiet", "--no-verify", "origin", "main");
+      // Each pushed branch holds a pointer the others lack, so one parent of a merge never has all.
+      for (const [branch, digit] of [
+        ["topic", "f"],
+        ["release", "9"],
+      ] as const) {
+        yield* git("checkout", "--quiet", "-b", branch, "main~2");
+        yield* write(`${branch}.bin`, lfsPointer(digit));
+        yield* git("add", ".");
+        yield* git("commit", "--quiet", "-m", branch);
+        yield* git("push", "--quiet", "--no-verify", "origin", branch);
+      }
+      yield* git("checkout", "--quiet", "main");
+      /** Merges pushed branches into main without pushing. The merge commit includes `edit`. */
+      const merge = (
+        branches: ReadonlyArray<string>,
+        edit: Effect.Effect<unknown, PlatformError.PlatformError> = Effect.void,
+      ) =>
+        git("merge", "--quiet", "--no-edit", ...branches).pipe(
+          Effect.andThen(edit),
+          Effect.andThen(git("add", "--all")),
+          Effect.andThen(git("commit", "--quiet", "--amend", "--no-edit")),
+        );
 
       const cases: ReadonlyArray<{
         readonly name: string;
@@ -585,6 +601,53 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           ),
           refused: LFS_UNPUBLISHED,
           mode: "head",
+        },
+        { name: "merge of pushed branches", change: merge(["origin/topic"]), read: "nothing" },
+        {
+          name: "merge of pushed branches that deletes files",
+          change: merge(
+            ["origin/topic"],
+            fs.remove(at("asset.bin")).pipe(Effect.andThen(fs.remove(at("old.ts")))),
+          ),
+          read: "nothing",
+        },
+        {
+          name: "plain commit after a merge of pushed branches",
+          change: merge(["origin/topic"]).pipe(
+            Effect.andThen(write("a note.md", "draft\n")),
+            Effect.andThen(git("add", "a note.md")),
+            Effect.andThen(git("commit", "--quiet", "-m", "note")),
+          ),
+          read: "changes",
+        },
+        {
+          name: "commit that changes a pointer after a merge of pushed branches",
+          change: merge(["origin/topic"]).pipe(
+            Effect.andThen(write("asset.bin", lfsPointer("b"))),
+            Effect.andThen(git("commit", "--quiet", "-am", "new asset")),
+          ),
+          refused: LFS_UNPUBLISHED,
+          mode: "head",
+        },
+        {
+          name: "merge of pushed branches that adds a pointer",
+          change: merge(["origin/topic"], write("new.bin", lfsPointer("b"))),
+          refused: LFS_UNPUBLISHED,
+        },
+        {
+          name: "unstaged delete after a merge of pushed branches",
+          change: merge(["origin/topic"]).pipe(Effect.andThen(fs.remove(at("topic.bin")))),
+          refused: LFS_UNSTAGED,
+        },
+        {
+          name: "merge of three pushed branches",
+          change: merge(["origin/topic", "origin/release"]),
+          read: "nothing",
+        },
+        {
+          name: "merge of three pushed branches that adds a pointer",
+          change: merge(["origin/topic", "origin/release"], write("new.bin", lfsPointer("b"))),
+          refused: LFS_UNPUBLISHED,
         },
       ];
       const refusal = <A>(packing: Effect.Effect<A, HandoffGit.HandoffGitError>) =>
@@ -675,9 +738,30 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         );
       });
       for (const fault of faults) yield* refusedByFullCheck(fault[0], fault);
+      // After a merge of another pushed branch, one diff compares the tip with both pushed commits.
+      const commit = (tree: string, ...parents: ReadonlyArray<string>) =>
+        sh(laptop, ["commit-tree", tree, ...parents.flatMap((oid) => ["-p", oid]), "-m", "merge"]);
+      const other = yield* commit("origin/main^{tree}", "origin/main");
+      yield* sh(laptop, ["update-ref", "refs/remotes/origin/other", other]);
+      yield* sh(laptop, ["update-ref", "HEAD", yield* commit("HEAD^{tree}", "HEAD", other)]);
+      const mergeFaults: ReadonlyArray<Fault> = [
+        [
+          "unexpected merge diff",
+          "diff-tree --stdin",
+          ({ args }) => ({ args: args.map((arg) => (arg === "--raw" ? "--name-only" : arg)) }),
+        ],
+        [
+          "unterminated merge diff",
+          "diff-tree --stdin",
+          ({ args }) => ({ args: args.filter((arg) => arg !== "-z") }),
+        ],
+      ];
+      for (const fault of mergeFaults) yield* refusedByFullCheck(fault[0], fault);
       // With nothing fetched from the remote there is no commit to compare with.
       yield* sh(laptop, ["update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"]);
-      yield* sh(laptop, ["update-ref", "-d", "refs/remotes/origin/main"]);
+      for (const branch of ["main", "other"]) {
+        yield* sh(laptop, ["update-ref", "-d", `refs/remotes/origin/${branch}`]);
+      }
       yield* refusedByFullCheck("no tracking refs");
     }),
   );
