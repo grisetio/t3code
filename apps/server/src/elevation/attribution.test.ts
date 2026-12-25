@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import { NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 
 import { attribute, sudoProgram, type LiveRun } from "./attribution.ts";
@@ -298,6 +298,34 @@ describe("attribute", () => {
         serverSudos: [],
       }),
     ).toEqual({ type: "mine", run: a, explanation: null });
+  });
+
+  it("splits each argv and each call's text once, however many calls there are", () => {
+    // A long run holds a thousand finished calls, all compared with every level in turn.
+    const text = "just deploy";
+    const wrapper = claudeBash("./other.sh");
+    const joined = vi.spyOn(wrapper, "join");
+    const scanned = vi.spyOn(wrapper, "findIndex");
+    using replaced = vi.spyOn(String.prototype, "replace");
+    attribute({
+      hello: {
+        argv: ["sudo", "make", "install"],
+        chain: [entry(200, wrapper), entry(150, ["claude"]), serverEntry],
+      },
+      server,
+      now,
+      liveRuns: [
+        run("a", [
+          ...Array.from({ length: 3 }, () => ({ text })),
+          ...Array.from({ length: 3 }, () => ({ text, finishedAt: now - 60_000 })),
+        ]),
+      ],
+      providerProcesses: [{ pid: 150, startTime: 6000, threadId: "thread:a", driver: null }],
+      serverSudos: [],
+    });
+    expect(joined).toHaveBeenCalledTimes(1);
+    expect(scanned).toHaveBeenCalledTimes(1);
+    expect(replaced.mock.contexts.filter((context) => String(context) === text)).toHaveLength(1);
   });
 
   it("finds the program sudo runs past its options", () => {

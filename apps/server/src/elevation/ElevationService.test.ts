@@ -22,13 +22,16 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   decodeElevationBase64Url,
   type ElevationError,
   type ElevationKeyId,
   type ElevationRequestId,
+  type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -41,6 +44,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import capabilityVectorsJson from "../../../../packages/contracts/test-vectors/capability-approval.json" with { type: "json" };
@@ -215,6 +219,8 @@ interface Fixture {
   readonly service: ElevationService.ElevationService["Service"];
   /** Every elevation command the service dispatched, in order. */
   readonly commands: Queue.Queue<OrchestrationV2ServerCommand>;
+  /** Every live-run read the service made, in order. */
+  readonly liveRunReads: ReadonlyArray<"identities" | "commands">;
 }
 
 const installedHelper = (dir: string) => NodePath.join(dir, "lib", "t3-elevation", "t3-elevation");
@@ -230,7 +236,7 @@ const makeFixture = Effect.fn("test.makeFixture")(function* (options?: {
   readonly plausiblePeer?: (hello: { readonly chain: ReadonlyArray<{ pid: number }> }) => boolean;
   /** A fresh machine: no override, nothing installed, and this helper (or none) shipped. */
   readonly bundledOnly?: "helper" | null;
-  /** Holds the store's live-run read until this completes, as a busy database would. */
+  /** Holds the store's live-run reads until this completes, as a busy database would. */
   readonly liveRunsRead?: Deferred.Deferred<void>;
 }) {
   // `/tmp`, not `os.tmpdir()`: a long TMPDIR pushes the socket past the
@@ -320,6 +326,14 @@ esac
   const listed = options?.providerProcesses ?? [];
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const liveRunsRead = options?.liveRunsRead;
+  const liveRunReads: Array<Fixture["liveRunReads"][number]> = [];
+  const observed =
+    <A, E>(kind: Fixture["liveRunReads"][number], read: () => Effect.Effect<A, E>) =>
+    () =>
+      Effect.sync(() => liveRunReads.push(kind)).pipe(
+        Effect.andThen(liveRunsRead === undefined ? Effect.void : Deferred.await(liveRunsRead)),
+        Effect.andThen(read()),
+      );
   const service = yield* ElevationService.make({
     user: "me",
     socketPath,
@@ -346,20 +360,18 @@ esac
     Effect.provideService(Orchestrator.OrchestratorV2, spy),
     Effect.provideService(
       ProjectionStore.ProjectionStoreV2,
-      liveRunsRead === undefined
-        ? projections
-        : ProjectionStore.ProjectionStoreV2.of({
-            ...projections,
-            listLiveRunThreadIds: () =>
-              Deferred.await(liveRunsRead).pipe(Effect.andThen(projections.listLiveRunThreadIds())),
-          }),
+      ProjectionStore.ProjectionStoreV2.of({
+        ...projections,
+        listLiveRuns: observed("identities", projections.listLiveRuns),
+        listLiveRunsWithCommands: observed("commands", projections.listLiveRunsWithCommands),
+      }),
     ),
     Effect.provideService(HostProcess.Platform, "darwin"),
     Effect.provideService(ProviderProcesses, { register: () => () => {}, list: () => listed }),
   );
   // Status starts the listener once the config points at this server.
   assert.isTrue((yield* service.status).ownsApprovals);
-  return { dir, socketPath, service, commands } satisfies Fixture;
+  return { dir, socketPath, service, commands, liveRunReads } satisfies Fixture;
 });
 
 /** Plays the PAM module's side of one connection. */
@@ -825,6 +837,21 @@ describe("ElevationService", () => {
         decision: "not_mine",
       });
       assert.isNull(yield* outside.receive);
+      // A child of the server that is neither an agent's nor one of its own sudos.
+      const child = yield* connectModule(fixture.socketPath);
+      yield* child.send(hello([serverEntry]));
+      assert.strictEqual((yield* child.receive)?.decision, "not_mine");
+      // The chain alone settled both, so neither waited on the database.
+      assert.deepStrictEqual(fixture.liveRunReads, []);
+
+      // A terminal below the server could still hold a thread's call until the runs are read.
+      const terminal = yield* connectModule(fixture.socketPath);
+      yield* terminal.send({
+        ...hello([chainEntry(400, ["-zsh"]), serverEntry]),
+        argv: ["sudo", "whoami"],
+      });
+      assert.strictEqual((yield* terminal.receive)?.decision, "not_mine");
+      assert.deepStrictEqual(fixture.liveRunReads, ["commands"]);
 
       const future = yield* connectModule(fixture.socketPath);
       yield* future.send({ type: "hello", v: 2 });
@@ -858,6 +885,331 @@ describe("ElevationService", () => {
       const fake = yield* connectModule(fixture.socketPath);
       yield* fake.send(hello([chainEntry(600, ["/bin/zsh", "-lc", commandText]), serverEntry]));
       assert.isNull(yield* fake.receive);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+});
+
+const seedRun = Effect.fn("test.seedRun")(function* (
+  thread: ThreadId,
+  ordinal: number,
+  status: OrchestrationV2Run["status"],
+  rootNodeId: NodeId | null = NodeId.make(`node:${thread}:${ordinal}`),
+) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const id = RunId.make(`run:${thread}:${ordinal}`);
+  yield* projections.apply({
+    id: EventId.make(`event:${id}`),
+    type: "run.created",
+    threadId: thread,
+    occurredAt: now,
+    payload: {
+      id,
+      threadId: thread,
+      ordinal,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: null,
+      userMessageId: MessageId.make(`message:${id}`),
+      rootNodeId,
+      activeAttemptId: null,
+      status,
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  });
+  return id;
+});
+
+const nativeRef = (nativeId: string | null, driver = "codex") => ({
+  driver: ProviderDriverKind.make(driver),
+  nativeId,
+  strength: "strong" as const,
+});
+
+/** `at` is when the item was last updated; it completed later, which nothing should read. */
+const seedItem = Effect.fn("test.seedItem")(function* (
+  run: RunId,
+  item: {
+    readonly id: string;
+    readonly ordinal: number;
+    readonly at?: number;
+    readonly status?: OrchestrationV2TurnItem["status"];
+    readonly ref?: ReturnType<typeof nativeRef> | null;
+  } & (
+    | { readonly input: string; readonly description?: string }
+    | { readonly approval: string | undefined }
+  ),
+) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  yield* projections.apply({
+    id: EventId.make(`event:${item.id}`),
+    type: "turn-item.updated",
+    threadId,
+    runId: run,
+    providerInstanceId: instanceId,
+    occurredAt: now,
+    payload: {
+      id: TurnItemId.make(item.id),
+      threadId,
+      runId: run,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: item.ref ?? null,
+      parentItemId: null,
+      ordinal: item.ordinal,
+      status: item.status ?? "completed",
+      title: null,
+      startedAt: now,
+      completedAt: DateTime.makeUnsafe(99_000),
+      updatedAt: DateTime.makeUnsafe(item.at ?? 0),
+      ...("input" in item
+        ? {
+            type: "command_execution",
+            input: item.input,
+            ...(item.description === undefined ? {} : { description: item.description }),
+            output: "x".repeat(1_000),
+          }
+        : {
+            type: "approval_request",
+            requestId: RuntimeRequestId.make(`request:${item.id}`),
+            requestKind: "command",
+            ...(item.approval === undefined ? {} : { reason: item.approval }),
+          }),
+    },
+  });
+});
+
+const seedBackgroundWork = Effect.fn("test.seedBackgroundWork")(function* (
+  name: string,
+  owner: { readonly appThreadId: ThreadId | null; readonly ownerNodeId: NodeId | null },
+) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const id = ProviderThreadId.make(`provider-thread:${name}`);
+  yield* projections.apply({
+    id: EventId.make(`event:${id}`),
+    type: "provider-thread.updated",
+    threadId: owner.appThreadId ?? threadId,
+    occurredAt: now,
+    payload: {
+      id,
+      driver: adapter.driver,
+      providerInstanceId: instanceId,
+      providerSessionId: null,
+      ...owner,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      // Background work outlasts the turn, so it counts whatever the status.
+      status: "idle",
+      firstRunOrdinal: null,
+      lastRunOrdinal: null,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      pendingBackgroundTasks: [{ taskId: name, kind: "command", description: name }],
+    },
+  });
+  return id;
+});
+
+describe("live run reads", () => {
+  it.effect("lists every live run in order, with the calls and reasons a sudo can match", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      // Written newest first: the order comes from the ordinal.
+      const silent = yield* seedRun(threadId, 3, "waiting");
+      const codex = yield* seedRun(threadId, 2, "preparing");
+      yield* seedRun(threadId, 4, "queued");
+      yield* seedRun(threadId, 5, "completed");
+      const rootless = yield* seedRun(threadId, 6, "running", null);
+      yield* seedItem(rootless, { id: "rootless", ordinal: 1, input: "sudo ls" });
+
+      const call = nativeRef("call-1");
+      yield* seedItem(codex, { id: "ask-0", ordinal: 1, ref: call, approval: undefined });
+      yield* seedItem(codex, { id: "ask-1", ordinal: 2, ref: call, approval: "First reason" });
+      yield* seedItem(codex, {
+        id: "ask-2",
+        ordinal: 3,
+        ref: call,
+        approval: "Later reason",
+        status: "waiting",
+      });
+      yield* seedItem(codex, {
+        id: "ask-3",
+        ordinal: 4,
+        ref: nativeRef("call-2", "claudeAgent"),
+        approval: "Another driver's reason",
+      });
+      yield* seedItem(codex, { id: "ask-4", ordinal: 5, ref: nativeRef(null), approval: "No id" });
+      yield* seedItem(codex, { id: "approved", ordinal: 6, at: 10, ref: call, input: "make" });
+      yield* seedItem(codex, {
+        id: "described-empty",
+        ordinal: 7,
+        at: 30,
+        ref: call,
+        input: "make install",
+        description: "",
+      });
+      // Three share a time; the ordinal and then the id order them.
+      yield* seedItem(codex, {
+        id: "tie-c",
+        ordinal: 8,
+        at: 20,
+        ref: nativeRef("call-2"),
+        input: "c",
+        status: "waiting",
+      });
+      yield* seedItem(codex, { id: "tie-b", ordinal: 9, at: 20, ref: nativeRef(null), input: "b" });
+      yield* seedItem(codex, { id: "tie-a", ordinal: 9, at: 20, input: "a", status: "pending" });
+      for (const status of ["idle", "failed", "cancelled", "interrupted"] as const) {
+        yield* seedItem(codex, { id: status, ordinal: 20, at: 40, input: "sudo ls", status });
+      }
+
+      const command = (
+        id: string,
+        text: string,
+        explanation: string | null,
+        finishedAt: number | null,
+      ) => ({ id: TurnItemId.make(id), text, explanation, finishedAt });
+      const expected = [
+        {
+          threadId,
+          runId,
+          rootNodeId: nodeId,
+          commands: [command("turn-item:command", commandText, "Free disk space", null)],
+          backgroundWork: false,
+        },
+        {
+          threadId,
+          runId: codex,
+          rootNodeId: NodeId.make(`node:${threadId}:2`),
+          commands: [
+            command("described-empty", "make install", "", 30),
+            command("tie-c", "c", null, null),
+            command("tie-a", "a", null, null),
+            command("tie-b", "b", null, 20),
+            command("approved", "make", "First reason", 10),
+          ],
+          backgroundWork: false,
+        },
+        {
+          threadId,
+          runId: silent,
+          rootNodeId: NodeId.make(`node:${threadId}:3`),
+          commands: [],
+          backgroundWork: false,
+        },
+      ];
+      assert.deepStrictEqual(yield* projections.listLiveRunsWithCommands(), expected);
+      assert.deepStrictEqual(
+        yield* projections.listLiveRuns(),
+        expected.map(({ commands: _commands, backgroundWork: _work, ...identity }) => identity),
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("finds background work of the thread, its nodes and its subagents", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const [own, node, subagent, none] = ["own", "node", "subagent", "none"].map((name) =>
+        ThreadId.make(`thread:${name}`),
+      ) as [ThreadId, ThreadId, ThreadId, ThreadId];
+      for (const thread of [own, node, subagent, none]) yield* seedRun(thread, 1, "running");
+
+      yield* seedBackgroundWork("own", { appThreadId: own, ownerNodeId: null });
+      const ownerNodeId = NodeId.make("node:owner");
+      yield* projections.apply({
+        id: EventId.make("event:node:owner"),
+        type: "node.updated",
+        threadId: node,
+        occurredAt: now,
+        payload: {
+          id: ownerNodeId,
+          threadId: node,
+          runId: null,
+          parentNodeId: null,
+          rootNodeId: ownerNodeId,
+          kind: "root_turn",
+          status: "completed",
+          countsForRun: false,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          runtimeRequestId: null,
+          checkpointScopeId: null,
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* seedBackgroundWork("node", { appThreadId: null, ownerNodeId });
+      yield* projections.apply({
+        id: EventId.make("event:subagent"),
+        type: "subagent.updated",
+        threadId: subagent,
+        occurredAt: now,
+        payload: {
+          id: NodeId.make("subagent:done"),
+          threadId: subagent,
+          runId: null,
+          parentNodeId: NodeId.make("node:parent"),
+          origin: "provider_native",
+          createdBy: "agent",
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          providerThreadId: yield* seedBackgroundWork("subagent", {
+            appThreadId: null,
+            ownerNodeId: null,
+          }),
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Deploy",
+          title: null,
+          model: null,
+          status: "completed",
+          result: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+
+      const live = yield* projections.listLiveRunsWithCommands();
+      assert.deepStrictEqual(
+        Object.fromEntries(live.map((run) => [run.threadId, run.backgroundWork])),
+        { [own]: true, [node]: true, [subagent]: true, [none]: false },
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("reports an unreadable call, and the request still goes out without a thread", () =>
+    Effect.gen(function* () {
+      yield* setupRunningThread;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const fixture = yield* makeFixture({
+        providerProcesses: [{ pid: 300, startTime: 7, threadId: null, driver: "codex" }],
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = json_set(payload_json, '$.input', NULL)`;
+      const nullInput = yield* projections.listLiveRunsWithCommands().pipe(Effect.flip);
+      assert.strictEqual(nullInput._tag, "ProjectionStoreReadError");
+      yield* sql`UPDATE orchestration_v2_projection_turn_items SET payload_json = '{broken'`;
+      const broken = yield* projections.listLiveRunsWithCommands().pipe(Effect.flip);
+      assert.strictEqual(broken._tag, "ProjectionStoreReadError");
+
+      const { request } = yield* openRequest(fixture);
+      assert.isNull(request.threadId);
+      assert.strictEqual(request.driver, "codex");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });
@@ -917,6 +1269,8 @@ describe("ElevationService capability relay", () => {
       assert.strictEqual(request.threadId, threadId);
       assert.isNull(request.explanation);
       assert.strictEqual(request.payload, payload);
+      // Nothing here matches a call, so no command's text or output is read.
+      assert.deepStrictEqual(fixture.liveRunReads, ["identities"]);
 
       const recorded = yield* capabilityRecord(fixture.commands);
       assert.isNotNull(request.turnItemId);
@@ -1534,6 +1888,7 @@ describe("ElevationService helper", () => {
       const [request] = yield* firstPending(fixture.service);
       assert.isTrue(request?.raisedByT3);
       assert.isUndefined(request?.series);
+      assert.deepStrictEqual(fixture.liveRunReads, []);
       yield* module.close;
       yield* Effect.promise(async () => {
         await release.write("\n");
