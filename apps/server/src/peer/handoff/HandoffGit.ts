@@ -1426,10 +1426,17 @@ const make = Effect.gen(function* () {
           });
     const base = yield* readPackBaseRemote(topLevel, branch);
     const remote = base?.name ?? null;
-    const lfs = yield* requireLfsOnRemote(topLevel, tip, remote, [tipTree, indexTree, tree], {
-      index: indexTree,
-      working: tree,
-    });
+    const lfsCleared =
+      mode !== undefined &&
+      remote !== null &&
+      (yield* preflightDelegatedLfs({ topLevel, tip, remote, tipTree, indexTree, tree }));
+    // Cleared work may hold pointers the remote has, but a delegated pack does not report `lfs`.
+    const lfs = lfsCleared
+      ? false
+      : yield* requireLfsOnRemote(topLevel, tip, remote, [tipTree, indexTree, tree], {
+          index: indexTree,
+          working: tree,
+        });
     const repository = yield* commonDirOf(topLevel);
     // One that cannot travel stays behind with its reason; the thread still moves.
     const asked: HandoffExtra[] = [];
@@ -2012,6 +2019,209 @@ const make = Effect.gen(function* () {
     };
   });
 
+  /**
+   * The most commits that fit next to the tip on a `git diff-tree --stdin` line. Git splits a line
+   * after 999 bytes without an error, and a SHA-256 id takes 65.
+   */
+  const MAX_LFS_PREFLIGHT_BOUNDARIES = 14;
+
+  const addDiffBlob = (
+    blobs: Set<string>,
+    mode: string | undefined,
+    oid: string | undefined,
+  ): void => {
+    if (mode !== "160000" && oid !== undefined && !/^0+$/.test(oid)) blobs.add(oid);
+  };
+
+  /** Adds the blobs `to` holds where it differs from `from`, and with `both` the ones it replaced. */
+  const collectChangedBlobs = Effect.fn("HandoffGit.collectChangedBlobs")(function* (
+    cwd: string,
+    diff: { readonly from: string; readonly to: string; readonly both: boolean },
+    blobs: Set<string>,
+  ) {
+    let header = true;
+    let malformed = 0;
+    yield* streamNullRecords(
+      cwd,
+      ["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", diff.from, diff.to],
+      (record) => {
+        if (header) {
+          const entry = /^:(\d{6}) (\d{6}) ([0-9a-f]{40,64}) ([0-9a-f]{40,64}) [A-Z]$/.exec(record);
+          if (entry === null) malformed++;
+          else {
+            if (diff.both) addDiffBlob(blobs, entry[1], entry[3]);
+            addDiffBlob(blobs, entry[2], entry[4]);
+          }
+        }
+        header = !header;
+      },
+    );
+    if (malformed > 0 || !header) return yield* new HandoffGitStepError({ step: "diff-tree" });
+  });
+
+  /** Adds the blobs `tip` holds where it differs from every one of `bases`. */
+  const collectMergedBlobs = Effect.fn("HandoffGit.collectMergedBlobs")(function* (
+    cwd: string,
+    diff: { readonly tip: string; readonly bases: ReadonlyArray<string> },
+    blobs: Set<string>,
+  ) {
+    const count = diff.bases.length;
+    // Each base has a colon, mode, id and status. The tip's mode and id follow those of the bases.
+    const entryPattern = new RegExp(
+      `^:{${count}}(?:\\d{6} ){${count}}(\\d{6})(?: [0-9a-f]{40,64}){${count}} ([0-9a-f]{40,64}) [A-Z]{${count}}$`,
+    );
+    let header = true;
+    let malformed = false;
+    let partial = "";
+    yield* processes
+      .run({
+        operation: "HandoffGit",
+        command: "git",
+        cwd,
+        args: [
+          "diff-tree",
+          "--stdin",
+          "-c",
+          "-r",
+          "--raw",
+          "--no-renames",
+          "--no-abbrev",
+          "--no-commit-id",
+          "-z",
+        ],
+        stdin: `${[diff.tip, ...diff.bases].join(" ")}\n`,
+        timeoutMs: 120_000,
+        onStdoutChunk: (chunk) => {
+          // Not "ascii": it clears the high bit, which turns some bytes of a UTF-8 path into NUL.
+          const records = (partial + Buffer.from(chunk).toString("latin1")).split("\0");
+          partial = records.pop() ?? "";
+          for (const record of records) {
+            if (header) {
+              const entry = entryPattern.exec(record);
+              if (entry === null) malformed = true;
+              else addDiffBlob(blobs, entry[1], entry[2]);
+            } else if (record === "") malformed = true;
+            header = !header;
+          }
+        },
+      })
+      .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "diff-tree", cause })));
+    if (malformed || !header || partial !== "") {
+      return yield* new HandoffGitStepError({ step: "diff-tree" });
+    }
+  });
+
+  /** The blobs small enough to be Git LFS pointers. Fails unless git describes each one once. */
+  const pointerSizedBlobs = Effect.fn("HandoffGit.pointerSizedBlobs")(function* (
+    cwd: string,
+    blobs: ReadonlyArray<string>,
+  ) {
+    const small: string[] = [];
+    let described = 0;
+    let malformed = false;
+    let partial = "";
+    yield* processes
+      .run({
+        operation: "HandoffGit",
+        command: "git",
+        cwd,
+        args: ["cat-file", "--batch-check", "--buffer"],
+        stdin: `${blobs.join("\n")}\n`,
+        timeoutMs: 120_000,
+        onStdoutChunk: (chunk) => {
+          const lines = (partial + Buffer.from(chunk).toString("ascii")).split("\n");
+          partial = lines.pop() ?? "";
+          for (const line of lines) {
+            const [, oid, size] = /^([0-9a-f]+) blob (\d+)$/.exec(line) ?? [];
+            if (oid === undefined || oid !== blobs[described]) {
+              malformed = true;
+              continue;
+            }
+            described++;
+            if (Number(size) < LFS_POINTER_MAX_BYTES) small.push(oid);
+          }
+        },
+      })
+      .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "cat-file", cause })));
+    if (malformed || described !== blobs.length || partial !== "") {
+      return yield* new HandoffGitStepError({ step: "cat-file" });
+    }
+    return small;
+  });
+
+  /**
+   * Whether a delegated pack can skip `requireLfsOnRemote`. That refuses only pointers the remote
+   * lacks and pointers with unstaged changes, and both show up in the diffs from the commits the
+   * remote has to the working tree. When one of those blobs may be a pointer, or a step fails, the
+   * full check decides.
+   */
+  const preflightDelegatedLfs = Effect.fn("HandoffGit.preflightDelegatedLfs")(
+    function* (input: {
+      readonly topLevel: string;
+      readonly tip: string;
+      readonly remote: string;
+      readonly tipTree: string;
+      readonly indexTree: string;
+      readonly tree: string;
+    }) {
+      const { topLevel, tip, remote, tipTree, indexTree, tree } = input;
+      let unpublished = false;
+      const boundaries: string[] = [];
+      yield* revList(topLevel, ["--boundary", tip, "--not", `--remotes=${remote}`], (line) => {
+        unpublished = true;
+        if (line.startsWith("-")) boundaries.push(line.slice(1));
+      });
+      if (
+        unpublished &&
+        (boundaries.length === 0 || boundaries.length > MAX_LFS_PREFLIGHT_BOUNDARIES)
+      ) {
+        return false;
+      }
+
+      const blobs = new Set<string>();
+      const collect = (from: string, to: string, both: boolean) =>
+        from === to ? Effect.void : collectChangedBlobs(topLevel, { from, to, both }, blobs);
+      yield* Effect.all(
+        [
+          // The remote has every boundary, so after a merge only files that match none are new.
+          boundaries.length > 1
+            ? collectMergedBlobs(topLevel, { tip, bases: boundaries }, blobs)
+            : collect(boundaries[0] ?? tipTree, tipTree, false),
+          collect(tipTree, indexTree, false),
+          collect(indexTree, tree, true),
+        ],
+        { concurrency: 3, discard: true },
+      );
+      if (blobs.size === 0) return true;
+      const small = yield* pointerSizedBlobs(topLevel, [...blobs]);
+      for (let start = 0; start < small.length; start += LFS_GREP_BATCH) {
+        const found = yield* git(
+          topLevel,
+          [
+            "grep",
+            "--quiet",
+            "--fixed-strings",
+            "-e",
+            "/spec/v1",
+            ...small.slice(start, start + LFS_GREP_BATCH),
+            "--",
+          ],
+          { allowNonZeroExit: true },
+        );
+        if (found.exitCode === 0) return false;
+        if (found.exitCode !== 1) return yield* new HandoffGitStepError({ step: "grep" });
+      }
+      return true;
+    },
+    Effect.tapError((error) =>
+      Effect.logWarning("handoff-git.lfs-preflight-failed", {
+        step: error.step,
+        cause: error.cause,
+      }),
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+
   const packDelegatedCheckout: HandoffGit["Service"]["packDelegatedCheckout"] = Effect.fn(
     "HandoffGit.packDelegatedCheckout",
   )(function* ({ cwd, mode, outDir }) {
@@ -2240,13 +2450,11 @@ const make = Effect.gen(function* () {
       }
 
       if (checkout !== undefined) {
-        for (const oid of new Set([
-          input.snapshot,
-          input.tip,
-          ...(stagedCommit ? [stagedCommit] : []),
-        ])) {
-          yield* boundExpansion(repoRoot, oid);
-        }
+        const trees = new Set([input.snapshot, input.tip, ...(stagedCommit ? [stagedCommit] : [])]);
+        yield* Effect.forEach(trees, (oid) => boundExpansion(repoRoot, oid), {
+          concurrency: 3,
+          discard: true,
+        });
       }
       // Plan and validate submodules before touching any branch or creating the worktree.
       const snapshotGitlinks = yield* listTreeGitlinks(repoRoot, input.snapshot);

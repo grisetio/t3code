@@ -13,6 +13,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../config.ts";
@@ -171,6 +172,41 @@ const makeHttpSubmodule = (
     return { bare, seed, url: `${baseUrl}/${name}.git` };
   });
 
+type RunProcess = VcsProcess.VcsProcess["Service"]["run"];
+
+/** HandoffGit over real git, recording each command. `around` can change one or act beside it. */
+const observedHandoff = (
+  around: (input: VcsProcess.VcsProcessInput, run: RunProcess) => ReturnType<RunProcess> = (
+    input,
+    run,
+  ) => run(input),
+) =>
+  Effect.gen(function* () {
+    const processes = yield* VcsProcess.VcsProcess;
+    const commands: Array<string> = [];
+    const context = yield* HandoffGit.layer.pipe(
+      Layer.provide(
+        Layer.succeed(VcsProcess.VcsProcess, {
+          run: (input) => {
+            commands.push(input.args.join(" "));
+            return around(input, processes.run);
+          },
+        }),
+      ),
+      Layer.fresh,
+      Layer.build,
+    );
+    return { handoff: Context.get(context, HandoffGit.HandoffGit), commands };
+  });
+
+const lfsPointer = (digit: string) =>
+  `version https://git-lfs.github.com/spec/v1\noid sha256:${digit.repeat(64)}\nsize 123\n`;
+
+/** Reads the size of every file in a tree, which only the complete Git LFS check does on pack. */
+const FULL_LFS_CHECK = "ls-tree -r -l";
+const LFS_UNPUBLISHED = /Git LFS files changed here are not on the remote/;
+const LFS_UNSTAGED = /Stage the changes to Git LFS files/;
+
 it.layer(layer)("handing a thread's git work to another checkout", (it) => {
   it.effect("head can be packed without a readable index", () =>
     Effect.gen(function* () {
@@ -189,14 +225,25 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const handoff = yield* HandoffGit.HandoffGit;
       const { root, laptop, box, outDir } = yield* repos;
       const original = yield* sh(box, ["rev-parse", "HEAD"]);
-      for (const published of [true, false]) {
-        if (!published) {
+      for (const state of ["published", "private", "pushed-while-packing"] as const) {
+        if (state === "private") {
           yield* sh(laptop, ["reset", "--hard", "HEAD"]);
           yield* workOnLaptop(laptop);
         }
+        const push = {
+          operation: "HandoffGit.test",
+          command: "git",
+          cwd: laptop,
+          args: ["push", "--quiet", "origin", "HEAD"],
+        };
+        // The push lands once the Git LFS check has seen the commit as unpublished.
+        const { handoff } = yield* observedHandoff((input, run) =>
+          state === "pushed-while-packing" && input.args.join(" ").startsWith("rev-list --boundary")
+            ? run(input).pipe(Effect.tap(() => run(push)))
+            : run(input),
+        );
         const tip = yield* sh(laptop, ["rev-parse", "HEAD"]);
         yield* fs.writeFileString(path.join(laptop, "secret"), "staged");
         yield* sh(laptop, ["add", "secret"]);
@@ -208,13 +255,15 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
         assert.equal(packed.checkout.headCommit, tip);
         assert.equal(packed.checkout.snapshotCommit, tip);
         assert.isUndefined(packed.checkout.stagedCommit);
+        const unpushed = yield* sh(laptop, ["rev-list", tip, "--not", "--remotes=origin"]);
+        assert.equal(unpushed, state === "private" ? tip : "");
         assert.match(packed.checkout.bundleSha256, /^[0-9a-f]{64}$/);
         const input = {
           ...packed,
           checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
           worktreesRoot: root,
           repoRoot: box,
-          checkoutId: published ? "published" : "private",
+          checkoutId: state,
           fenced: true,
         };
         assert.equal(
@@ -308,21 +357,26 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           `100644,${blob},file-${i}`,
         ]).flat(),
       ]);
-      yield* sh(laptop, ["commit", "--quiet", "-m", "large tree"]);
       const before = yield* sh(box, ["worktree", "list"]);
-      const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "head" });
-      const error = yield* Effect.flip(
-        handoff.applyDelegatedCheckout({
-          ...packed,
-          checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
-          worktreesRoot: root,
-          repoRoot: box,
-          checkoutId: "large",
-          fenced: true,
-        }),
-      );
-      assert.include(error.message, "512 MiB");
-      assert.equal(yield* sh(box, ["worktree", "list"]), before);
+      // First only the staged tree is too large: the files are neither committed nor on disk.
+      for (const mode of ["working-tree", "head"] as const) {
+        if (mode === "head") yield* sh(laptop, ["commit", "--quiet", "-m", "large tree"]);
+        const packed = yield* handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode });
+        assert.equal(packed.checkout.stagedCommit !== undefined, mode === "working-tree");
+        const error = yield* Effect.flip(
+          handoff.applyDelegatedCheckout({
+            ...packed,
+            checkout: { ...packed.checkout, bundleAttachmentId: "pending" },
+            worktreesRoot: root,
+            repoRoot: box,
+            checkoutId: `large-${mode}`,
+            fenced: true,
+          }),
+        );
+        assert.include(error.message, "512 MiB");
+        assert.equal(yield* sh(box, ["worktree", "list"]), before);
+        assert.equal(yield* sh(box, ["for-each-ref", "refs/t3code"]), "");
+      }
     }),
   );
 
@@ -427,6 +481,289 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           ),
         ),
       ),
+  );
+
+  it.effect("a delegated checkout refuses the same Git LFS work as a handoff", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { laptop, outDir } = yield* repos;
+      const { handoff, commands } = yield* observedHandoff();
+      const at = (name: string) => path.join(laptop, name);
+      const git = (...args: ReadonlyArray<string>) => sh(laptop, args);
+      const write = (name: string, content: string) => fs.writeFileString(at(name), content);
+      const padded = (bytes: number) => lfsPointer("d").padEnd(bytes - 1, "x") + "\n";
+
+      yield* write("asset.bin", lfsPointer("a"));
+      yield* write("removed.bin", lfsPointer("e"));
+      yield* git("add", ".");
+      yield* git("commit", "--quiet", "-m", "assets in LFS");
+      yield* git("rm", "--quiet", "removed.bin");
+      yield* git("commit", "--quiet", "-m", "remove one");
+      yield* git("push", "--quiet", "--no-verify", "origin", "main");
+      // Each pushed branch holds a pointer the others lack, so one parent of a merge never has all.
+      for (const [branch, digit] of [
+        ["topic", "f"],
+        ["release", "9"],
+      ] as const) {
+        yield* git("checkout", "--quiet", "-b", branch, "main~2");
+        yield* write(`${branch}.bin`, lfsPointer(digit));
+        yield* git("add", ".");
+        yield* git("commit", "--quiet", "-m", branch);
+        yield* git("push", "--quiet", "--no-verify", "origin", branch);
+      }
+      yield* git("checkout", "--quiet", "main");
+      /** Merges pushed branches into main without pushing. The merge commit includes `edit`. */
+      const merge = (
+        branches: ReadonlyArray<string>,
+        edit: Effect.Effect<unknown, PlatformError.PlatformError> = Effect.void,
+      ) =>
+        git("merge", "--quiet", "--no-edit", ...branches).pipe(
+          Effect.andThen(edit),
+          Effect.andThen(git("add", "--all")),
+          Effect.andThen(git("commit", "--quiet", "--amend", "--no-edit")),
+        );
+
+      const cases: ReadonlyArray<{
+        readonly name: string;
+        readonly change: Effect.Effect<unknown, PlatformError.PlatformError, VcsProcess.VcsProcess>;
+        readonly refused?: RegExp;
+        /** How much was read for Git LFS: no contents, changed files only, or by default all. */
+        readonly read?: "nothing" | "changes";
+        readonly mode?: "head";
+      }> = [
+        { name: "published and clean", change: Effect.void, read: "nothing" },
+        { name: "unstaged delete", change: fs.remove(at("asset.bin")), refused: LFS_UNSTAGED },
+        {
+          name: "unstaged rename",
+          change: fs.rename(at("asset.bin"), at("moved.bin")),
+          refused: LFS_UNSTAGED,
+        },
+        { name: "unstaged edit", change: write("asset.bin", "plain\n"), refused: LFS_UNSTAGED },
+        {
+          name: "unpublished pointer only in the index",
+          change: write("new.bin", lfsPointer("b")).pipe(
+            Effect.andThen(git("add", "new.bin")),
+            Effect.andThen(write("new.bin", "plain\n")),
+          ),
+          refused: LFS_UNPUBLISHED,
+        },
+        {
+          name: "untracked pointer",
+          change: write("new.bin", padded(1023)),
+          refused: LFS_UNPUBLISHED,
+        },
+        {
+          name: "pointer as a symlink",
+          change: fs.symlink(lfsPointer("c"), at("link")),
+          refused: LFS_UNPUBLISHED,
+        },
+        { name: "staged rename", change: git("mv", "asset.bin", "moved.bin") },
+        {
+          name: "restored pointer",
+          change: write("removed.bin", lfsPointer("e")).pipe(
+            Effect.andThen(git("add", "removed.bin")),
+          ),
+        },
+        {
+          name: "file too large for a pointer",
+          change: write("big.bin", padded(1024)),
+          read: "nothing",
+        },
+        {
+          name: "unpushed symlink and gitlink",
+          change: Effect.gen(function* () {
+            yield* fs.remove(at("app.ts"));
+            yield* fs.symlink("old.ts", at("app.ts"));
+            yield* git("add", "app.ts");
+            const head = yield* git("rev-parse", "HEAD");
+            yield* git("update-index", "--add", "--cacheinfo", `160000,${head},orphan`);
+            yield* git("commit", "--quiet", "-m", "links");
+          }),
+          read: "changes",
+        },
+        {
+          // Next to the older commit this branch started from, the merged pointer looks new.
+          name: "unpushed merge of a pushed pointer",
+          change: Effect.gen(function* () {
+            yield* git("reset", "--quiet", "--hard", "origin/main~2");
+            yield* write("note.md", "draft\n");
+            yield* git("add", "note.md");
+            yield* git("commit", "--quiet", "-m", "note");
+            yield* git("merge", "--quiet", "--no-edit", "origin/main");
+          }),
+          read: "changes",
+        },
+        {
+          name: "unpushed commit with a pointer",
+          change: write("asset.bin", lfsPointer("b")).pipe(
+            Effect.andThen(git("commit", "--quiet", "-am", "new asset")),
+          ),
+          refused: LFS_UNPUBLISHED,
+          mode: "head",
+        },
+        { name: "merge of pushed branches", change: merge(["origin/topic"]), read: "nothing" },
+        {
+          name: "merge of pushed branches that deletes files",
+          change: merge(
+            ["origin/topic"],
+            fs.remove(at("asset.bin")).pipe(Effect.andThen(fs.remove(at("old.ts")))),
+          ),
+          read: "nothing",
+        },
+        {
+          name: "plain commit after a merge of pushed branches",
+          change: merge(["origin/topic"]).pipe(
+            Effect.andThen(write("a note.md", "draft\n")),
+            Effect.andThen(git("add", "a note.md")),
+            Effect.andThen(git("commit", "--quiet", "-m", "note")),
+          ),
+          read: "changes",
+        },
+        {
+          name: "commit that changes a pointer after a merge of pushed branches",
+          change: merge(["origin/topic"]).pipe(
+            Effect.andThen(write("asset.bin", lfsPointer("b"))),
+            Effect.andThen(git("commit", "--quiet", "-am", "new asset")),
+          ),
+          refused: LFS_UNPUBLISHED,
+          mode: "head",
+        },
+        {
+          name: "merge of pushed branches that adds a pointer",
+          change: merge(["origin/topic"], write("new.bin", lfsPointer("b"))),
+          refused: LFS_UNPUBLISHED,
+        },
+        {
+          name: "unstaged delete after a merge of pushed branches",
+          change: merge(["origin/topic"]).pipe(Effect.andThen(fs.remove(at("topic.bin")))),
+          refused: LFS_UNSTAGED,
+        },
+        {
+          name: "merge of three pushed branches",
+          change: merge(["origin/topic", "origin/release"]),
+          read: "nothing",
+        },
+        {
+          name: "merge of three pushed branches that adds a pointer",
+          change: merge(["origin/topic", "origin/release"], write("new.bin", lfsPointer("b"))),
+          refused: LFS_UNPUBLISHED,
+        },
+      ];
+      const refusal = <A>(packing: Effect.Effect<A, HandoffGit.HandoffGitError>) =>
+        packing.pipe(
+          Effect.as(null),
+          Effect.catch((error) => Effect.succeed(error.message)),
+        );
+      for (const { name, change, refused, read, mode } of cases) {
+        yield* git("reset", "--quiet", "--hard", "origin/main");
+        yield* git("clean", "--quiet", "-fd");
+        yield* change;
+        commands.length = 0;
+        const delegated = yield* refusal(
+          handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: mode ?? "working-tree" }),
+        );
+        const ran = (prefix: string) => commands.some((command) => command.startsWith(prefix));
+        assert.equal(ran(FULL_LFS_CHECK), read === undefined, name);
+        if (read !== undefined) assert.equal(ran("grep"), read === "changes", name);
+        if (refused) assert.match(delegated ?? "", refused, name);
+        else assert.isNull(delegated, name);
+        const moved = yield* refusal(handoff.pack({ cwd: laptop, handoffId: "lfs-same", outDir }));
+        assert.equal(delegated, moved, name);
+      }
+    }),
+  );
+
+  it.effect("a delegated checkout runs the full Git LFS check when it cannot narrow it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { laptop, outDir } = yield* repos;
+      yield* fs.writeFileString(path.join(laptop, "new.bin"), lfsPointer("a"));
+      yield* sh(laptop, ["add", "new.bin"]);
+      yield* workOnLaptop(laptop);
+      const pointer = yield* sh(laptop, ["rev-parse", "HEAD:new.bin"]);
+      const missing = "f".repeat(40);
+      type Fault = readonly [
+        name: string,
+        command: string,
+        change: (input: VcsProcess.VcsProcessInput) => Partial<VcsProcess.VcsProcessInput>,
+      ];
+      const faults: ReadonlyArray<Fault> = [
+        ["failed walk", "rev-list --boundary", () => ({ args: ["rev-list", missing] })],
+        [
+          "unexpected diff",
+          "diff-tree",
+          ({ args }) => ({ args: args.map((arg) => (arg === "--raw" ? "--name-only" : arg)) }),
+        ],
+        [
+          "blob without a size",
+          "cat-file",
+          ({ stdin = "" }) => ({ stdin: stdin.replace(pointer, missing) }),
+        ],
+        [
+          "missing size line",
+          "cat-file",
+          ({ stdin = "" }) => ({ stdin: stdin.replace(`${pointer}\n`, "") }),
+        ],
+        [
+          "contradictory sizes",
+          "cat-file",
+          () => ({
+            args: [
+              "cat-file",
+              "--batch-check=%(objectname) blob 5000\n%(objectname) %(objecttype) %(objectsize)",
+            ],
+          }),
+        ],
+        ["failed search", "grep --quiet", () => ({ args: ["grep", "-e", "x", missing, "--"] })],
+      ];
+      const refusedByFullCheck = Effect.fnUntraced(function* (name: string, fault?: Fault) {
+        // Only the first run goes wrong: the full check runs some of the same commands.
+        let pending = fault;
+        const { handoff, commands } = yield* observedHandoff((input, run) => {
+          if (!pending || !input.args.join(" ").startsWith(pending[1])) return run(input);
+          const [, , change] = pending;
+          pending = undefined;
+          return run({ ...input, ...change(input) });
+        });
+        const refused = yield* Effect.flip(
+          handoff.packDelegatedCheckout({ cwd: laptop, outDir, mode: "working-tree" }),
+        );
+        assert.isUndefined(pending, name);
+        assert.match(refused.message, LFS_UNPUBLISHED, name);
+        assert.isTrue(
+          commands.some((command) => command.startsWith(FULL_LFS_CHECK)),
+          name,
+        );
+      });
+      for (const fault of faults) yield* refusedByFullCheck(fault[0], fault);
+      // After a merge of another pushed branch, one diff compares the tip with both pushed commits.
+      const commit = (tree: string, ...parents: ReadonlyArray<string>) =>
+        sh(laptop, ["commit-tree", tree, ...parents.flatMap((oid) => ["-p", oid]), "-m", "merge"]);
+      const other = yield* commit("origin/main^{tree}", "origin/main");
+      yield* sh(laptop, ["update-ref", "refs/remotes/origin/other", other]);
+      yield* sh(laptop, ["update-ref", "HEAD", yield* commit("HEAD^{tree}", "HEAD", other)]);
+      const mergeFaults: ReadonlyArray<Fault> = [
+        [
+          "unexpected merge diff",
+          "diff-tree --stdin",
+          ({ args }) => ({ args: args.map((arg) => (arg === "--raw" ? "--name-only" : arg)) }),
+        ],
+        [
+          "unterminated merge diff",
+          "diff-tree --stdin",
+          ({ args }) => ({ args: args.filter((arg) => arg !== "-z") }),
+        ],
+      ];
+      for (const fault of mergeFaults) yield* refusedByFullCheck(fault[0], fault);
+      // With nothing fetched from the remote there is no commit to compare with.
+      yield* sh(laptop, ["update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"]);
+      for (const branch of ["main", "other"]) {
+        yield* sh(laptop, ["update-ref", "-d", `refs/remotes/origin/${branch}`]);
+      }
+      yield* refusedByFullCheck("no tracking refs");
+    }),
   );
 
   it.effect("moves a sparse checkout containing orphaned gitlinks without .gitmodules", () =>
