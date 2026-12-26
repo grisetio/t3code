@@ -8,10 +8,14 @@ import type { NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
 
 import type { Hello } from "./protocol.ts";
 
-export interface LiveRun {
+/** An unfinished run, and the node its cards hang from. */
+export interface LiveRunIdentity {
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly rootNodeId: NodeId;
+}
+
+export interface LiveRun extends LiveRunIdentity {
   /** This run's command items, newest first. */
   readonly commands: ReadonlyArray<{
     readonly id: TurnItemId;
@@ -132,6 +136,17 @@ export function sudoProgram(argv: ReadonlyArray<string>): string | null {
   return null;
 }
 
+const memoize = <A, B>(compute: (input: A) => B) => {
+  const results = new Map<A, B>();
+  return (input: A): B => {
+    const known = results.get(input);
+    if (known !== undefined) return known;
+    const result = compute(input);
+    results.set(input, result);
+    return result;
+  };
+};
+
 /** argv[0] is whatever the spawner passed, a bare name or a resolved path. */
 const sameArgv = (left: ReadonlyArray<string>, right: ReadonlyArray<string>) =>
   left.length === right.length &&
@@ -143,16 +158,19 @@ interface ProcessIdentity {
   readonly startTime: number | null;
 }
 
-interface AttributionInput {
+interface ChainInput {
   readonly hello: Pick<Hello, "argv" | "chain">;
-  /** Epoch millis when the sudo asked. */
-  readonly now: number;
   readonly server: ProcessIdentity;
   /** On Linux, `ProcessLauncher` spawns commands through a helper worker below the server. */
   readonly launcher?: ProcessIdentity | null;
+  readonly serverSudos: ReadonlyArray<ServerSudo>;
+}
+
+interface AttributionInput extends ChainInput {
+  /** Epoch millis when the sudo asked. */
+  readonly now: number;
   readonly liveRuns: ReadonlyArray<LiveRun>;
   readonly providerProcesses: ReadonlyArray<ProviderProcess>;
-  readonly serverSudos: ReadonlyArray<ServerSudo>;
 }
 
 const isProcessAt =
@@ -160,6 +178,37 @@ const isProcessAt =
   (process: ProcessIdentity): boolean =>
     process.pid === entry.pid &&
     (process.startTime === null || process.startTime === entry.startTime);
+
+/**
+ * What the process chain says before any live run is read. A sudo outside this server, or one the
+ * server spawned itself, is settled: no live run changes it. Anything else could be a call's.
+ */
+export function classifyChain(
+  input: ChainInput,
+):
+  | { readonly type: "settled"; readonly attribution: Attribution }
+  | { readonly type: "open"; readonly belowServer: Hello["chain"] } {
+  const { hello, server } = input;
+  const serverIndex = hello.chain.findIndex((entry) => isProcessAt(entry)(server));
+  // Everything an agent runs descends from this server.
+  if (serverIndex === -1) return { type: "settled", attribution: NOT_MINE };
+  const rawBelowServer = hello.chain.slice(0, serverIndex);
+  const launcher = input.launcher ?? null;
+  const directChild = rawBelowServer.at(-1);
+  const belowServer =
+    launcher !== null && directChild !== undefined && isProcessAt(directChild)(launcher)
+      ? rawBelowServer.slice(0, -1)
+      : rawBelowServer;
+  if (belowServer.length > 0) return { type: "open", belowServer };
+  const own = input.serverSudos.find((sudo) => sameArgv(sudo.argv, hello.argv));
+  return {
+    type: "settled",
+    attribution:
+      own === undefined
+        ? NOT_MINE
+        : { type: "mine", run: null, explanation: own.explanation, serverSudo: own },
+  };
+}
 
 export function attribute(input: AttributionInput): Attribution {
   const found = attributeThread(input);
@@ -173,23 +222,10 @@ export function attribute(input: AttributionInput): Attribution {
 }
 
 function attributeThread(input: AttributionInput): Attribution {
-  const { hello, server } = input;
-  const serverIndex = hello.chain.findIndex((entry) => isProcessAt(entry)(server));
-  // Everything an agent runs descends from this server.
-  if (serverIndex === -1) return NOT_MINE;
-  const rawBelowServer = hello.chain.slice(0, serverIndex);
-  const launcher = input.launcher ?? null;
-  const directChild = rawBelowServer.at(-1);
-  const belowServer =
-    launcher !== null && directChild !== undefined && isProcessAt(directChild)(launcher)
-      ? rawBelowServer.slice(0, -1)
-      : rawBelowServer;
-  if (belowServer.length === 0) {
-    const own = input.serverSudos.find((sudo) => sameArgv(sudo.argv, hello.argv));
-    return own === undefined
-      ? NOT_MINE
-      : { type: "mine", run: null, explanation: own.explanation, serverSudo: own };
-  }
+  const chain = classifyChain(input);
+  if (chain.type === "settled") return chain.attribution;
+  const { hello } = input;
+  const { belowServer } = chain;
 
   // A shell execs its last command, so a lone `sudo …` has no shell above it:
   // sudo's own argv is matched inside the command text, and an ancestor's argv
@@ -197,9 +233,13 @@ function attributeThread(input: AttributionInput): Attribution {
   const levels = [hello.argv, ...belowServer.map((entry) => entry.argv)];
   type Command = LiveRun["commands"][number];
   type Level = { readonly level: number; readonly argv: ReadonlyArray<string> };
+  // Every call is compared with every level, so each argv and each text is split once.
+  const argvTokens = memoize((argv: ReadonlyArray<string>) => tokens(argv.join(" ")));
+  const argvScripts = memoize(shellScripts);
+  const textTokens = memoize(tokens);
   const runsCall = ({ level, argv }: Level, command: Command) => {
-    const processTokens = tokens(argv.join(" "));
-    const commandTokens = tokens(command.text);
+    const processTokens = argvTokens(argv);
+    const commandTokens = textTokens(command.text);
     return level === 0
       ? containsSequence(commandTokens, processTokens)
       : containsSequence(processTokens, commandTokens);
@@ -255,7 +295,7 @@ function attributeThread(input: AttributionInput): Attribution {
     ({ level, argv }, command) =>
       level > 0 &&
       command.finishedAt !== null &&
-      shellScripts(argv).some((script) => sameTokens(script, tokens(command.text))),
+      argvScripts(argv).some((script) => sameTokens(script, textTokens(command.text))),
   );
   if (background !== null) {
     const newest = background.matches.reduce((left, right) =>

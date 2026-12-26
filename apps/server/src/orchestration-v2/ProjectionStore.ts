@@ -12,6 +12,8 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { decodeTurnItemPayload, decodeTurnItemPayloadSync } from "./TurnItemPayload.ts";
+import type { LiveRun, LiveRunIdentity } from "../elevation/attribution.ts";
+import { makeLiveRunReads } from "../elevation/liveRuns.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -809,12 +811,17 @@ export interface ProjectionStoreV2Shape {
   readonly listActiveThreads: (
     projectId?: ProjectId,
   ) => Effect.Effect<ReadonlyArray<ActiveThreadListEntry>, ProjectionStoreV2Error>;
-  /** Older settled thread ids below a cursor, newest settle first, and per-project counts. */
-  /** Threads with a run that hasn't finished; device approval matches a sudo to one. */
-  readonly listLiveRunThreadIds: () => Effect.Effect<
-    ReadonlyArray<ThreadId>,
+  /** Unfinished runs with a root node, by thread and oldest first in each. */
+  readonly listLiveRuns: () => Effect.Effect<
+    ReadonlyArray<LiveRunIdentity>,
     ProjectionStoreV2Error
   >;
+  /** The same runs with the calls device approval matches a sudo to. */
+  readonly listLiveRunsWithCommands: () => Effect.Effect<
+    ReadonlyArray<LiveRun>,
+    ProjectionStoreV2Error
+  >;
+  /** Older settled thread ids below a cursor, newest settle first, and per-project counts. */
   readonly listOlderSettledThreads: (
     query: OlderSettledThreadsQuery,
   ) => Effect.Effect<OlderSettledThreadsListing, ProjectionStoreV2Error>;
@@ -12223,14 +12230,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return rows[0] === undefined ? null : ThreadId.make(rows[0].thread_id);
     }, Effect.mapError(shellSnapshotReadError));
 
-    const listLiveRunThreadIds = Effect.fn("ProjectionStore.listLiveRunThreadIds")(function* () {
-      const rows = yield* sql<{ readonly thread_id: string }>`
-        SELECT DISTINCT thread_id
-        FROM orchestration_v2_projection_runs
-        WHERE status IN ('preparing', 'starting', 'running', 'waiting')
-      `;
-      return rows.map((row) => ThreadId.make(row.thread_id));
-    }, Effect.mapError(shellSnapshotReadError));
+    const liveRunReads = makeLiveRunReads(sql);
+    const listLiveRuns = () =>
+      liveRunReads.listLiveRuns().pipe(Effect.mapError(shellSnapshotReadError));
+    const listLiveRunsWithCommands = () =>
+      liveRunReads.listLiveRunsWithCommands().pipe(Effect.mapError(shellSnapshotReadError));
 
     const listOlderSettledThreads: ProjectionStoreV2Shape["listOlderSettledThreads"] = Effect.fn(
       "ProjectionStore.listOlderSettledThreads",
@@ -12380,7 +12384,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getShellSnapshot: readOnReader(getShellSnapshot),
       getPullRequestSnapshot: readOnReader(getPullRequestSnapshot),
       listActiveSubagentThreadIds: readOnReader(listActiveSubagentThreadIds),
-      listLiveRunThreadIds: readOnReader(listLiveRunThreadIds),
+      listLiveRuns: readOnReader(listLiveRuns),
+      listLiveRunsWithCommands: readOnReader(listLiveRunsWithCommands),
       countThreads: readOnReader(countThreads),
       listActiveShellIndex: readOnReader(listActiveShellIndex),
       listActiveThreads: readOnReader(listActiveThreads),

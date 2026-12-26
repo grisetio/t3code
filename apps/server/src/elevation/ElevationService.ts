@@ -48,7 +48,6 @@ import {
   type OrchestrationV2ElevationRequestFailure,
   type OrchestrationV2ElevationResolvedBy,
   type OrchestrationV2InternalCommand,
-  type OrchestrationV2ProviderRef,
 } from "@t3tools/contracts";
 import { DeviceApprovalInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -77,7 +76,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { attribute, type LiveRun, type ServerSudo } from "./attribution.ts";
+import { attribute, classifyChain, type LiveRunIdentity, type ServerSudo } from "./attribution.ts";
 import { uncommittedChanges } from "./changes.ts";
 import { ElevationRunCancellation } from "./runCancellation.ts";
 import {
@@ -128,9 +127,6 @@ const PASSWORD_SUDO_TIMEOUT = "60 seconds";
 const HELPER_INPUT_MARKER = "t3-elevation-input-v1";
 const INSTALL_KEY_FILE = /^elevation-install-[0-9a-f-]{36}\.json$/;
 const INSTALL_KEY_FILE_MAX_AGE_MS = 60 * 60 * 1000;
-const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
-const RUNNING_ITEM_STATUSES = new Set(["pending", "running", "waiting"]);
-const FINISHED_ITEM_STATUSES = new Set(["completed"]);
 const ENDED_KEPT = 8;
 // With no thread to bound a series, a machine's requests this close together read as one.
 const MACHINE_SERIES_WINDOW_MS = 5 * 60_000;
@@ -200,7 +196,7 @@ interface Connection {
 
 /** The thread item a sudo request was recorded as. */
 interface RelayedItem {
-  readonly run: LiveRun;
+  readonly run: LiveRunIdentity;
   readonly turnItemId: TurnItemId;
 }
 
@@ -455,7 +451,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
   });
   yield* removeStaleInstallKeys;
 
-  const dispatchRecord = (run: LiveRun, turnItemId: TurnItemId, request: RecordedRequest) =>
+  const dispatchRecord = (run: LiveRunIdentity, turnItemId: TurnItemId, request: RecordedRequest) =>
     orchestrator
       .dispatch({
         type: "elevation_request.record",
@@ -471,7 +467,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       );
 
   const record = (
-    run: LiveRun,
+    run: LiveRunIdentity,
     turnItemId: TurnItemId,
     fields: {
       readonly requestId: ElevationRequestId;
@@ -499,79 +495,18 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     });
   };
 
-  const liveRuns = Effect.gen(function* () {
-    const threadIds = yield* projections.listLiveRunThreadIds();
-    const runs = yield* Effect.forEach(threadIds, (threadId) =>
-      Effect.gen(function* () {
-        const { runs, providerThreads } = yield* projections.getThreadRecords(
-          threadId,
-          ["runs", "providerThreads"],
-          { messageRoles: [] },
-        );
-        const backgroundWork = providerThreads.some(
-          (thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0,
-        );
-        const live = runs.flatMap((run) =>
-          LIVE_RUN_STATUSES.has(run.status) && run.rootNodeId !== null
-            ? [{ ...run, rootNodeId: run.rootNodeId }]
-            : [],
-        );
-        if (live.length === 0) return [];
-        const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
-          messageRoles: [],
-          turnItemTypes: ["command_execution", "approval_request"],
-          turnItemRunIds: live.map((run) => run.id),
-        });
-        return live.map((run): LiveRun => {
-          const items = turnItems.filter((item) => item.runId === run.id);
-          // Codex states its reason on the approval for the command, not on the command.
-          const reasonFor = (ref: OrchestrationV2ProviderRef | null) => {
-            if (ref?.nativeId == null) return null;
-            for (const item of items) {
-              if (item.type !== "approval_request" || item.reason === undefined) continue;
-              const other = item.nativeItemRef;
-              if (other?.driver === ref.driver && other.nativeId === ref.nativeId)
-                return item.reason;
-            }
-            return null;
-          };
-          return {
-            threadId: run.threadId,
-            runId: run.id,
-            rootNodeId: run.rootNodeId,
-            commands: items
-              .toSorted(
-                (left, right) =>
-                  DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
-              )
-              .flatMap((item) =>
-                item.type === "command_execution" &&
-                (RUNNING_ITEM_STATUSES.has(item.status) || FINISHED_ITEM_STATUSES.has(item.status))
-                  ? [
-                      {
-                        id: item.id,
-                        text: item.input,
-                        explanation: item.description ?? reasonFor(item.nativeItemRef),
-                        finishedAt: RUNNING_ITEM_STATUSES.has(item.status)
-                          ? null
-                          : DateTime.toEpochMillis(item.updatedAt),
-                      },
-                    ]
-                  : [],
-              ),
-            backgroundWork,
-          };
-        });
-      }),
+  const orNoLiveRuns = <A, E>(read: Effect.Effect<ReadonlyArray<A>, E>) =>
+    read.pipe(
+      Effect.tapError((cause) =>
+        Effect.logWarning("Device approval couldn't read live runs", cause),
+      ),
+      Effect.orElseSucceed((): ReadonlyArray<A> => []),
     );
-    return runs.flat();
-  }).pipe(
-    Effect.tapError((cause) => Effect.logWarning("Device approval couldn't read live runs", cause)),
-    Effect.orElseSucceed((): ReadonlyArray<LiveRun> => []),
-  );
+  const liveRuns = orNoLiveRuns(Effect.suspend(() => projections.listLiveRunsWithCommands()));
+  const liveRunIdentities = orNoLiveRuns(Effect.suspend(() => projections.listLiveRuns()));
 
   const resolveItem = (
-    threadId: LiveRun["threadId"],
+    threadId: LiveRunIdentity["threadId"],
     turnItemId: TurnItemId,
     outcome: Outcome,
     resolvedBy: OrchestrationV2ElevationResolvedBy | null,
@@ -706,7 +641,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     const payload = decoded.success;
     // A sudo payload only follows the module's hello, and keys here are enrolled for one user.
     if (payload.kind !== "capability" || payload.user !== options.user) return;
-    const runs = yield* liveRuns;
+    const runs = yield* liveRunIdentities;
     const run = runs.find((candidate) => candidate.threadId === payload.sessionId) ?? null;
     const requestId = ElevationRequestId.make(NodeCrypto.randomUUID());
     let item: RelayedItem | null = null;
@@ -807,8 +742,14 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     // The module gives up 3 s after connecting, sooner than a busy database can list live runs.
     // The process chain alone claims a sudo under a provider process or this server, and live
     // runs only add claims, so those get their reply first and their thread after.
+    // No live run changes a settled chain, so it needs none read.
     const byChain = attribute({ ...input, liveRuns: [] });
-    const runsBeforeReply = byChain.type === "mine" ? null : yield* liveRuns;
+    const runsBeforeReply =
+      classifyChain(input).type === "settled"
+        ? []
+        : byChain.type === "mine"
+          ? null
+          : yield* liveRuns;
     const decided =
       runsBeforeReply === null ? byChain : attribute({ ...input, liveRuns: runsBeforeReply });
     if (decided.type === "not_mine") {
