@@ -53,6 +53,7 @@ import {
 } from "./ChatView.logic";
 import { useQueuedRunEdit } from "./chat/useQueuedRunEdit";
 import { recallCheckoutIsRepo, rememberCheckoutIsRepo } from "./ChatView.logic";
+import { useAutoBalanceRouting } from "../hooks/useAutoBalanceRouting";
 import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
@@ -1519,15 +1520,29 @@ export default function ChatView(props: ChatViewProps) {
     activeProject,
     activeProjectIsScratch && draftId !== null,
   );
+  const loadBalancingSettings = useClientSettings((settings) => ({
+    loadBalancingEnabled: settings.loadBalancingEnabled,
+    loadBalancingWeights: settings.loadBalancingWeights,
+  }));
+  const autoBalanceRouting = useAutoBalanceRouting(
+    draftId !== null && !activeProjectIsScratch && loadBalancingSettings.loadBalancingEnabled
+      ? activeProject
+      : null,
+    logicalProjectEnvironments,
+    loadBalancingSettings.loadBalancingWeights,
+  );
   const hasMultipleEnvironments = logicalProjectEnvironments.length > 1;
-  const canAutoBalanceEnvironments = hasMultipleEnvironments && !activeProjectIsScratch;
+  const canAutoBalanceEnvironments =
+    !activeProjectIsScratch &&
+    (hasMultipleEnvironments || autoBalanceRouting.cloneEnvironmentIds.length > 0);
+  const canPickEnvironment = hasMultipleEnvironments || canAutoBalanceEnvironments;
   const activeEnvironmentOption =
     logicalProjectEnvironments.find(
       (environment) => environment.environmentId === activeThread?.environmentId,
     ) ?? null;
   const showComposerEnvironmentIndicator = shouldShowEnvironmentIndicator({
     activeEnvironment: activeEnvironmentOption,
-    canPickEnvironment: hasMultipleEnvironments,
+    canPickEnvironment,
   });
 
   const pullRequestLinking = usePullRequestLinking(environmentId);
@@ -1602,12 +1617,8 @@ export default function ChatView(props: ChatViewProps) {
   // rule out a started thread: one whose machine is offline never loads its
   // messages, so it would otherwise be offered a machine picker that does nothing.
   const canChangeEnvironment =
-    hasMultipleEnvironments && !envLocked && draftId !== null && !draftThread?.promotedTo;
+    canPickEnvironment && !envLocked && draftId !== null && !draftThread?.promotedTo;
 
-  const loadBalancingSettings = useClientSettings((settings) => ({
-    loadBalancingEnabled: settings.loadBalancingEnabled,
-    loadBalancingWeights: settings.loadBalancingWeights,
-  }));
   const automaticEnvironment = Boolean(
     clientSettingsHydrated &&
     draftId &&
@@ -2200,6 +2211,7 @@ export default function ChatView(props: ChatViewProps) {
     envLocked,
     automaticEnvironment,
     logicalProjectEnvironments,
+    autoBalanceRouting,
     environmentById,
     providersByEnvironment,
     loadBalancingSettings,

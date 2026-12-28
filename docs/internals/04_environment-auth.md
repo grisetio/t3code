@@ -61,17 +61,20 @@ model.
   RPC, WebSocket, or MCP route can accept one. Closing, replacing, or archiving the share revokes
   every token. Guest routes also require T3 Connect to still serve the link's hostname (never rely
   on the request `Host` header alone).
+- **The host's memory arbiter has its own token.** `/api/arbiter/*` accepts no session, and a
+  loopback address does not stand in for the token: tunnels, `tailscale serve` and every local
+  process also arrive from loopback. Without a long enough token the routes refuse everyone.
 - **MCP clients (`mcp-client`) are a separate audience.** Outside agents authenticate on `/mcp` via
   PKCE OAuth ([McpOAuth](../../apps/server/src/auth/McpOAuth.ts)), with stateless client
   registration so unauthenticated callers cannot grow server state. Users grant read-only access or
   a runtime-mode ceiling rather than raw scopes. Every non-`/mcp` HTTP and WebSocket route rejects
-  `mcp-client` sessions (except the read-only thread relay and client-pairing routes restricted to
-  [peer links](./05_remote.md#peer-links)). Every MCP tool must statically declare its access level in
-  [`McpToolAccess.ts`](../../apps/server/src/mcp/McpToolAccess.ts), and thread-only tools must still
-  refuse outside callers in handlers—hiding from tool listings is only discovery. A workflow run
-  picks its own modes, so only a caller at the broadest mode a thread may run in here (full access,
-  or an administrator's ceiling below it) can start or change runs, change what workflows store, or
-  read webhook paths. Narrower callers can still read runs.
+  `mcp-client` sessions (except the read-only thread relay, client-pairing and routing-state routes
+  restricted to [peer links](./05_remote.md#peer-links)). Every MCP tool must statically declare its
+  access level in [`McpToolAccess.ts`](../../apps/server/src/mcp/McpToolAccess.ts), and thread-only
+  tools must still refuse outside callers in handlers—hiding from tool listings is only discovery. A
+  workflow run picks its own modes, so only a caller at the broadest mode a thread may run in here
+  (full access, or an administrator's ceiling below it) can start or change runs, change what
+  workflows store, or read webhook paths. Narrower callers can still read runs.
 - **A project's worktree layout commands run only as a person approved them.** The commands come
   from the project folder's `t3.json` and run as the server's OS user, so each runs only after a
   client session holding `terminal:operate` approved its exact text for that project.

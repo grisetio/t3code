@@ -1,4 +1,9 @@
-import type { HostResourcesSnapshot } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  EnvironmentRouteDecision,
+  EnvironmentRouteRejection,
+  HostResourcesSnapshot,
+} from "@t3tools/contracts";
 
 /** Callers supply only connected machines hosting the project and selected provider. */
 export function chooseLoadBalancedEnvironment(
@@ -8,16 +13,14 @@ export function chooseLoadBalancedEnvironment(
     /** Client receipt time avoids comparing clocks on different machines. */
     receivedAt?: number;
     weight: number;
-    /** The environment descriptor's `alwaysOn`. */
+    /** Not ranked on: free capacity alone decides, so a machine that also sleeps still gets work. */
     alwaysOn?: boolean | undefined;
   }>,
   now: number,
 ): string | null {
   let selected: string | null = null;
   let bestScore = 0;
-  // A machine that is often offline can leave in the middle of the work it is given.
-  let selectedStays = false;
-  for (const { environmentId, resources, receivedAt, weight, alwaysOn } of candidates) {
+  for (const { environmentId, resources, receivedAt, weight } of candidates) {
     const sampledAt = receivedAt ?? resources?.sampledAt ?? 0;
     if (
       !resources ||
@@ -35,12 +38,71 @@ export function chooseLoadBalancedEnvironment(
     const memoryAvailable = resources.availableMemoryBytes / resources.totalMemoryBytes;
     if (memoryAvailable <= 0.05) continue;
     const score = weight * resources.cpuCount * (1 - resources.cpuUtilization) * memoryAvailable;
-    const stays = alwaysOn !== false;
-    if (stays === selectedStays ? score > bestScore : stays) {
+    if (score > bestScore) {
       selected = environmentId;
       bestScore = score;
-      selectedStays = stays;
     }
   }
   return selected;
+}
+
+/**
+ * What a server cannot know about a machine through its own link to it, or guesses about its
+ * projects. A client connected to that machine, with the project open there, does know.
+ */
+const SERVER_ONLY_REJECTIONS: ReadonlySet<EnvironmentRouteRejection> = new Set([
+  "unreachable",
+  "link-refused",
+  "routing-unsupported",
+  "link-read-only",
+  "project-ambiguous",
+  "clone-not-allowed",
+  "clone-url-unsafe",
+  "clone-needs-full-access",
+]);
+
+export interface LoadBalancingChoice {
+  readonly environmentId: EnvironmentId;
+  readonly needsClone: boolean;
+}
+
+/**
+ * Reads a server's routing answer for this client, which can only send to machines it is
+ * connected to. `compare` lists the project's machines to rank by their own resources first,
+ * because the server could not judge them all; `choice` then stands in when none of them has
+ * room. A null decision, as from an older server, leaves everything to `compare`.
+ */
+export function planLoadBalancing(input: {
+  readonly decision: EnvironmentRouteDecision | null;
+  /** Connected machines that have the project. */
+  readonly environmentIds: ReadonlyArray<EnvironmentId>;
+  /** Connected machines that may clone it. */
+  readonly cloneEnvironmentIds: ReadonlyArray<EnvironmentId>;
+}): {
+  readonly choice: LoadBalancingChoice | null;
+  readonly compare: ReadonlyArray<EnvironmentId>;
+} {
+  const { decision, environmentIds, cloneEnvironmentIds } = input;
+  if (decision === null) return { choice: null, compare: environmentIds };
+  const refused = new Set<EnvironmentId>();
+  const judged = new Set<EnvironmentId>();
+  let choice: LoadBalancingChoice | null = null;
+  let bestScore = 0;
+  for (const { environmentId, needsClone, rejections, score } of decision.candidates) {
+    const hasProject = environmentIds.includes(environmentId);
+    if (hasProject && rejections.some((rejection) => !SERVER_ONLY_REJECTIONS.has(rejection))) {
+      refused.add(environmentId);
+      continue;
+    }
+    if (hasProject && score > 0) judged.add(environmentId);
+    const eligible =
+      hasProject ||
+      (needsClone && rejections.length === 0 && cloneEnvironmentIds.includes(environmentId));
+    if (eligible && score > bestScore) {
+      choice = { environmentId, needsClone: !hasProject };
+      bestScore = score;
+    }
+  }
+  const open = environmentIds.filter((environmentId) => !refused.has(environmentId));
+  return { choice, compare: open.every((id) => judged.has(id)) ? [] : open };
 }

@@ -12,6 +12,7 @@ import {
   ContextHandoffId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadShellSnapshot,
@@ -47,7 +48,10 @@ import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { ToolOutputBlobError } from "../persistence/ToolOutputBlobStore.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
@@ -84,6 +88,7 @@ const modelSelection = {
 } satisfies ModelSelection;
 const driver = ProviderDriverKind.make("codex");
 const providerInstanceId = modelSelection.instanceId;
+const isProjectionStoreReadError = Schema.is(ProjectionStore.ProjectionStoreReadError);
 const encodeUnknownJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const traceSqlStatements = () => {
@@ -3866,6 +3871,116 @@ it.effect("a fork's bounded snapshot pages into an inherited turn longer than a 
       full.projection.visibleTurnItems.map((row) => row.sourceItemId),
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a tool output stored as a blob reads like one stored inline", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const threadId = yield* addRolledBackRecoveryCandidate("tool-output-blob");
+    const attachmentId = `${threadId.replaceAll(":", "-")}-0b9f6c1e-3c1d-4f7a-9d2e-5a6b7c8d9e0f`;
+    // Only the output holds the marker the attachment and inline-work reads look for.
+    const output = {
+      structuredContent: { htmlRender: { attachmentId, title: "Page", height: 300 } },
+      content: [{ type: "text", text: "é 🦊\n".repeat(20_000) }],
+    };
+    const textBytes = [attachmentId, "Page", "text", output.content[0]!.text].reduce(
+      (sum, text) => sum + Buffer.byteLength(text),
+      0,
+    );
+    const item = {
+      id: TurnItemId.make("item:tool-output-blob"),
+      threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      type: "dynamic_tool" as const,
+      toolName: "mcp__t3-code__html_render",
+      input: {},
+      output,
+      status: "running" as const,
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+    };
+    let revision = 0;
+    const update = (payload: OrchestrationV2TurnItem): OrchestrationV2DomainEvent => ({
+      id: EventId.make(`event:tool-output-blob:${revision++}`),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload,
+    });
+    const stored = sql<{
+      readonly payload_json: string;
+      readonly output_blob_sha256: string | null;
+      readonly inline_work_output: number;
+    }>`
+      SELECT payload_json, output_blob_sha256, inline_work_output
+      FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${item.id}
+    `.pipe(Effect.map((rows) => rows[0]!));
+    const readItem = store
+      .getThreadProjection(threadId)
+      .pipe(Effect.map(({ turnItems }) => turnItems.find((entry) => entry.id === item.id)));
+    const reads = Effect.gen(function* () {
+      assert.deepEqual(yield* readItem, item);
+      assert.deepEqual(yield* store.getThreadAttachmentIds(threadId), [attachmentId]);
+      // A limit the full output exceeds and the compressed one does not still gets a floor.
+      assert.equal(yield* store.getTranscriptByteFloor(threadId, textBytes), textBytes);
+      assert.equal((yield* stored).inline_work_output, 1);
+    });
+
+    yield* sink.write({ events: [update(item)] });
+    const offloaded = yield* stored;
+    assert.isNotNull(offloaded.output_blob_sha256);
+    assert.notProperty(JSON.parse(offloaded.payload_json), "output");
+    yield* reads;
+    // The event and its projection row name one blob.
+    assert.lengthOf(yield* sql`SELECT sha256 FROM orchestration_v2_content_blobs`, 1);
+
+    // A compare-and-write sees a changed output even though the inline payload is the same.
+    const completed = { ...item, status: "completed" as const, completedAt: now };
+    const writeIfUnchanged = (expected: OrchestrationV2TurnItem, next: OrchestrationV2TurnItem) =>
+      sink
+        .writeIfTurnItemUnchanged({ expected, events: [update(next)] })
+        .pipe(Effect.map((result) => result.committed));
+    assert.isFalse(
+      yield* writeIfUnchanged({ ...item, output: { ...output, more: true } }, completed),
+    );
+    assert.isTrue(yield* writeIfUnchanged(item, completed));
+
+    // A row from before blobs existed keeps its large output inline.
+    yield* sql`
+      UPDATE orchestration_v2_projection_turn_items
+      SET output_blob_sha256 = NULL, payload_json = ${yield* ProjectionStore.encodeTurnItemPayload(item)}
+      WHERE turn_item_id = ${item.id}
+    `;
+    yield* reads;
+    assert.isFalse(yield* writeIfUnchanged(completed, completed));
+    assert.isTrue(yield* writeIfUnchanged(item, completed));
+    assert.isNotNull((yield* stored).output_blob_sha256);
+
+    yield* sink.write({ events: [update({ ...item, output: "short" })] });
+    assert.isNull((yield* stored).output_blob_sha256);
+    assert.deepEqual(yield* readItem, { ...item, output: "short" });
+
+    yield* sink.write({ events: [update(item)] });
+    yield* sql`DELETE FROM orchestration_v2_content_blobs`;
+    let error: unknown = yield* readItem.pipe(Effect.flip);
+    while (isProjectionStoreReadError(error)) error = error.cause;
+    assert.instanceOf(error, ToolOutputBlobError);
+  }).pipe(
+    Effect.provide(
+      EventSink.layer.pipe(Layer.provideMerge(Layer.provideMerge(EventStore.layer, layerTest))),
+    ),
+  ),
 );
 
 it.layer(layerTest)("ProjectionStoreV2", (it) => {

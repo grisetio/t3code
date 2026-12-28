@@ -146,6 +146,8 @@ import * as PeerLinkRequests from "../src/peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../src/peer/PeerLinks.ts";
 import * as PeerThreadRelay from "../src/peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "../src/peer/handoff/ThreadHandoff.ts";
+import * as EnvironmentRouter from "../src/routing/EnvironmentRouterService.ts";
+import * as ArbiterAdmission from "../src/arbiter/ArbiterAdmissionService.ts";
 import * as DatabaseStorage from "../src/persistence/DatabaseStorage.ts";
 import * as OrchestrationEventStore from "../src/persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
@@ -309,6 +311,7 @@ const CLIENT_SERVER_CONFIG_OPT_INS = {
   environmentThemes: true,
   usageLimitSources: true,
   hostPressure: true,
+  arbiterAdmission: true,
   usageLimitsCommand: true,
   workspaceSnapshotsOnDemand: true,
   providerCatalogsOnDemand: true,
@@ -1348,6 +1351,11 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
         Layer.mock(PeerThreadRelay.PeerThreadRelay)({}),
         Layer.mock(PeerClientPairing.PeerClientPairing)({}),
         Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+        Layer.mock(EnvironmentRouter.EnvironmentRouter)({}),
+        Layer.mock(ArbiterAdmission.ArbiterAdmissionService)({
+          streamAdmission: () =>
+            Stream.succeed({ acceptingTurns: true, draining: false, generation: 0 }),
+        }),
         Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => undefined }),
         Layer.mock(PreviewManager.PreviewManager)({}),
         Layer.mock(ProcessDiagnostics.ProcessDiagnostics)({}),

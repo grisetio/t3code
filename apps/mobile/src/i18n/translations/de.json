@@ -6626,6 +6626,26 @@
       }
     ]
   ],
+  "1205c2c6ef440888": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Mal eine Umgebung ausgewählt"],
+        "other": [["count"], " Mal eine Umgebung ausgewählt"]
+      }
+    ]
+  ],
+  "9fd91a654f3737d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " Mal eine Umgebung auszuwählen"],
+        "other": ["Versucht, ", ["count"], " Mal eine Umgebung auszuwählen"]
+      }
+    ]
+  ],
   "26cb6119cdefb0ca": [
     [
       "count",
@@ -7546,6 +7566,7 @@
   "84d2e00915e85ac4": "Der Autorisierungsnachweis für die Umgebung konnte nicht erstellt werden.",
   "bb92b468263bf828": "Der Autorisierungsschlüssel der Umgebung konnte nicht geladen werden.",
   "10a08bee0ec77b65": "Zeitüberschreitung beim Erneuern der Zugangsdaten der Umgebung.",
+  "b554ce38015db36b": "Die Umgebung hat die Authentifizierungsanfrage abgelehnt.",
   "9c707077ee352c90": [
     "Dieser Client wird von diesem Server nicht unterstützt. Aktualisiere deine App oder verwende eine kompatible Version, um dich mit ",
     ["host"],
@@ -7746,7 +7767,6 @@
   "3db2fe8775c0c11c": "Die Umgebungssitzung wurde widerrufen.",
   "6a7eefcdebd51956": "Die Zugangsdaten der Umgebung sind ungültig.",
   "0a923bdf389555ac": "Die Zugangsdaten der Umgebung gewähren nicht den erforderlichen Zugriff.",
-  "b554ce38015db36b": "Die Umgebung hat die Authentifizierungsanfrage abgelehnt.",
   "db50d2b507e02eee": "Der Endpunkt der Umgebung wurde nicht gefunden.",
   "4ae4eca99dafb0dc": "Dieses Gerät wartet auf die Genehmigung auf dem Host.",
   "c168c9fffdde7ad8": "Die Umgebung konnte die Verbindung nicht autorisieren.",
@@ -7772,13 +7792,13 @@
     ["host"],
     ", einem anderen Rechner. Füge sie stattdessen als eigene Umgebung hinzu."
   ],
+  "515cd49a93147b17": "Dieses Gerät konnte die Kopplungsanfrage nicht signieren.",
   "a00650204a67f954": "Nur eine Adresse, die T3 Connect gefunden hat, kann direkt gekoppelt werden.",
   "3706b4712aa54731": "Verbinde dich mit dieser Umgebung, bevor du direkt koppelst.",
   "4d46008614db6682": "Verbinde dich über T3 Connect mit dieser Umgebung, bevor du direkt koppelst.",
   "19ec7f443ee94399": "Aktualisiere T3 Code in dieser Umgebung, um direkt zu koppeln.",
   "2f27f3ecb9bf8c15": ["Die Umgebung konnte keinen Kopplungscode ausstellen: ", ["cause"]],
   "fdf05ae83a79abfe": "Diese Umgebung ist nicht mehr gespeichert.",
-  "515cd49a93147b17": "Dieses Gerät konnte die Kopplungsanfrage nicht signieren.",
   "392aee0f679754d8": "Du hast dich während der Kopplung von T3 Connect abgemeldet.",
   "9e0bfb0117e752dd": "Die URL der Umgebung ist ungültig.",
   "78b74c9039fcde9a": "Nur gespeicherte Bearer-Umgebungen können bearbeitet werden.",
@@ -10255,6 +10275,20 @@
       }
     ]
   ],
+  "c615f8a09a7905c4": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Umgebung für neue Arbeit ausgewählt",
+        "declined": "Auswählen einer Umgebung für neue Arbeit abgelehnt",
+        "failed": "Umgebung für neue Arbeit konnte nicht ausgewählt werden",
+        "inProgress": "Umgebung für neue Arbeit wird ausgewählt",
+        "other": "Umgebung für neue Arbeit wird ausgewählt",
+        "stopped": "Auswählen einer Umgebung für neue Arbeit abgebrochen"
+      }
+    ]
+  ],
   "30b0370337d33f46": [
     [
       "status",
@@ -10775,6 +10809,7 @@
   "289a225a6b746ff3": "Vorschau-Tab schließen",
   "71eba0368e8e3de1": "Umgebungseinstellungen lesen",
   "4feb18d51be76d7b": "Verknüpfte Umgebungen auflisten",
+  "58496be423945964": "Umgebung für neue Arbeit auswählen",
   "5c45e4a749201072": "Verknüpfung einer Umgebung anfragen",
   "a8522353343a1b62": "Verknüpfte Umgebung entfernen",
   "4dd1e2dd1d52ded5": "Umgebungseinstellungen aktualisieren",

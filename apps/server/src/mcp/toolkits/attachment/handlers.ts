@@ -1,4 +1,9 @@
-import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  type ChatAttachment,
+  MessageId,
+  OrchestratorMcpFailure,
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
 import * as PendingUploadOwners from "../../../assets/PendingUploadOwners.ts";
@@ -50,11 +55,21 @@ export const layer = McpToolAccess.toLayer(
       t3_attachment_prepare_upload: McpToolAccess.writes(
         (input) =>
           Effect.gen(function* () {
+            const scope = yield* McpInvocationContext.McpInvocationContext;
+            // Only a Git bundle decodes at this size, and only a linked environment moves one here.
+            if (
+              input.upload.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES &&
+              scope.client?.linked !== true
+            ) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "Files can be up to 50 MB.",
+              });
+            }
             const result = yield* Upload.issueAttachmentUploadUrl(input.upload).pipe(
               Effect.provideService(AssetSigner.AssetSigner, assetSigner),
               Effect.mapError(unavailable),
             );
-            const scope = yield* McpInvocationContext.McpInvocationContext;
             yield* uploadOwners.record(
               result.attachmentId,
               McpInvocationContext.pendingUploadOwner(scope),

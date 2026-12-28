@@ -453,6 +453,82 @@ it.effect("a deleted thread keeps only its tombstone", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("deletes a tool output blob only once no event and no turn item names it", () =>
+  Effect.gen(function* () {
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const deleted = makeThread(ThreadId.make("thread:blob-deleted"), now);
+    const live = makeThread(ThreadId.make("thread:blob-live"), now);
+    const command = (thread: OrchestrationV2AppThread, key: string, output: string) =>
+      sink.write({
+        events: [
+          {
+            id: EventId.make(`event:blob:${thread.id}:${key}:${output.length}`),
+            type: "turn-item.updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`item:blob:${thread.id}:${key}`),
+              threadId: thread.id,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 10,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "command_execution",
+              input: "run",
+              output,
+            },
+          },
+        ],
+      });
+    const blobSizes = sql<{ readonly raw_bytes: number }>`
+      SELECT raw_bytes FROM orchestration_v2_content_blobs ORDER BY raw_bytes
+    `.pipe(Effect.map((rows) => rows.map((row) => row.raw_bytes - 2)));
+    yield* writeThread(deleted, now);
+    yield* writeThread(live, now);
+    yield* command(deleted, "replaced", "r".repeat(20_000));
+    yield* command(deleted, "replaced", "short");
+    yield* command(deleted, "shared", "s".repeat(30_000));
+    // Pruning takes this one's event, so only its turn item still names the blob.
+    yield* command(live, "projected", "p".repeat(25_000));
+    yield* command(live, "shared", "s".repeat(30_000));
+    // The replaced output is still history until its event is pruned.
+    assert.equal((yield* maintenance.pruneEventStore()).deletedBlobCount, 0);
+    assert.deepEqual(yield* blobSizes, [20_000, 25_000, 30_000]);
+    yield* TestClock.adjust("1 day");
+    assert.equal((yield* maintenance.pruneEventStore()).deletedBlobCount, 1);
+    assert.deepEqual(yield* blobSizes, [25_000, 30_000]);
+    assert.notInclude(yield* remainingEventIds(live.id), `event:blob:${live.id}:projected:25000`);
+
+    yield* deleteThread(deleted, now);
+    // Arriving late, this is the stream's newest row, which the purge turns into a tombstone.
+    yield* command(deleted, "late", "o".repeat(40_000));
+    assert.deepEqual(yield* blobSizes, [25_000, 30_000, 40_000]);
+    assert.isAbove(yield* maintenance.purgeDeletedThread(deleted.id), 0);
+    assert.deepEqual(yield* blobSizes, [25_000, 30_000]);
+    const remaining = yield* Effect.flatMap(EventStore.EventStoreV2, (store) =>
+      store.read({ threadId: deleted.id }).pipe(Stream.runCollect),
+    );
+    assert.equal(Array.from(remaining).at(-1)?.event.type, "thread.deleted");
+    const { turnItems } = yield* projections.getThreadProjection(live.id);
+    assert.includeMembers(
+      turnItems.map((item) => (item.type === "command_execution" ? item.output : null)),
+      ["p".repeat(25_000), "s".repeat(30_000)],
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a deleted run-fork source stays until its last live fork is deleted", () =>
   Effect.gen(function* () {
     const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;

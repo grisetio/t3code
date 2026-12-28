@@ -4,22 +4,33 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { scopedProjectKey } from "@t3tools/client-runtime/environment";
+import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
+import {
+  getAddProjectInitialQuery,
+  getCloneDestinationPath,
+  getCloneDirectoryPath,
+  projectSubdirectory,
+} from "@t3tools/client-runtime/operations/projects";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type {
   EnvironmentId,
   ProjectCloneSnapshot,
   ProjectId,
   ScopedProjectRef,
+  ServerSettings,
 } from "@t3tools/contracts";
+import { isSafeAutoCloneUrl, withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
 import { msg, plural, part, type Msg } from "gt-react";
 import { create } from "zustand";
 
 import { m } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { suggestAppAccessForRemote } from "../components/sourceControlAppAccessToast";
+import type { EnvironmentPresentation } from "../state/environments";
 import { environmentProjectClonesAtom } from "../state/projectClones";
 import { projectEnvironment } from "../state/projects";
 import { sourceControlEnvironment } from "../state/sourceControl";
+import { newProjectId } from "./utils";
 
 /** Matches the server's read cap: a larger file would arrive truncated. */
 export const COPYABLE_FILE_MAX_BYTES = 1024 * 1024;
@@ -45,6 +56,22 @@ export function withDecodedBom(read: {
 }): string {
   const missingBytes = read.byteLength - new TextEncoder().encode(read.contents).length;
   return missingBytes === 3 ? `\uFEFF${read.contents}` : read.contents;
+}
+
+/** What cloning the project fetches. An older server reports the URL as configured, login included. */
+export function projectCloneUrl(project: Pick<EnvironmentProject, "repositoryIdentity"> | null) {
+  const identity = project?.repositoryIdentity;
+  return withoutRemoteUrlCredentials(
+    identity?.origin?.remoteUrl ?? identity?.locator.remoteUrl ?? "",
+  );
+}
+
+/** The folder a machine's own settings give a clone of `remoteUrl`. */
+export function defaultCloneDestination(remoteUrl: string, settings: ServerSettings | undefined) {
+  return getCloneDestinationPath(
+    getAddProjectInitialQuery(settings?.addProjectBaseDirectory),
+    getCloneDirectoryPath(remoteUrl, settings?.ghqCloneLayout === true),
+  );
 }
 
 export interface AddProjectToMachineInput {
@@ -207,7 +234,16 @@ export async function addProjectToMachine(
     );
     if (clone?.phase !== "done") {
       setFileCopy(copyKey, null);
-      if (options) throw new Error(clone?.error ?? m(msg("Could not start the clone.")));
+      if (options) {
+        throw new Error(
+          clone?.error ??
+            m(
+              clone?.phase === "cancelled"
+                ? msg("The clone was cancelled.")
+                : msg("Could not start the clone."),
+            ),
+        );
+      }
       return;
     }
     const failed: Array<string> = [];
@@ -255,4 +291,34 @@ export async function addProjectToMachine(
   if (options) await finish();
   else void finish();
   return projectId;
+}
+
+/**
+ * Clones a project to the machine Auto balance chose, where that machine's settings put it, and
+ * waits until it is ready. Ignored files stay behind: they can hold secrets, and nobody picked
+ * them. The clone's toast shows its progress and can cancel it.
+ */
+export async function cloneProjectForRun(
+  project: EnvironmentProject,
+  target: Pick<EnvironmentPresentation, "environmentId" | "label" | "serverConfig">,
+): Promise<ScopedProjectRef> {
+  const remoteUrl = projectCloneUrl(project);
+  if (!isSafeAutoCloneUrl(remoteUrl)) throw new Error(m(msg("Could not start the clone.")));
+  const projectId = await addProjectToMachine(
+    {
+      source: { environmentId: project.environmentId, cwd: project.workspaceRoot },
+      subdirectory: projectSubdirectory(
+        project.repositoryIdentity?.rootPath,
+        project.workspaceRoot,
+      ),
+      target: { environmentId: target.environmentId, label: target.label },
+      projectId: newProjectId(),
+      title: project.title,
+      remoteUrl,
+      destinationPath: defaultCloneDestination(remoteUrl, target.serverConfig?.settings),
+      files: [],
+    },
+    { waitUntilReady: true },
+  );
+  return scopeProjectRef(target.environmentId, projectId);
 }

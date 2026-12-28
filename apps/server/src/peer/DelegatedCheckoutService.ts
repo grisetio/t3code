@@ -55,6 +55,7 @@ import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { isFilesystemRoot, resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import * as HandoffGit from "./handoff/HandoffGit.ts";
+import { makeMirrorReceiver } from "./handoff/HandoffImport.ts";
 
 type Provisioning = HandoffProjectProvisioning.HandoffProjectProvisioning;
 type ProvisionServices = Effect.Services<ReturnType<Provisioning["ensure"]>>;
@@ -180,6 +181,7 @@ const make = Effect.gen(function* () {
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* HandoffGit.HandoffGit;
   const driver = yield* GitVcsDriver.GitVcsDriver;
+  const mirror = yield* makeMirrorReceiver;
   const locks = yield* KeyedLock.make<string>();
   const lockKey = (session: string, key: string) => `${session.length}:${session}${key}`;
   const real = (dir: string) => fs.realPath(dir).pipe(Effect.mapError(() => unavailable));
@@ -545,12 +547,13 @@ const make = Effect.gen(function* () {
       });
     const session = client.sessionId;
     const key = input.clientRequestId;
-    const attachmentId = input.checkout.bundleAttachmentId;
-    const ownsUpload = () =>
-      parseThreadSegmentFromAttachmentId(attachmentId) === "pending" &&
-      owners.owns(attachmentId, McpInvocationContext.pendingUploadOwner(scope));
+    const { bundleAttachmentId: attachmentId, mirrorBundle, bundleSha256 } = input.checkout;
+    const mirrorRef = HandoffGit.delegatedMirrorRef(input.delegatedFrom, bundleSha256);
+    const ownsUpload = (id: string) =>
+      parseThreadSegmentFromAttachmentId(id) === "pending" &&
+      owners.owns(id, McpInvocationContext.pendingUploadOwner(scope));
     const discard = Effect.suspend(() =>
-      ownsUpload()
+      attachmentId !== undefined && ownsUpload(attachmentId)
         ? deletePendingAttachment(attachmentId).pipe(
             Effect.provideService(ServerConfig.ServerConfig, config),
             Effect.provideService(FileSystem.FileSystem, fs),
@@ -558,6 +561,24 @@ const make = Effect.gen(function* () {
           )
         : Effect.void,
     );
+    const uploadedBundle = Effect.fn("DelegatedCheckoutService.uploadedBundle")(function* (
+      id: string,
+    ) {
+      if (!ownsUpload(id))
+        return yield* invalid("The bundle must be a pending upload prepared by this caller.");
+      const bundlePath = resolveAttachmentPathById({
+        attachmentsDir: config.attachmentsDir,
+        attachmentId: id,
+      });
+      if (
+        bundlePath === null ||
+        !(yield* fs.exists(bundlePath).pipe(Effect.mapError(() => unavailable)))
+      )
+        return yield* invalid("Upload the checkout bundle again.");
+      return bundlePath;
+    });
+    const discardMirrored = (repoRoot: string) =>
+      mirrorBundle === undefined ? Effect.void : mirror.discard(repoRoot, mirrorBundle, mirrorRef);
     return yield* locks
       .withLock(
         lockKey(session, key),
@@ -565,7 +586,7 @@ const make = Effect.gen(function* () {
           const previous = yield* getRow(session, key);
           if (previous) {
             const accepted = yield* recoverReceipt(previous);
-            if (accepted) return accepted;
+            if (accepted) return { result: accepted, repoRoot: previous.repo_root };
             yield* clean(previous);
             const deleted = yield* sql`DELETE FROM delegated_ephemeral_checkouts
           WHERE id = ${previous.id} AND status = 'cleaned' RETURNING id`.pipe(
@@ -576,17 +597,8 @@ const make = Effect.gen(function* () {
                 "The previous checkout is still in use. Retry after it closes.",
               );
           }
-          if (!ownsUpload())
-            return yield* invalid("The bundle must be a pending upload prepared by this caller.");
-          const bundlePath = resolveAttachmentPathById({
-            attachmentsDir: config.attachmentsDir,
-            attachmentId,
-          });
-          if (
-            bundlePath === null ||
-            !(yield* fs.exists(bundlePath).pipe(Effect.mapError(() => unavailable)))
-          )
-            return yield* invalid("Upload the checkout bundle again.");
+          const uploaded =
+            attachmentId === undefined ? undefined : yield* uploadedBundle(attachmentId);
           const id = yield* random.uuidV4();
           const limits = McpInvocationContext.clientModeCeiling(client);
           const fullAccess =
@@ -631,7 +643,17 @@ const make = Effect.gen(function* () {
         VALUES (${id},${session},${key},${project.id},${repoRoot},${worktreePath},${input.checkout.mode},'preparing',${now},${now})`.pipe(
             Effect.mapError(() => unavailable),
           );
-          yield* fs.rename(bundlePath, claimedBundle(id)).pipe(Effect.mapError(() => unavailable));
+          let bundlePath = claimedBundle(id);
+          if (uploaded !== undefined)
+            yield* fs.rename(uploaded, bundlePath).pipe(Effect.mapError(() => unavailable));
+          else if (mirrorBundle !== undefined)
+            bundlePath = yield* mirror.fetch({
+              repoRoot,
+              ref: mirrorRef,
+              bundle: mirrorBundle,
+              sha256: bundleSha256,
+              sizeBytes: input.checkout.bundleByteSize,
+            });
           yield* sql`UPDATE delegated_ephemeral_checkouts SET status = 'applying', updated_at = ${yield* timestamp} WHERE id = ${id}`.pipe(
             Effect.mapError(() => unavailable),
           );
@@ -640,7 +662,7 @@ const make = Effect.gen(function* () {
               repoRoot,
               worktreesRoot,
               checkoutId: id,
-              bundlePath: claimedBundle(id),
+              bundlePath,
               checkout: input.checkout,
               fenced: !fullAccess,
               submodules: resolveProjectSettings(current, project.id).settings.worktreeSubmodules,
@@ -655,10 +677,15 @@ const make = Effect.gen(function* () {
             Effect.mapError(() => unavailable),
           );
           const launched = yield* startThread({ projectId: project.id, threadId, worktreePath });
-          return yield* record(id, worktreePath, launched);
-        }).pipe(Effect.ensuring(discard)),
+          return { result: yield* record(id, worktreePath, launched), repoRoot };
+        }).pipe(Effect.scoped, Effect.ensuring(discard)),
       )
-      .pipe(Effect.onError(() => reconcile(session, key)));
+      .pipe(
+        Effect.onError(() => reconcile(session, key)),
+        // Only once the launch is recorded; a refused one leaves its bundle to the mirror's expiry.
+        Effect.tap(({ repoRoot }) => discardMirrored(repoRoot)),
+        Effect.map(({ result }) => result),
+      );
   });
 
   return DelegatedCheckoutService.of({ launch, reconcileOnStartup, start });

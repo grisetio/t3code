@@ -186,6 +186,8 @@ layer("064_CanonicalizeThreadPullRequestLinks", (it) => {
       assert.equal(v1?.payload_json, v1Payload);
 
       const maintenance = yield* ProjectionReplay.ProjectionReplay;
+      // The stores a rebuild runs only support the current schema.
+      yield* runMigrations();
       assert.isTrue((yield* maintenance.rebuild).valid);
       for (const [host, repository, id] of [
         ["github.com", "acme/web", "github"],

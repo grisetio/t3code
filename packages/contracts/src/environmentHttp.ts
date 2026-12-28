@@ -64,6 +64,7 @@ import {
   DpopFailureReason,
   AuthSessionId,
   ForwardCompatibleOptional,
+  NonNegativeInt,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -97,6 +98,7 @@ import {
   PeerLinkMetadata,
   PeerLinkReciprocalRequest,
   PeerLinkReciprocalResult,
+  PeerLinkRoutingState,
 } from "./peerLink.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -1264,6 +1266,86 @@ class EnvironmentPeerLinkHttpApi extends HttpApiGroup.make("peerLink")
     }),
   ) {}
 
+export class EnvironmentPeerLinkRoutingHttpApi extends HttpApiGroup.make("peerLinkRouting").add(
+  HttpApiEndpoint.get("routingState", "/api/peer-link/routing-state", {
+    headers: OptionalBearerHeaders,
+    success: PeerLinkRoutingState,
+    error: peerLinkHttpErrors,
+  }),
+) {}
+
+/** The arbiter bumps this for every open and close; a lower one is a late or repeated request. */
+export const ArbiterGeneration = NonNegativeInt;
+export type ArbiterGeneration = typeof ArbiterGeneration.Type;
+
+/**
+ * The host arbiter's side parses these bodies with unknown fields denied, so adding a field to
+ * the acknowledgement or the snapshot stops every drain.
+ */
+export const ArbiterFenceRequest = Schema.Struct({ generation: ArbiterGeneration });
+export type ArbiterFenceRequest = typeof ArbiterFenceRequest.Type;
+
+export const ArbiterFenceAck = Schema.Struct({ generation: ArbiterGeneration });
+export type ArbiterFenceAck = typeof ArbiterFenceAck.Type;
+
+export const ArbiterTurnSnapshot = Schema.Struct({
+  active_turns: NonNegativeInt,
+  observed_at_unix_ms: NonNegativeInt,
+  generation: ArbiterGeneration,
+});
+export type ArbiterTurnSnapshot = typeof ArbiterTurnSnapshot.Type;
+
+/** A request behind the fence's generation, or naming the current one for the opposite state. */
+export class ArbiterGenerationConflictError extends Schema.TaggedError<ArbiterGenerationConflictError>()(
+  "ArbiterGenerationConflictError",
+  {
+    requested: Schema.Literals(["open", "closed"]),
+    requestedGeneration: ArbiterGeneration,
+    currentState: Schema.Literals(["open", "closed"]),
+    currentGeneration: ArbiterGeneration,
+  },
+  { httpApiStatus: 409 },
+) {
+  override get message(): string {
+    return `Admission is ${this.currentState} at generation ${this.currentGeneration}, so it cannot be ${this.requested} at generation ${this.requestedGeneration}.`;
+  }
+
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(ArbiterGenerationConflictError)(this, { status: 409 });
+  }
+}
+
+const arbiterHttpErrors = [
+  EnvironmentHttpUnauthorizedError,
+  EnvironmentHttpInternalServerError,
+] as const;
+
+/** The host arbiter's admission fence and turn probe, behind its own bearer token. */
+class EnvironmentArbiterHttpApi extends HttpApiGroup.make("arbiter")
+  .add(
+    HttpApiEndpoint.post("closeAdmission", "/api/arbiter/admission/close", {
+      headers: OptionalBearerHeaders,
+      payload: ArbiterFenceRequest,
+      success: ArbiterFenceAck,
+      error: [...arbiterHttpErrors, ArbiterGenerationConflictError],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("openAdmission", "/api/arbiter/admission/open", {
+      headers: OptionalBearerHeaders,
+      payload: ArbiterFenceRequest,
+      success: ArbiterFenceAck,
+      error: [...arbiterHttpErrors, ArbiterGenerationConflictError],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("turns", "/api/arbiter/turns", {
+      headers: OptionalBearerHeaders,
+      success: ArbiterTurnSnapshot,
+      error: arbiterHttpErrors,
+    }),
+  ) {}
+
 // Path tokens and optional body signatures authenticate webhooks; read raw bytes to verify signatures.
 const WebhookParams = Schema.Struct({
   hookId: TrimmedNonEmptyString,
@@ -1295,4 +1377,6 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentWebhooksHttpApi)
-  .add(EnvironmentPeerLinkHttpApi) {}
+  .add(EnvironmentPeerLinkHttpApi)
+  .add(EnvironmentPeerLinkRoutingHttpApi)
+  .add(EnvironmentArbiterHttpApi) {}

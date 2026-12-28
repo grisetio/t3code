@@ -23,6 +23,8 @@ import { expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
+import type { useLoadBalancedEnvironment } from "../../hooks/useLoadBalancedEnvironment";
+import type { cloneProjectForRun } from "../../lib/addProjectToMachine";
 import { useDraftEnvironmentRouting } from "./useDraftEnvironmentRouting";
 import { appAtomRegistry, AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
@@ -41,13 +43,20 @@ const resources = vi.hoisted(() => ({
       ) => Atom.Atom<AsyncResult.AsyncResult<ProjectReadFileResult, never>>
     >(),
   pickedEnvironmentId: null as EnvironmentId | null,
-  refreshSelection: vi.fn<(ids: readonly EnvironmentId[]) => Promise<EnvironmentId | null>>(),
+  refreshSelection: vi.fn<ReturnType<typeof useLoadBalancedEnvironment>["refreshSelection"]>(),
+  cloneProjectForRun: vi.fn<typeof cloneProjectForRun>(),
+}));
+vi.mock("../../lib/addProjectToMachine", () => ({
+  cloneProjectForRun: resources.cloneProjectForRun,
 }));
 vi.mock("../../hooks/useLoadBalancedEnvironment", () => ({
   useLoadBalancedEnvironment: () => ({
     pending: false,
     failed: false,
-    environmentId: resources.pickedEnvironmentId,
+    choice: resources.pickedEnvironmentId && {
+      environmentId: resources.pickedEnvironmentId,
+      needsClone: false,
+    },
     refresh: () => {},
     refreshSelection: resources.refreshSelection,
   }),
@@ -141,6 +150,7 @@ function holdProjectFile() {
 
 function setup() {
   resources.refreshSelection.mockReset();
+  resources.cloneProjectForRun.mockReset();
   resources.getProjectFileQueryAtom.mockReset().mockReturnValue(projectFileAtom("{}"));
   resources.refs = [];
   resources.refsEnvironment = "machine-b";
@@ -185,6 +195,7 @@ function setup() {
       isPrimary: environmentId === a,
       machine: "desktop",
     })),
+    autoBalanceRouting: { router: null, excludeEnvironmentIds: [], cloneEnvironmentIds: [] },
     environmentById: new Map(
       [a, b].map((id): [EnvironmentId, EnvironmentPresentation] => [
         id,
@@ -221,7 +232,9 @@ function setup() {
     projectGroupingSettings: DEFAULT_UNIFIED_SETTINGS,
     sendInFlightRef: { current: false },
   };
-  resources.refreshSelection.mockImplementation(async (ids) => (ids.includes(b) ? b : null));
+  resources.refreshSelection.mockImplementation(async ({ environmentIds }) =>
+    environmentIds.includes(b) ? { environmentId: b, needsClone: false } : null,
+  );
   return { a, b, draftId, input, store };
 }
 
@@ -302,7 +315,9 @@ it("refreshes a stored automatic choice before sending an unsent draft", async (
   await expect.element(screen.getByText(a)).toBeInTheDocument();
   await screen.getByRole("button", { name: "Send" }).click();
   await expect.element(screen.getByText(b)).toBeInTheDocument();
-  expect(resources.refreshSelection).toHaveBeenCalledWith([a, b]);
+  expect(resources.refreshSelection).toHaveBeenCalledWith(
+    expect.objectContaining({ environmentIds: [a, b] }),
+  );
   expect(store.getDraftSession(draftId)).toMatchObject({
     loadBalancedEnvironmentId: b,
     branch: "main",
@@ -335,6 +350,74 @@ it.each(["manual", "attachments", "promoted"] as const)(
     expect(store.getDraftSession(draftId)?.environmentId).toBe(a);
   },
 );
+
+it.each([
+  { name: "sends from", clone: "succeeds" },
+  { name: "keeps the draft and skips", clone: "fails" },
+])("$name a machine whose clone $clone", async ({ clone }) => {
+  const { a, b, draftId, input, store } = fanoutSetup();
+  const source = resources.projects[0]!;
+  const cloned = { ...source, environmentId: b, id: ProjectId.make("cloned") };
+  resources.projects = [source];
+  store.setDraftThreadContext(draftId, {
+    environmentSelection: "auto",
+    loadBalancedEnvironmentId: null,
+    envMode: "local",
+    branch: null,
+  });
+  resources.refreshSelection.mockImplementation(async ({ cloneEnvironmentIds }) =>
+    cloneEnvironmentIds.includes(b) ? { environmentId: b, needsClone: true } : null,
+  );
+  const cloning = Promise.withResolvers<ReturnType<typeof scopeProjectRef>>();
+  resources.cloneProjectForRun.mockReturnValue(cloning.promise);
+  const draft = store.getDraftSession(draftId);
+  const onPrepared = vi.fn();
+  const cloneInput = {
+    ...input,
+    draftThread: draft,
+    logicalProjectEnvironments: input.logicalProjectEnvironments.slice(0, 1),
+    autoBalanceRouting: { router: null, excludeEnvironmentIds: [], cloneEnvironmentIds: [b] },
+  };
+  await using screen = await render(<Harness input={cloneInput} onPrepared={onPrepared} />);
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(resources.cloneProjectForRun).toHaveBeenCalled());
+  if (clone === "succeeds") {
+    // The machine lists the project before the clone's reply is handled.
+    resources.projects = [source, cloned];
+    await screen.rerender(
+      <Harness
+        input={{
+          ...cloneInput,
+          logicalProjectEnvironments: input.logicalProjectEnvironments,
+          autoBalanceRouting: { ...cloneInput.autoBalanceRouting, cloneEnvironmentIds: [] },
+        }}
+        onPrepared={onPrepared}
+      />,
+    );
+    cloning.resolve(scopeProjectRef(b, cloned.id));
+  } else {
+    cloning.reject(new Error("Permission denied"));
+  }
+  await vi.waitFor(() => expect(onPrepared).toHaveBeenCalledWith(clone === "succeeds"));
+  if (clone === "succeeds") {
+    expect(store.getDraftSession(draftId)).toMatchObject({
+      environmentId: b,
+      projectId: cloned.id,
+      environmentSelection: "auto",
+      loadBalancedEnvironmentId: b,
+    });
+    return;
+  }
+  expect(store.getDraftSession(draftId)).toBe(draft);
+  expect(draft?.environmentId).toBe(a);
+  // The next send does not wait on the machine that could not clone.
+  await screen.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(onPrepared).toHaveBeenCalledTimes(2));
+  expect(resources.refreshSelection).toHaveBeenLastCalledWith(
+    expect.objectContaining({ cloneEnvironmentIds: [] }),
+  );
+  expect(resources.cloneProjectForRun).toHaveBeenCalledTimes(1);
+});
 
 function fanoutSetup() {
   const routing = setup();

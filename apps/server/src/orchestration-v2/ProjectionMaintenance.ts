@@ -33,6 +33,7 @@ export interface ProjectionMaintenanceV2Shape {
       readonly deletedEventCount: number;
       readonly deletedReceiptCount: number;
       readonly purgedRowCount: number;
+      readonly deletedBlobCount: number;
       readonly reclaimableBytes: number;
     },
     ProjectionMaintenanceError
@@ -88,6 +89,52 @@ type MetadataRow = {
   readonly last_sequence: number;
   readonly updated_at: string;
 };
+
+/**
+ * Deletes the content blobs that no event and no turn item names any more. Blobs are shared by hash,
+ * so deleting a row never deletes its blob; run this after any delete that can drop the last one.
+ */
+export const deleteUnreferencedContentBlobs = Effect.fn(
+  "ProjectionMaintenance.deleteUnreferencedContentBlobs",
+)(function* (betweenPages: Effect.Effect<void> = Effect.void) {
+  const sql = yield* SqlClient.SqlClient;
+  const unreferenced = sql`(
+    NOT EXISTS (
+      SELECT 1 FROM orchestration_events WHERE output_blob_sha256 = blob.sha256
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items WHERE output_blob_sha256 = blob.sha256
+    )
+  )`;
+  let deleted = 0;
+  for (let cursor = ""; ;) {
+    // Paged by hash, so the key's own index answers it and no blob is read.
+    const page = yield* sql<{ readonly sha256: string; readonly unreferenced: number }>`
+      SELECT blob.sha256, ${unreferenced} AS unreferenced
+      FROM orchestration_v2_content_blobs AS blob
+      WHERE blob.sha256 > ${cursor}
+      ORDER BY blob.sha256 ASC
+      LIMIT ${REFERENCE_SCAN_WINDOW}
+    `.pipe(NodeSqliteClient.readOnly);
+    yield* Effect.yieldNow;
+    const candidates = page.filter((row) => row.unreferenced === 1).map((row) => row.sha256);
+    for (let start = 0; start < candidates.length; start += PAGE_SIZE) {
+      // Checked again here: a write since the scan may have stored the same output once more.
+      const removed = yield* sql`
+        DELETE FROM orchestration_v2_content_blobs AS blob
+        WHERE blob.sha256 IN ${sql.in(candidates.slice(start, start + PAGE_SIZE))}
+          AND ${unreferenced}
+        RETURNING 1 AS deleted
+      `;
+      deleted += removed.length;
+      yield* Effect.yieldNow;
+      yield* betweenPages;
+    }
+    yield* betweenPages;
+    if (page.length < REFERENCE_SCAN_WINDOW) return deleted;
+    cursor = page.at(-1)!.sha256;
+  }
+});
 
 export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlClient> = Layer.effect(
   ProjectionMaintenanceV2,
@@ -448,7 +495,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         // First, so the head never borrows a prompt from an anchor already deleted below.
         yield* sql`
           UPDATE orchestration_events
-          SET event_type = 'thread.deleted', payload_json = ${tombstone}, metadata_json = '{}'
+          SET event_type = 'thread.deleted', payload_json = ${tombstone}, metadata_json = '{}',
+            output_blob_sha256 = NULL
           WHERE sequence = (
               SELECT MAX(sequence) FROM orchestration_events
               WHERE application_event_version = 2
@@ -534,8 +582,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       return purged;
     });
 
+    const sweepBlobs = (betweenPages: Effect.Effect<void>) =>
+      deleteUnreferencedContentBlobs(betweenPages).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+
     const purgeDeletedThread: ProjectionMaintenanceV2Shape["purgeDeletedThread"] = (threadId) =>
       purgeThreads(threadId, Effect.void).pipe(
+        // The thread's tool outputs are its content too. A crash before this leaves them to the
+        // next maintenance pass.
+        Effect.tap((purged) => (purged === 0 ? Effect.void : sweepBlobs(Effect.void))),
         Effect.withSpan("ProjectionMaintenance.purgeDeletedThread"),
         Effect.mapError(
           (cause) => new ProjectionMaintenanceError({ operation: "purge deleted thread", cause }),
@@ -598,6 +654,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
         }
 
+        // Last, once every delete above has let go of its blobs.
+        const deletedBlobCount = yield* sweepBlobs(betweenPages);
+
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
         const reclaimableBytes =
@@ -607,6 +666,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           deletedEventCount,
           deletedReceiptCount: legacy.deletedReceiptCount,
           purgedRowCount,
+          deletedBlobCount,
           reclaimableBytes,
         };
       },

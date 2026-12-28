@@ -30,10 +30,12 @@ import { replayAndBufferProjectedLiveEvents } from "../orchestration-v2/LiveStre
 import { makeShellChangeLog, type ShellChanges } from "../orchestration-v2/ShellChangeLog.ts";
 
 import {
+  PersistenceDecodeError,
   toPersistenceDecodeError,
   toPersistenceSqlError,
   type OrchestrationEventStoreError,
 } from "./Errors.ts";
+import * as ToolOutputBlobStore from "./ToolOutputBlobStore.ts";
 
 /** Projection metadata rows: events at or below the pruned-through sequence may be gone. */
 export const EVENT_LOG_PRUNED_THROUGH = "event-log-pruned-through";
@@ -171,7 +173,7 @@ const ProjectEventPersistedRowSchema = Schema.Struct({
 
 const READ_PAGE_SIZE = 500;
 
-interface ApplicationEventRow {
+interface ApplicationEventRow extends ToolOutputBlobStore.ToolOutputColumns {
   readonly sequence: number;
   readonly event_id: string;
   readonly command_id: string | null;
@@ -220,7 +222,10 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
 
 // Replay decodes rows one by one; a span per row would trace every replayed event.
 const rowToV2StoredEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
-  const payload = yield* parseJson(row.payload_json);
+  const payload = yield* ToolOutputBlobStore.readToolOutput(
+    yield* parseJson(row.payload_json),
+    row,
+  );
   const metadata = yield* parseJson(row.metadata_json);
   const values =
     typeof metadata === "object" && metadata !== null ? (metadata as Record<string, unknown>) : {};
@@ -264,7 +269,10 @@ const rowToProjectEvent = Effect.fnUntraced(function* (row: ApplicationEventRow)
 
 function rowToApplicationStoredEvent(
   row: ApplicationEventRow,
-): Effect.Effect<ApplicationStoredEvent, Schema.SchemaError> {
+): Effect.Effect<
+  ApplicationStoredEvent,
+  Schema.SchemaError | ToolOutputBlobStore.ToolOutputBlobError
+> {
   return row.aggregate_kind === "project" ? rowToProjectEvent(row) : rowToV2StoredEvent(row);
 }
 
@@ -310,11 +318,54 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
       : toPersistenceSqlError(sqlOperation)(cause);
 }
 
+const toEventRowDecodeError =
+  (operation: string) => (cause: Schema.SchemaError | ToolOutputBlobStore.ToolOutputBlobError) =>
+    Schema.isSchemaError(cause)
+      ? toPersistenceDecodeError(operation)(cause)
+      : new PersistenceDecodeError({ operation, issue: `ToolOutputBlob(${cause.reason})`, cause });
+
+// Assistant text and reasoning stream as whole snapshots, each replacing the one before.
+function streamedSnapshot(event: typeof OrchestrationV2DomainEventJson.Encoded) {
+  if (event.type === "message.updated") {
+    return event.payload.role === "assistant" ? event.payload : undefined;
+  }
+  return event.type === "turn-item.updated" &&
+    (event.payload.type === "assistant_message" || event.payload.type === "reasoning")
+    ? event.payload
+    : undefined;
+}
+
+interface StreamHint {
+  /** The first streaming row, which holds the message's or item's place in replay order. */
+  readonly anchorSequence: number;
+  readonly latestStreamingSequence: number;
+}
+
+const HINT_LIMIT = 4096;
+
+// Re-inserting keeps the map in use order, so the oldest entry is the least recently written.
+function rememberHint<Hint>(hints: Map<string, Hint>, key: string, hint: Hint) {
+  hints.delete(key);
+  hints.set(key, hint);
+  if (hints.size > HINT_LIMIT) {
+    const oldest = hints.keys().next().value;
+    if (oldest !== undefined) hints.delete(oldest);
+  }
+}
+
 const makeEventStore = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const committedEvents = yield* PubSub.unbounded<ApplicationStoredEvent>();
   const shellChanges = makeShellChangeLog();
   const promptHints = new Map<string, number>();
+  const streamHints = new Map<string, StreamHint>();
+  // Only turn items have blobs. Naming the type first spares other events a read of the hash, which
+  // SQLite reaches by walking all of a large payload.
+  const joinToolOutput = sql`
+    LEFT JOIN orchestration_v2_content_blobs AS ob
+      ON ob.sha256 = CASE WHEN orchestration_events.event_type = 'turn-item.updated'
+        THEN orchestration_events.output_blob_sha256 END
+  `;
   const restoredPayloadJson = sql`CASE
     WHEN orchestration_events.event_type IN ('subagent.updated', 'turn-item.updated')
       AND json_type(orchestration_events.payload_json, '$.promptSequence') = 'integer'
@@ -327,6 +378,10 @@ const makeEventStore = Effect.gen(function* () {
     )
     ELSE orchestration_events.payload_json
   END`;
+  // Replay sends the output in full, so its uncompressed size is what counts against replay limits.
+  const storedPayloadBytes = sql`(
+    octet_length(${restoredPayloadJson}) + COALESCE(ob.raw_bytes, 0)
+  )`;
 
   const appendProjectEventRow = SqlSchema.findOne({
     Request: AppendProjectEventRequestSchema,
@@ -435,7 +490,8 @@ const makeEventStore = Effect.gen(function* () {
         metadata_json,
         application_event_version,
         causation_event_id,
-        correlation_id
+        correlation_id,
+        ${sql.literal(ToolOutputBlobStore.selectToolOutput("orchestration_events"))}
       FROM orchestration_events
       ${
         // Otherwise the sequence index wins and command lookups scan every V2 event.
@@ -445,6 +501,7 @@ const makeEventStore = Effect.gen(function* () {
             ? sql``
             : sql`INDEXED BY idx_orchestration_events_application_high_water`
       }
+      ${joinToolOutput}
       WHERE sequence > ${input.afterSequence}
         AND sequence <= ${input.throughSequence ?? Number.MAX_SAFE_INTEGER}
         AND (
@@ -464,6 +521,75 @@ const makeEventStore = Effect.gen(function* () {
       LIMIT ${input.limit}
     `.pipe(NodeSqliteClient.readOnly);
 
+  /**
+   * Inserts an event and deletes the streaming snapshot it supersedes, so a long reply keeps its
+   * first and newest rows instead of one per delta. The hint survives a rollback that took its rows,
+   * and their sequences are then reused, so the delete itself checks what both rows hold.
+   */
+  // Runs per event inside the append's span.
+  const replacingSnapshot = Effect.fnUntraced(function* <
+    Row extends { readonly sequence: number },
+    E,
+  >(
+    event: typeof OrchestrationV2DomainEventJson.Encoded,
+    insertRow: Effect.Effect<ReadonlyArray<Row>, E>,
+  ) {
+    const snapshot = streamedSnapshot(event);
+    if (snapshot === undefined) return yield* insertRow;
+    const key = `${event.threadId}:${event.type}:${snapshot.id}`;
+    const hint = streamHints.get(key);
+    const holdsSnapshot = (row: "superseded" | "anchor") => {
+      const column = (name: string) => sql.literal(`${row}.${name}`);
+      return sql`${column("aggregate_kind")} = 'thread'
+        AND ${column("stream_id")} = ${event.threadId}
+        AND ${column("event_type")} = ${event.type}
+        AND json_extract(${column("payload_json")}, '$.id') = ${snapshot.id}
+        AND json_extract(${column("payload_json")}, '$.streaming') = 1`;
+    };
+    let anchorHeld = hint !== undefined;
+    const rows =
+      hint === undefined || hint.latestStreamingSequence === hint.anchorSequence
+        ? yield* insertRow
+        : yield* ToolOutputBlobStore.inTransaction(
+            sql,
+            Effect.gen(function* () {
+              // Inserted first, so the stream's highest sequence and version never step back.
+              const inserted = yield* insertRow;
+              // After a rollback the insert can reuse the hinted sequence, and must not delete itself.
+              const deleted = yield* sql`
+                DELETE FROM orchestration_events AS superseded
+                WHERE superseded.sequence = ${hint.latestStreamingSequence}
+                  AND superseded.sequence < ${inserted[0]?.sequence ?? 0}
+                  AND ${holdsSnapshot("superseded")}
+                  AND EXISTS (
+                    SELECT 1 FROM orchestration_events AS anchor
+                    WHERE anchor.sequence = ${hint.anchorSequence}
+                      AND anchor.sequence < superseded.sequence
+                      AND ${holdsSnapshot("anchor")}
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_events AS caused
+                    WHERE caused.causation_event_id = superseded.event_id
+                  )
+                RETURNING sequence
+              `;
+              anchorHeld = deleted.length > 0;
+              return inserted;
+            }),
+          );
+    const sequence = rows[0]?.sequence;
+    if (!snapshot.streaming || sequence === undefined) {
+      streamHints.delete(key);
+    } else {
+      rememberHint(streamHints, key, {
+        // A hint the database did not confirm starts over here, which only keeps more rows.
+        anchorSequence: anchorHeld && hint !== undefined ? hint.anchorSequence : sequence,
+        latestStreamingSequence: sequence,
+      });
+    }
+    return rows;
+  });
+
   const appendAgentEvents: OrchestrationEventStore["Service"]["appendAgentEvents"] = (input) =>
     Effect.forEach(
       input.events,
@@ -479,7 +605,11 @@ const makeEventStore = Effect.gen(function* () {
           const promptKey =
             subagent === undefined ? undefined : `${event.threadId}:${event.type}:${subagent.id}`;
           const hint = promptKey === undefined ? undefined : promptHints.get(promptKey);
-          const payloadJson = yield* encodeJson(encoded.payload);
+          const split =
+            encoded.type === "turn-item.updated"
+              ? ToolOutputBlobStore.splitToolOutput(encoded.payload)
+              : undefined;
+          const payloadJson = yield* encodeJson(split?.item ?? encoded.payload);
           // Deduplicate repeated progress prompts via anchor rows; pruning keeps anchors that retained rows reference.
           const storedPayload =
             hint !== undefined && subagent !== undefined
@@ -493,7 +623,7 @@ const makeEventStore = Effect.gen(function* () {
                 ) THEN json_set(${payloadJson}, '$.prompt', '', '$.promptSequence', CAST(${hint} AS INTEGER))
                 ELSE ${payloadJson} END`
               : sql`${payloadJson}`;
-          const rows = yield* sql<{
+          const insertRow = sql<{
             readonly sequence: number;
             readonly stores_full_prompt?: number;
           }>`
@@ -510,7 +640,8 @@ const makeEventStore = Effect.gen(function* () {
               actor_kind,
               payload_json,
               metadata_json,
-              application_event_version
+              application_event_version,
+              output_blob_sha256
             )
             VALUES (
               ${event.id},
@@ -532,7 +663,8 @@ const makeEventStore = Effect.gen(function* () {
               ${event.rawEventId === undefined ? "server" : "provider"},
               ${storedPayload},
               ${yield* encodeJson(metadataForV2Event(event))},
-              2
+              2,
+              ${split?.blob.sha256 ?? null}
             )
             RETURNING sequence${
               hint === undefined
@@ -540,17 +672,17 @@ const makeEventStore = Effect.gen(function* () {
                 : sql`, json_type(payload_json, '$.promptSequence') IS NULL AS stores_full_prompt`
             }
           `;
+          const rows = yield* replacingSnapshot(
+            encoded,
+            ToolOutputBlobStore.writeWithToolOutput(sql, split?.blob, insertRow),
+          );
           const row = rows[0];
           if (promptKey !== undefined && row !== undefined) {
-            promptHints.delete(promptKey);
-            promptHints.set(
+            rememberHint(
+              promptHints,
               promptKey,
               hint === undefined || row.stores_full_prompt === 1 ? row.sequence : hint,
             );
-            if (promptHints.size > 4096) {
-              const oldest = promptHints.keys().next().value;
-              if (oldest !== undefined) promptHints.delete(oldest);
-            }
           }
           return yield* decodeV2StoredEvent({
             sequence: rows[0]?.sequence,
@@ -611,9 +743,7 @@ const makeEventStore = Effect.gen(function* () {
       input?.skipUnknownEventTypes === true ? Stream.filterEffect(keepKnownEventTypeRow) : identity,
       Stream.mapEffect((row) =>
         rowToV2StoredEvent(row).pipe(
-          Effect.mapError(
-            toPersistenceDecodeError("OrchestrationEventStore.readAgentEvents:decode"),
-          ),
+          Effect.mapError(toEventRowDecodeError("OrchestrationEventStore.readAgentEvents:decode")),
         ),
       ),
       Stream.withSpan("OrchestrationEventStore.readAgentEvents"),
@@ -631,8 +761,9 @@ const makeEventStore = Effect.gen(function* () {
         COALESCE(SUM(payload_bytes), 0) AS "rawPayloadBytes",
         COALESCE(MAX(event_type = 'thread.created'), 0) AS "hasCreateEvent"
       FROM (
-        SELECT octet_length(${restoredPayloadJson}) AS payload_bytes, event_type
+        SELECT ${storedPayloadBytes} AS payload_bytes, event_type
         FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+        ${joinToolOutput}
         WHERE aggregate_kind = 'thread'
           AND stream_id = ${input.threadId}
           AND application_event_version = 2
@@ -655,8 +786,9 @@ const makeEventStore = Effect.gen(function* () {
     sql<{ readonly eventCount: number; readonly rawPayloadBytes: number }>`
       SELECT
         COUNT(*) AS "eventCount",
-        COALESCE(SUM(octet_length(${restoredPayloadJson})), 0) AS "rawPayloadBytes"
+        COALESCE(SUM(${storedPayloadBytes}), 0) AS "rawPayloadBytes"
       FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
+      ${joinToolOutput}
       WHERE sequence > ${input.afterSequence}
         AND sequence <= ${input.throughSequence}
         AND (
@@ -750,7 +882,7 @@ const makeEventStore = Effect.gen(function* () {
       Stream.mapEffect((row) =>
         rowToApplicationStoredEvent(row).pipe(
           Effect.mapError(
-            toPersistenceDecodeError("OrchestrationEventStore.readApplicationEvents:decode"),
+            toEventRowDecodeError("OrchestrationEventStore.readApplicationEvents:decode"),
           ),
         ),
       ),

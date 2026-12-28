@@ -1844,6 +1844,26 @@
       }
     ]
   ],
+  "1205c2c6ef440888": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Environnement choisi ", ["count"], " fois"],
+        "other": ["Environnement choisi ", ["count"], " fois"]
+      }
+    ]
+  ],
+  "9fd91a654f3737d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de choix d’un environnement ", ["count"], " fois"],
+        "other": ["Tentative de choix d’un environnement ", ["count"], " fois"]
+      }
+    ]
+  ],
   "26cb6119cdefb0ca": [
     [
       "count",
@@ -2755,6 +2775,7 @@
   "84d2e00915e85ac4": "Impossible de créer la preuve d’autorisation de l’environnement.",
   "bb92b468263bf828": "Impossible de charger la clé d’autorisation de l’environnement.",
   "10a08bee0ec77b65": "Délai dépassé lors du renouvellement des identifiants de l’environnement.",
+  "b554ce38015db36b": "L’environnement a rejeté la demande d’authentification.",
   "9c707077ee352c90": [
     "Ce client n’est pas pris en charge par ce serveur. Mettez à jour votre app ou utilisez une version compatible pour vous connecter à ",
     ["host"],
@@ -2956,7 +2977,6 @@
   "3db2fe8775c0c11c": "La session de l’environnement a été révoquée.",
   "6a7eefcdebd51956": "Les identifiants de l’environnement ne sont pas valides.",
   "0a923bdf389555ac": "Les identifiants de l’environnement n’accordent pas l’accès requis.",
-  "b554ce38015db36b": "L’environnement a rejeté la demande d’authentification.",
   "db50d2b507e02eee": "Le point de terminaison de l’environnement est introuvable.",
   "4ae4eca99dafb0dc": "Cet appareil attend une approbation sur l’hôte.",
   "c168c9fffdde7ad8": "L’environnement n’a pas pu autoriser la connexion.",
@@ -2982,13 +3002,13 @@
     ["host"],
     ", une autre machine. Ajoutez-la plutôt comme environnement distinct."
   ],
+  "515cd49a93147b17": "Cet appareil n’a pas pu signer la demande d’association.",
   "a00650204a67f954": "Seule une adresse trouvée par T3 Connect peut être associée directement.",
   "3706b4712aa54731": "Connectez-vous à cet environnement avant de l’associer directement.",
   "4d46008614db6682": "Connectez-vous à cet environnement via T3 Connect avant de l’associer directement.",
   "19ec7f443ee94399": "Mettez à jour T3 Code sur cet environnement pour l’associer directement.",
   "2f27f3ecb9bf8c15": ["L’environnement n’a pas pu émettre de code d’association : ", ["cause"]],
   "fdf05ae83a79abfe": "Cet environnement n’est plus enregistré.",
-  "515cd49a93147b17": "Cet appareil n’a pas pu signer la demande d’association.",
   "392aee0f679754d8": "Vous vous êtes déconnecté de T3 Connect pendant l’association.",
   "9e0bfb0117e752dd": "L’URL de l’environnement n’est pas valide.",
   "78b74c9039fcde9a": "Seuls les environnements bearer enregistrés peuvent être modifiés.",
@@ -5478,6 +5498,20 @@
       }
     ]
   ],
+  "c615f8a09a7905c4": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Environnement choisi pour le nouveau travail",
+        "declined": "Refus de choisir un environnement pour le nouveau travail",
+        "failed": "Impossible de choisir un environnement pour le nouveau travail",
+        "inProgress": "Choix d’un environnement pour le nouveau travail",
+        "other": "Choix d’un environnement pour le nouveau travail",
+        "stopped": "Arrêt du choix d’un environnement pour le nouveau travail"
+      }
+    ]
+  ],
   "30b0370337d33f46": [
     [
       "status",
@@ -6017,6 +6051,7 @@
   "289a225a6b746ff3": "Fermer un onglet d’aperçu",
   "71eba0368e8e3de1": "Lire les préférences de l’environnement",
   "4feb18d51be76d7b": "Lister les environnements associés",
+  "58496be423945964": "Choisir un environnement pour le nouveau travail",
   "5c45e4a749201072": "Demander l’association d’un environnement",
   "a8522353343a1b62": "Oublier un environnement associé",
   "4dd1e2dd1d52ded5": "Mettre à jour les préférences de l’environnement",
@@ -9168,6 +9203,7 @@
   "73ea724d46b688d0": "Barre latérale affichée",
   "1ed74c01ee24f8c4": "Barre latérale masquée",
   "6df8a4887307f8cb": "Trop volumineux pour être copié.",
+  "b975e75b183b6fac": "Le clonage a été annulé.",
   "749d60dc1975f103": [
     "Impossible de copier ",
     [
@@ -11950,6 +11986,8 @@
       }
     ]
   ],
+  "3c8b1e05cbc668b3": ["Impossible de cloner le projet sur ", ["machine"], " : ", ["reason"]],
+  "2318cd6adae57475": "Le clonage du projet s’est terminé après que vous avez quitté le brouillon. Ouvrez le brouillon et renvoyez le message.",
   "c9cebcbb002b8170": "Garder les pièces jointes sur cette machine",
   "57c5c4fe882f1167": "Retirez les pièces jointes avant de choisir le routage automatique, puis joignez-les sur la machine sélectionnée.",
   "f7f2709e6c390635": "Impossible de changer de machine",
@@ -18161,10 +18199,43 @@
   "96fd7b15a8863857": [["environment"], " privilégié"],
   "bf2c60bedab84daa": [["environment"], " moins souvent"],
   "5013d99244264f02": [["environment"], " manuel uniquement"],
+  "1ad421cc2b6dc4db": ["Impossible de rouvrir ", ["environment"]],
+  "de5d57cefc721c1d": [["environment"], " ne démarre pas de nouvelles exécutions"],
+  "3030ebae4d242e05": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "L’arbitre de l’hôte l’a mise en pause. ",
+          ["count"],
+          " exécution se termine encore. Les nouveaux messages attendent sa réouverture."
+        ],
+        "other": [
+          "L’arbitre de l’hôte l’a mise en pause. ",
+          ["count"],
+          " exécutions se terminent encore. Les nouveaux messages attendent sa réouverture."
+        ]
+      }
+    ]
+  ],
+  "0ed527227b4fb352": "L’arbitre de l’hôte l’a mise en pause. Les nouveaux messages attendent sa réouverture.",
+  "274e26542048da30": "Réouverture…",
+  "eb09e7fd8ec540e9": "Machines en pause",
   "cba32673d613be50": "Désactivé",
   "7cbf6648fc51999c": "Répartir automatiquement la charge",
   "0437f14dc850d81d": ["Préférence de charge de ", ["environment"]],
-  "a49a651079f9664d": "Les nouveaux fils des projets partagés démarrent sur la machine qui a le plus de CPU et de mémoire libres, pondéré par la préférence de chaque machine.",
+  "28ad416c28a061e9": [
+    "Rouvrir ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " ?"
+  ],
+  "8e5db4c66f22ae61": "L’arbitre de l’hôte a mis cette machine en pause et utilise peut-être encore sa mémoire. La rouvrir retire le contrôle à l’arbitre et démarre toutes les exécutions en attente, ce qui peut épuiser la mémoire de la machine. Ne la rouvrez que si l’arbitre est bloqué ou n’existe plus.",
+  "cc8ca6ff369ca366": "Rouvrir quand même",
+  "6e70a29ebf3428b9": "Les nouveaux fils des projets partagés démarrent sur la machine qui a le plus de CPU et de mémoire libres, pondéré par la préférence de chaque machine. Une machine associée qui n’a pas le projet le clone à l’envoi. Les agents qui choisissent une machine utilisent les mêmes préférences.",
   "eee9cceb562f819c": "Impossible de modifier ce paramètre.",
   "d05c902c7595fac6": "Exécute des agents sur cet ordinateur. Désactivez l’option pour utiliser T3 Code uniquement avec des environnements distants.",
   "6dae9abc78e31699": "Désactivé. Les agents ne s’exécutent que dans des environnements distants.",

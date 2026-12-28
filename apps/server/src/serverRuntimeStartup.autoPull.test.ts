@@ -14,6 +14,7 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./cloud/serviceProtocol.ts";
+import * as ArbiterAdmission from "./arbiter/ArbiterAdmissionService.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
@@ -45,6 +46,7 @@ it.effect("parks automatic pull until activation without delaying command readin
     const prepared = yield* Deferred.make<void>();
     const commitTrial = yield* Deferred.make<void>();
     const statusCalled = yield* Deferred.make<string>();
+    const heldRunsResumed = yield* Deferred.make<void>();
     const statusInterrupted = yield* Deferred.make<void>();
     const cwd = "/auto-pull-project";
     const updatedAt = "2026-01-01T00:00:00.000Z";
@@ -118,7 +120,10 @@ it.effect("parks automatic pull until activation without delaying command readin
         prepareForShutdown: Effect.void,
         reconcile: () => Effect.succeed(recovery),
       }),
-      Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        recoverDelegatedTasks: Effect.void,
+        onAdmissionOpened: Deferred.succeed(heldRunsResumed, undefined),
+      }),
       Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),
       Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),
       Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({ runOnce: () => Effect.never }),
@@ -126,6 +131,9 @@ it.effect("parks automatic pull until activation without delaying command readin
         publish: (event) => Effect.succeed({ ...event, sequence: 1 }),
       }),
       Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
+      Layer.mock(ArbiterAdmission.ArbiterAdmissionService)({
+        reconcileOnOpen: (reconcile) => Effect.ignore(reconcile),
+      }),
       Layer.mock(ServerSettings.ServerSettingsService)({
         start: Effect.void,
         getSettings: Effect.succeed({ ...DEFAULT_SERVER_SETTINGS, defaultAutoPull: true }),
@@ -184,11 +192,13 @@ it.effect("parks automatic pull until activation without delaying command readin
       yield* Effect.raceFirst(Deferred.await(prepared), Deferred.await(statusCalled));
       expect(yield* Deferred.isDone(activation)).toBe(false);
       expect(yield* Deferred.isDone(statusCalled)).toBe(false);
+      expect(yield* Deferred.isDone(heldRunsResumed)).toBe(false);
       expect(yield* Deferred.isDone(prepared)).toBe(true);
 
       yield* Deferred.succeed(commitTrial, undefined);
       yield* Deferred.await(activation);
       expect(yield* Deferred.await(statusCalled)).toBe(cwd);
+      yield* Deferred.await(heldRunsResumed);
       yield* startup.awaitCommandReady;
     }).pipe(
       Effect.provide(

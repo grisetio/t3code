@@ -1,14 +1,43 @@
 import * as NodeSqlite from "node:sqlite";
 
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import { ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
 import type * as EffectAcpSchema from "effect-acp/compat";
-import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
+import {
+  type OrchestrationV2ProviderFailure,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+} from "@t3tools/contracts";
 
-import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
+import { makeTurnInput } from "../../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
+import { makeAntigravityAcpAdapterFlavor } from "../../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
+import { makeAntigravityAcpRuntime } from "./AntigravityAcpSupport.ts";
+import {
+  makeAntigravityTurnUsageFallback,
+  watchAntigravityPromptOutcome,
+} from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
 const PLANNER_RESPONSE = 15;
@@ -549,19 +578,6 @@ describe("watchAntigravityPromptOutcome", () => {
         const sessionId = "b8c4a0d2-3d17-42b0-9a14-0e7d6c5b4a32";
         const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
         yield* fs.makeDirectory(conversations, { recursive: true });
-        const varint = (value: number) => {
-          const bytes: number[] = [];
-          let remaining = value;
-          do {
-            let byte = remaining & 0x7f;
-            remaining >>>= 7;
-            if (remaining > 0) byte |= 0x80;
-            bytes.push(byte);
-          } while (remaining > 0);
-          return Buffer.from(bytes);
-        };
-        const protoField = (field: number, body: Uint8Array) =>
-          Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
         const finalPlannerPayload = protoField(20, protoField(1, Buffer.from("All done.")));
         const toolCallPlannerPayload = protoField(
           20,
@@ -710,5 +726,340 @@ describe("watchAntigravityPromptOutcome", () => {
         compactedCheckpointIndex: 1,
       });
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+const varint = (value: number) => {
+  const bytes: number[] = [];
+  let remaining = value;
+  do {
+    let byte = remaining & 0x7f;
+    remaining >>>= 7;
+    if (remaining > 0) byte |= 0x80;
+    bytes.push(byte);
+  } while (remaining > 0);
+  return Buffer.from(bytes);
+};
+const protoNumber = (field: number, value: number) =>
+  Buffer.concat([varint(field << 3), varint(value)]);
+const protoField = (field: number, body: Uint8Array) =>
+  Buffer.concat([varint((field << 3) | 2), varint(body.length), body]);
+
+/** The native session log: one finished model reply is a step and a generation with one response id. */
+const makeSessionLog = Effect.fn("makeSessionLog")(function* (
+  profileDirectory: string,
+  sessionId: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+  yield* fs.makeDirectory(conversations, { recursive: true });
+  const file = path.join(conversations, `${sessionId}.db`);
+  const appendReply = (id: string, inputTokens: number, outputTokens: number, target = file) => {
+    const usage = Buffer.concat([
+      protoNumber(2, inputTokens),
+      protoNumber(3, outputTokens),
+      protoField(11, Buffer.from(id)),
+    ]);
+    const database = new NodeSqlite.DatabaseSync(target);
+    try {
+      database.exec(
+        "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_format INTEGER, step_payload BLOB); CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+      );
+      const insert = database.prepare(
+        "INSERT INTO steps SELECT coalesce(max(idx), -1) + 1, ?, 3, ?, 0, ? FROM steps",
+      );
+      insert.run(USER_INPUT, null, Buffer.from("Continue"));
+      insert.run(
+        PLANNER_RESPONSE,
+        protoField(9, usage),
+        protoField(20, protoField(1, Buffer.from("Done."))),
+      );
+      database
+        .prepare("INSERT INTO gen_metadata SELECT coalesce(max(idx), -1) + 1, ? FROM gen_metadata")
+        .run(
+          protoField(
+            1,
+            Buffer.concat([protoField(4, usage), protoField(19, Buffer.from("Gemini 3 Pro"))]),
+          ),
+        );
+    } finally {
+      database.close();
+    }
+  };
+  return { file, appendReply };
+});
+
+const recorded = (inputTokens: number, outputTokens: number) => ({
+  inputTokens,
+  cachedInputTokens: 0,
+  cacheCreationTokens: 0,
+  outputTokens,
+  reasoningTokens: 0,
+  models: ["gemini-3-pro"],
+});
+
+describe("makeAntigravityTurnUsageFallback", () => {
+  it.effect("counts every recorded reply for one turn, from this session's own database", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sessionId = "e6aba774-5472-4277-b6ee-27b2e05570a7";
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const { file, appendReply } = yield* makeSessionLog(profileDirectory, sessionId);
+      const usage = makeAntigravityTurnUsageFallback(profileDirectory);
+
+      // The first prompt creates the database.
+      yield* usage.begin(sessionId);
+      appendReply("prompt-1", 1000, 100);
+      yield* usage.reported(sessionId);
+      assert.isUndefined(yield* usage.recover(sessionId));
+
+      // A wake's reply is recorded before its turn starts.
+      appendReply("wake", 200, 20);
+      assert.deepEqual(yield* usage.recover(sessionId), recorded(200, 20));
+      assert.isUndefined(yield* usage.recover(sessionId));
+
+      // Rows between two turns belong to the next one.
+      appendReply("between", 30, 3);
+      yield* usage.begin(sessionId);
+      appendReply("prompt-2", 400, 40);
+      assert.deepEqual(yield* usage.recover(sessionId), recorded(430, 43));
+
+      // Without a boundary, as after a restart, a wake cannot tell its own rows from older ones.
+      const restarted = makeAntigravityTurnUsageFallback(profileDirectory);
+      appendReply("wake-after-restart", 50, 5);
+      assert.isUndefined(yield* restarted.recover(sessionId));
+      appendReply("next-wake", 60, 6);
+      assert.deepEqual(yield* restarted.recover(sessionId), recorded(60, 6));
+
+      // A replaced database starts over, even with more rows than the boundary.
+      const replacement = `${file}.new`;
+      for (const id of ["a", "b", "c", "d", "e", "f", "g", "h"]) {
+        appendReply(id, 9000, 900, replacement);
+      }
+      yield* fs.rename(replacement, file);
+      assert.isUndefined(yield* restarted.recover(sessionId));
+      yield* usage.begin(sessionId);
+      appendReply("after-replacement", 70, 7);
+      assert.deepEqual(yield* usage.recover(sessionId), recorded(70, 7));
+      assert.deepEqual(yield* restarted.recover(sessionId), recorded(70, 7));
+
+      // Another session's database behind a link is never read.
+      appendReply("linked", 80, 8);
+      yield* fs.rename(file, `${file}.other`);
+      yield* fs.symlink(`${file}.other`, file);
+      assert.isUndefined(yield* usage.recover(sessionId));
+      yield* usage.begin(sessionId);
+      assert.isUndefined(yield* usage.recover(sessionId));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  const layerSession = Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    TestProviderHost.layer(),
+  ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+  // The log holds one reply per turn, so a missed or repeated reply changes a turn's counts.
+  it.effect("reports usage for a wake and for a turn that settles with its prompt open", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const random = yield* SecureRandom.SecureRandom;
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const { appendReply } = yield* makeSessionLog(profileDirectory, "mock-session-1");
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("antigravity-usage-test");
+      const selfInvocation = yield* resolveSelfInvocation();
+
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const send = (update: EffectAcpSchema.SessionUpdate) =>
+        sessionUpdate === undefined
+          ? Effect.die("the adapter must handle session updates")
+          : sessionUpdate({ sessionId: "mock-session-1", update });
+      const reply = (text: string) =>
+        send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }).pipe(
+          Effect.andThen(send({ sessionUpdate: "usage_update", used: 9000, size: 1048576 })),
+        );
+      const heldReplySent = yield* Deferred.make<void>();
+      const answerHeldPrompt = yield* Deferred.make<void>();
+      const heldPromptAnswered = yield* Deferred.make<void>();
+      const promptUsage = {
+        inputTokens: 700,
+        cachedReadTokens: 30,
+        outputTokens: 70,
+        thoughtTokens: 7,
+        totalTokens: 800,
+      };
+      const prompts = [
+        Effect.gen(function* () {
+          appendReply("prompt-1", 1000, 100);
+          yield* reply("First answer.");
+        }),
+        // agy holds `session/prompt` open while a command it started still runs.
+        Effect.gen(function* () {
+          yield* send({
+            sessionUpdate: "tool_call",
+            toolCallId: "call_build",
+            kind: "execute",
+            title: "npm run build",
+            rawInput: { CommandLine: "npm run build", WaitMsBeforeAsync: 10000 },
+            status: "in_progress",
+          });
+          appendReply("prompt-2", 400, 40);
+          yield* reply("The build runs in the background.");
+          yield* Deferred.succeed(heldReplySent, undefined);
+          yield* Deferred.await(answerHeldPrompt);
+        }),
+      ].values();
+
+      const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        selfInvocation,
+        continuationRequests: { offer: (request) => Effect.sync(() => void offers.push(request)) },
+        testHooks: {
+          afterPromptWireSettled: () =>
+            Effect.when(
+              Deferred.succeed(heldPromptAnswered, undefined),
+              Deferred.isDone(heldReplySent),
+            ),
+        },
+        flavor: {
+          ...makeAntigravityAcpAdapterFlavor({
+            instanceId,
+            selfInvocation,
+            random,
+            fileSystem: fs,
+            path,
+            host: yield* ProviderHost.ProviderHost,
+            withProcess: (_stop, task) => task,
+            defaultModel: Effect.undefined,
+            profileDirectory,
+            makeRuntime: (input) =>
+              makeAntigravityAcpRuntime({
+                ...input,
+                childProcessSpawner,
+                spawn: {
+                  command: process.execPath,
+                  args: [mockAgentPath],
+                  cwd: input.cwd,
+                  env: { T3_ACP_ANTIGRAVITY: "1", T3_ACP_AGENT_VERSION: "1.5.29" },
+                },
+              }).pipe(
+                Effect.provideService(SecureRandom.SecureRandom, random),
+                Effect.map((runtime): RuntimeService => ({
+                  ...runtime,
+                  handleSessionUpdate: (handler) =>
+                    Effect.sync(() => {
+                      sessionUpdate = handler;
+                    }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                  prompt: (_payload, options) =>
+                    Effect.gen(function* () {
+                      if (options?.dispatched !== undefined) {
+                        yield* Deferred.succeed(options.dispatched, undefined);
+                      }
+                      yield* prompts.next().value ?? Effect.die("unexpected prompt");
+                      return { stopReason: "end_turn" as const, usage: promptUsage };
+                    }),
+                })),
+              ),
+          }),
+          turnUsageFallback: makeAntigravityTurnUsageFallback(profileDirectory),
+          // The held prompt answers while its turn settles, too late to count.
+          executedModel: () =>
+            Effect.when(
+              Deferred.succeed(answerHeldPrompt, undefined).pipe(
+                Effect.andThen(Deferred.await(heldPromptAnswered)),
+              ),
+              Deferred.isDone(heldReplySent),
+            ).pipe(Effect.as(undefined)),
+        },
+      });
+      const threadId = ThreadId.make("thread-antigravity-usage");
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-usage"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* session.events.pipe(
+        Stream.runForEach((event) => Queue.offer(events, event)),
+        Effect.forkScoped,
+      );
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      const startTurn = (ordinal: number, continuation = false) =>
+        session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            modelSelection,
+            now,
+            ordinal,
+            ...(continuation
+              ? { messageCreatedBy: "agent" as const, messageCreationSource: "provider" as const }
+              : {}),
+          }),
+        );
+      const settledUsage = Stream.fromQueue(events).pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.map((seen) => {
+          const settled = [...seen].findLast((event) => event.type === "provider_turn.updated");
+          return settled?.type === "provider_turn.updated"
+            ? settled.providerTurn.turnTokenUsage
+            : undefined;
+        }),
+      );
+
+      // Prompt usage wins over the log, and the log's rows are accounted for.
+      yield* startTurn(1);
+      assert.deepEqual(yield* settledUsage, {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 730,
+        cachedInputTokens: 30,
+        outputTokens: 70,
+        reasoningTokens: 7,
+      });
+
+      // The whole wake reply is recorded and buffered before its turn starts.
+      appendReply("wake", 200, 20);
+      yield* reply("The nightly job finished.");
+      assert.lengthOf(offers, 1);
+      yield* offers[0]!.dispatchIfCurrent!(Effect.void);
+      yield* startTurn(2, true);
+      yield* TestClock.adjust("3 seconds");
+      const partial = {
+        usageScope: "main_agent",
+        usageStatus: "partial",
+        hasSubagents: false,
+      } as const;
+      assert.deepEqual(yield* settledUsage, { ...partial, ...recorded(200, 20) });
+
+      yield* startTurn(3);
+      yield* Deferred.await(heldReplySent);
+      yield* TestClock.adjust("10 seconds");
+      assert.deepEqual(yield* settledUsage, { ...partial, ...recorded(400, 40) });
+    }).pipe(Effect.provide(layerSession)),
   );
 });

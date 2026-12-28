@@ -72,6 +72,23 @@ stay. A machine running an older T3
 Code can't tell when a problem clears, so there only the timed choices are
 offered and a swipe hides the pill for an hour.
 
+## Let a memory arbiter pause new runs
+
+If another program shares the host's memory between T3 Code and other work, such as local models, it can ask T3 Code to stop starting runs, wait for the active ones to finish, and reopen later. Queued messages and automatic wakes wait, then start when it reopens; immediate starts on an idle thread are refused so callers and Auto routing can pick another machine or retry. The pause survives a restart.
+
+Add these to `service.env`:
+
+```dotenv
+T3CODE_ARBITER_TOKEN_FILE=/run/secrets/t3code-arbiter
+T3CODE_ARBITER_STATUS_URL=http://127.0.0.1:7777/v1/status
+```
+
+- **Token**: The file holds a secret of at least 32 characters that the arbiter also knows. Without one, T3 Code refuses the arbiter's requests. `T3CODE_ARBITER_TOKEN` takes the secret itself, but agents can then read it from their environment.
+- **Status address** (optional): Where T3 Code can see that the arbiter is draining this host before it asks for the pause, so load balancing already picks other machines. Use HTTPS, or HTTP on the same machine. The answer needs `state`, `draining`, `accepting_turns`, and `generation`.
+- **Requests**: The arbiter sends the token as `Authorization: Bearer …`. `POST /api/arbiter/admission/close` pauses and `POST /api/arbiter/admission/open` reopens, both with a body such as `{"generation": 7}`. `GET /api/arbiter/turns` returns how many runs are active. Raise the generation with every change. Repeating a request is safe, and an outdated one gets a 409.
+
+If the arbiter is stuck or gone, choose **Reopen** under **Settings → Environments → Paused machines**. Every waiting run then starts, even if the other work still holds the memory.
+
 ## Troubleshooting
 
 Run `t3 service status` on the host to see the log path and health checks:

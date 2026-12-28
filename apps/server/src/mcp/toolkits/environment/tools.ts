@@ -1,6 +1,8 @@
 import {
   BackgroundActivityProfile,
   BackgroundActivityProfileSelection,
+  EnvironmentRouteDecision,
+  EnvironmentRouteInput,
   EnvironmentTags,
   ExecutionEnvironmentDescriptor,
   HostCapabilities,
@@ -15,7 +17,7 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as HostCapabilitiesService from "../../../environment/HostCapabilities.ts";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
@@ -23,6 +25,7 @@ import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as EnvironmentRouter from "../../../routing/EnvironmentRouterService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -90,6 +93,22 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
+const {
+  weights: _weights,
+  referencedEnvironmentIds: _referencedEnvironmentIds,
+  ...EnvironmentChooseFields
+} = EnvironmentRouteInput.fields;
+const EnvironmentChooseTool = Tool.make("t3_environment_choose", {
+  ...shared,
+  description:
+    "Pick this or a linked environment for new work, by live load, the user's machine preferences and what the work needs. Starts nothing. `projectId` is this environment's. Start the work with `selected`'s `environmentId` and `projectId`; `needsClone`: `t3_project_clone` there first. `selected: null`: `rejections` say why. If it then refuses, choose again with it in `excludeEnvironmentIds`.",
+  parameters: Schema.Struct(EnvironmentChooseFields),
+  success: EnvironmentRouteDecision,
+  dependencies: [...shared.dependencies, EnvironmentRouter.EnvironmentRouter],
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileLinksOff);
 const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update", {
   ...shared,
   description:
@@ -160,6 +179,7 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
 }).annotate(Tool.Destructive, true);
 export const EnvironmentToolkit = Toolkit.make(
   EnvironmentReadTool,
+  EnvironmentChooseTool,
   EnvironmentPreferencesTool,
   McpServersReadTool,
   McpServerUpdateTool,

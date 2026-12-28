@@ -23,6 +23,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
+import * as EnvironmentRouter from "./routing/EnvironmentRouterService.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -132,7 +133,9 @@ import {
   ChatAttachmentId,
   PersistChatAttachmentsError,
   RpcClientId,
+  ArbiterError,
   EnvironmentAuthorizationError,
+  EnvironmentRouteError,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
@@ -293,6 +296,7 @@ import * as HostCapabilities from "./environment/HostCapabilities.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
+import * as ArbiterAdmission from "./arbiter/ArbiterAdmissionService.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
@@ -377,6 +381,11 @@ type EditorDiscovery = Pick<
   ExternalLauncher.ExternalLauncher["Service"],
   "resolveAvailableEditors" | "resolveFileManagerRevealKind"
 >;
+
+const arbiterStoreFailed = (cause: ArbiterAdmission.ArbiterAdmissionStoreError) =>
+  Effect.logError("A client's admission request failed", { cause }).pipe(
+    Effect.andThen(Effect.fail(new ArbiterError({ reason: "storage", message: cause.message }))),
+  );
 
 const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>(
   availableEditors: ReadonlyArray<EditorId>,
@@ -2183,6 +2192,9 @@ export const layerWsRpc = (
       const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
       const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
       const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+      const environmentRouter = yield* EnvironmentRouter.EnvironmentRouter;
+      const arbiter = yield* ArbiterAdmission.ArbiterAdmissionService;
+      const arbiterStatusSource = { statusUrl: config.arbiterStatusUrl };
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
@@ -3650,6 +3662,33 @@ export const layerWsRpc = (
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
         [WS_METHODS.peerLinksNames]: (_input) =>
           peerLinks.names.pipe(Effect.map((links) => ({ links }))),
+        [WS_METHODS.environmentRouteChoose]: (input) =>
+          environmentRouter.choose(input).pipe(
+            Effect.catchTags({
+              EnvironmentRouteProjectNotFoundError: ({ message }) =>
+                Effect.fail(new EnvironmentRouteError({ reason: "project-not-found", message })),
+              EnvironmentRoutingError: (cause) =>
+                Effect.logError("No environment could be chosen for a run", { cause }).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new EnvironmentRouteError({ reason: "unavailable", message: cause.message }),
+                    ),
+                  ),
+                ),
+            }),
+          ),
+        [WS_METHODS.arbiterStatus]: (_input) =>
+          arbiter
+            .status(arbiterStatusSource)
+            .pipe(Effect.catchTags({ ArbiterAdmissionStoreError: arbiterStoreFailed })),
+        [WS_METHODS.arbiterReopen]: (input) =>
+          arbiter.forceReopenBreakGlass(input).pipe(
+            Effect.catchTags({
+              ArbiterRelinquishUnconfirmedError: ({ message }) =>
+                Effect.fail(new ArbiterError({ reason: "unconfirmed", message })),
+              ArbiterAdmissionStoreError: arbiterStoreFailed,
+            }),
+          ),
         [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) => peerLinks.unlink(environmentId),
         [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
@@ -4592,6 +4631,16 @@ export const layerWsRpc = (
                       })),
                     )
                   : Stream.empty;
+              const arbiterAdmissionUpdates =
+                input.arbiterAdmission === true
+                  ? arbiter.streamAdmission(arbiterStatusSource).pipe(
+                      Stream.map((payload) => ({
+                        version: 1 as const,
+                        type: "arbiterAdmissionUpdated" as const,
+                        payload,
+                      })),
+                    )
+                  : Stream.empty;
               const settingsUpdates = settingsChanges.pipe(
                 Stream.map((settings) =>
                   ServerSettings.redactServerSettingsForClient(settings, settingsClient),
@@ -4611,7 +4660,10 @@ export const layerWsRpc = (
                     settingsUpdates,
                     Stream.merge(
                       environmentThemeUpdates,
-                      Stream.merge(usageLimitSourceUpdates, hostPressureUpdates),
+                      Stream.merge(
+                        usageLimitSourceUpdates,
+                        Stream.merge(hostPressureUpdates, arbiterAdmissionUpdates),
+                      ),
                     ),
                   ),
                 ),
@@ -4783,6 +4835,7 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const environmentRouter = yield* EnvironmentRouter.EnvironmentRouter;
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -4902,6 +4955,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
+              Layer.provide(Layer.succeed(EnvironmentRouter.EnvironmentRouter, environmentRouter)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

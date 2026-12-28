@@ -6549,6 +6549,26 @@
       }
     ]
   ],
+  "1205c2c6ef440888": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Chose an environment ", ["count"], " time"],
+        "other": ["Chose an environment ", ["count"], " times"]
+      }
+    ]
+  ],
+  "9fd91a654f3737d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tried to choose an environment ", ["count"], " time"],
+        "other": ["Tried to choose an environment ", ["count"], " times"]
+      }
+    ]
+  ],
   "26cb6119cdefb0ca": [
     [
       "count",
@@ -7453,6 +7473,7 @@
   "84d2e00915e85ac4": "Could not create the environment authorization proof.",
   "bb92b468263bf828": "Could not load the environment authorization key.",
   "10a08bee0ec77b65": "Timed out renewing the environment credential.",
+  "b554ce38015db36b": "The environment rejected the authentication request.",
   "9c707077ee352c90": [
     "This client is not supported by this server. Update your app or use a compatible release to connect to ",
     ["host"],
@@ -7639,7 +7660,6 @@
   "3db2fe8775c0c11c": "The environment session was revoked.",
   "6a7eefcdebd51956": "The environment credential is invalid.",
   "0a923bdf389555ac": "The environment credential does not grant the required access.",
-  "b554ce38015db36b": "The environment rejected the authentication request.",
   "db50d2b507e02eee": "The environment endpoint could not be found.",
   "4ae4eca99dafb0dc": "This device is waiting for approval on the host.",
   "c168c9fffdde7ad8": "The environment could not authorize the connection.",
@@ -7665,13 +7685,13 @@
     ["host"],
     ", a different machine. Add it as its own environment instead."
   ],
+  "515cd49a93147b17": "This device could not sign the pairing request.",
   "a00650204a67f954": "Only an address T3 Connect found can be paired directly.",
   "3706b4712aa54731": "Connect to this environment before pairing directly.",
   "4d46008614db6682": "Connect to this environment through T3 Connect before pairing directly.",
   "19ec7f443ee94399": "Update T3 Code on this environment to pair directly.",
   "2f27f3ecb9bf8c15": ["The environment could not issue a pairing code: ", ["cause"]],
   "fdf05ae83a79abfe": "This environment is no longer saved.",
-  "515cd49a93147b17": "This device could not sign the pairing request.",
   "392aee0f679754d8": "You signed out of T3 Connect while pairing.",
   "9e0bfb0117e752dd": "The environment URL is invalid.",
   "78b74c9039fcde9a": "Only saved bearer environments can be edited.",
@@ -10049,6 +10069,20 @@
       }
     ]
   ],
+  "c615f8a09a7905c4": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Chose an environment for new work",
+        "declined": "Declined to choose an environment for new work",
+        "failed": "Failed to choose an environment for new work",
+        "inProgress": "Choosing an environment for new work",
+        "other": "Choosing an environment for new work",
+        "stopped": "Stopped choosing an environment for new work"
+      }
+    ]
+  ],
   "30b0370337d33f46": [
     [
       "status",
@@ -10569,6 +10603,7 @@
   "289a225a6b746ff3": "Close a preview tab",
   "71eba0368e8e3de1": "Read environment preferences",
   "4feb18d51be76d7b": "List linked environments",
+  "58496be423945964": "Choose an environment for new work",
   "5c45e4a749201072": "Ask to link an environment",
   "a8522353343a1b62": "Forget a linked environment",
   "4dd1e2dd1d52ded5": "Update environment preferences",

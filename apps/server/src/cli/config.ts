@@ -1,5 +1,9 @@
 import * as NetService from "@t3tools/shared/Net";
-import { isWildcardHost, normalizeHostname } from "@t3tools/shared/hostClassification";
+import {
+  isLocalLoopbackHost,
+  isWildcardHost,
+  normalizeHostname,
+} from "@t3tools/shared/hostClassification";
 import {
   OtlpHeadersFromString,
   OtlpProtocol,
@@ -175,6 +179,62 @@ const EnvServerConfig = Config.all({
     Config.map(Option.getOrUndefined),
   ),
   lan: Config.Boolean("T3CODE_LAN").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  arbiterToken: Config.Redacted("T3CODE_ARBITER_TOKEN").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  arbiterTokenFile: Config.String("T3CODE_ARBITER_TOKEN_FILE").pipe(Config.withDefault("")),
+  arbiterStatusUrl: Config.String("T3CODE_ARBITER_STATUS_URL").pipe(
+    Config.withDefault(""),
+    Config.mapEffect((value) => {
+      const address = value.trim();
+      if (address === "") return Effect.undefined;
+      const url = URL.canParse(address) ? new URL(address) : undefined;
+      return url !== undefined &&
+        (url.protocol === "https:" ||
+          (url.protocol === "http:" && isLocalLoopbackHost(url.hostname))) &&
+        url.username === "" &&
+        url.password === ""
+        ? Effect.succeed(url.href)
+        : Effect.fail(
+            new Config.ConfigError(
+              new Schema.SchemaError(
+                new SchemaIssue.InvalidValue({
+                  message:
+                    "T3CODE_ARBITER_STATUS_URL must be an https URL, or an http one on this machine, without a login.",
+                }),
+              ),
+            ),
+          );
+    }),
+  ),
+});
+
+/** Without a usable token the arbiter's routes refuse every request, but the server still starts. */
+const resolveArbiterToken = Effect.fn("config.resolveArbiterToken")(function* (
+  env: Config.Success<typeof EnvServerConfig>,
+) {
+  const inline = env.arbiterToken === undefined ? "" : Redacted.value(env.arbiterToken).trim();
+  const file = env.arbiterTokenFile.trim();
+  const token =
+    inline !== "" || file === ""
+      ? inline
+      : yield* FileSystem.FileSystem.pipe(
+          Effect.flatMap((fs) => fs.readFileString(file)),
+          Effect.map((content) => content.trim()),
+          Effect.catch((cause) =>
+            Effect.logWarning(
+              "The file T3CODE_ARBITER_TOKEN_FILE names could not be read, so the host arbiter cannot pause work here",
+              { cause },
+            ).pipe(Effect.as("")),
+          ),
+        );
+  if (token !== "" && token.length < ServerConfig.MIN_ARBITER_TOKEN_CHARACTERS) {
+    yield* Effect.logWarning(
+      `The host arbiter's token is shorter than ${ServerConfig.MIN_ARBITER_TOKEN_CHARACTERS} characters, so every request with it is refused`,
+    );
+  }
+  return token === "" ? undefined : Redacted.make(token);
 });
 
 const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
@@ -479,6 +539,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   const logLevel = Option.getOrElse(cliLogLevel, () => env.logLevel);
 
   const otel = yield* OtelEnvironment.load;
+  const arbiterToken = yield* resolveArbiterToken(env);
 
   const signalExport: SignalExport = {
     protocol: env.otlpProtocol,
@@ -561,6 +622,8 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     logWebSocketEvents,
     tailscaleServeEnabled,
     tailscaleServePort,
+    ...(arbiterToken === undefined ? {} : { arbiterToken }),
+    ...(env.arbiterStatusUrl === undefined ? {} : { arbiterStatusUrl: env.arbiterStatusUrl }),
   };
 
   return config;

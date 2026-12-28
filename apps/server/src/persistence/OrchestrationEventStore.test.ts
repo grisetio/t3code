@@ -1,11 +1,13 @@
 import {
   EventId,
+  MessageId,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2StoredEvent,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -18,12 +20,111 @@ import { PersistenceDecodeError } from "./Errors.ts";
 import { toShellApplicationEvent } from "../orchestration-v2/ShellStream.ts";
 import * as OrchestrationEventStore from "./OrchestrationEventStore.ts";
 import * as SqlitePersistence from "./Sqlite.ts";
+import { traceSqlRouting } from "./testkit/SqliteRouting.ts";
 const isPersistenceDecodeError = Schema.is(PersistenceDecodeError);
 
 const layerTest = OrchestrationEventStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );
 const layer = it.layer(layerTest);
+
+const itemFields = (threadId: ThreadId, id: string, now: DateTime.Utc) => ({
+  id: TurnItemId.make(id),
+  threadId,
+  runId: null,
+  nodeId: null,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "running" as const,
+  title: null,
+  startedAt: now,
+  completedAt: null,
+  updatedAt: now,
+});
+
+const toolOutput = (threadId: ThreadId, id: string, output: unknown, now: DateTime.Utc) =>
+  ({
+    id: EventId.make(`event:${id}`),
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      ...itemFields(threadId, `tool:${id}`, now),
+      type: "dynamic_tool",
+      toolName: "read",
+      input: {},
+      output,
+    },
+  }) satisfies OrchestrationV2DomainEvent;
+
+/** One delta of a streamed reply: its message, its transcript item, and its reasoning. */
+const replySnapshot = (
+  threadId: ThreadId,
+  revision: number,
+  now: DateTime.Utc,
+  streaming = true,
+) => {
+  const messageId = MessageId.make(`message:${threadId}`);
+  const text = "word ".repeat(revision + 1);
+  return [
+    {
+      id: EventId.make(`${threadId}:message:${revision}`),
+      type: "message.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        createdBy: "agent",
+        creationSource: "server",
+        id: messageId,
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "assistant",
+        text,
+        attachments: [],
+        streaming,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    {
+      id: EventId.make(`${threadId}:item:${revision}`),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        ...itemFields(threadId, `item:${threadId}`, now),
+        type: "assistant_message",
+        messageId,
+        text,
+        streaming,
+      },
+    },
+    {
+      id: EventId.make(`${threadId}:reasoning:${revision}`),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        ...itemFields(threadId, `reasoning:${threadId}`, now),
+        type: "reasoning",
+        text,
+        streaming,
+      },
+    },
+  ] satisfies ReadonlyArray<OrchestrationV2DomainEvent>;
+};
+
+const storedEventIds = (threadId: ThreadId) =>
+  Effect.flatMap(
+    SqlClient.SqlClient,
+    (sql) => sql<{ readonly event_id: string }>`
+      SELECT event_id FROM orchestration_events WHERE stream_id = ${threadId} ORDER BY sequence
+    `,
+  ).pipe(Effect.map((rows) => rows.map((row) => row.event_id)));
 
 layer("OrchestrationEventStore", (it) => {
   it.effect("retains only shell metadata from oversized replay and live application events", () =>
@@ -281,6 +382,264 @@ layer("OrchestrationEventStore", (it) => {
       assert.deepEqual(applicationEvents, [...appended]);
     }),
   );
+  it.effect("stores a large tool output once, compressed, and replays it exactly", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const afterSequence = yield* store.latestApplicationSequence;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:tool-output");
+      const large = [{ type: "text", text: "line é 🦊 \ud800 \u0000\n".repeat(4_000) }, null, 1.5];
+      // A JSON string adds two quotes, so these sit exactly on the threshold and one byte past it.
+      const atThreshold = "x".repeat(16 * 1024 - 2);
+      const events = [
+        toolOutput(threadId, "first", large, now),
+        toolOutput(threadId, "same-output", large, now),
+        toolOutput(threadId, "at-threshold", atThreshold, now),
+        toolOutput(threadId, "past-threshold", `${atThreshold}x`, now),
+        toolOutput(threadId, "null-output", null, now),
+      ];
+      const appended = yield* store.appendAgentEvents({ events });
+
+      const rows = yield* sql<{
+        readonly offloaded: number;
+        readonly inline_type: string | null;
+        readonly raw_bytes: number | null;
+        readonly zstd_bytes: number | null;
+      }>`
+        SELECT output_blob_sha256 IS NOT NULL AS offloaded,
+          json_type(payload_json, '$.output') AS inline_type,
+          raw_bytes, length(zstd_blob) AS zstd_bytes
+        FROM orchestration_events
+        LEFT JOIN orchestration_v2_content_blobs ON sha256 = output_blob_sha256
+        WHERE stream_id = ${threadId} ORDER BY sequence
+      `;
+      assert.deepEqual(
+        rows.map((row) => [row.offloaded, row.inline_type]),
+        [
+          [1, null],
+          [1, null],
+          [0, "text"],
+          [1, null],
+          [0, "null"],
+        ],
+      );
+      const largeBytes = Buffer.byteLength(JSON.stringify(large));
+      assert.equal(rows[0]?.raw_bytes, largeBytes);
+      assert.isBelow(rows[0]?.zstd_bytes ?? Infinity, largeBytes);
+      const blobs = yield* sql`SELECT sha256 FROM orchestration_v2_content_blobs`;
+      assert.lengthOf(blobs, 2);
+
+      const replayed = yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect);
+      assert.deepEqual(replayed, appended);
+      const applicationEvents = yield* store
+        .readApplicationEvents({ afterSequence, throughSequence: appended.at(-1)!.sequence })
+        .pipe(Stream.runCollect);
+      assert.deepEqual(applicationEvents, [...appended]);
+
+      // An event from before blobs existed keeps its large output inline.
+      yield* sql`
+        UPDATE orchestration_events
+        SET output_blob_sha256 = NULL,
+          payload_json = json_set(payload_json, '$.output', json(${JSON.stringify(large)}))
+        WHERE event_id = 'event:same-output'
+      `;
+      assert.deepEqual(
+        yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect),
+        replayed,
+      );
+
+      // Replay limits must see what is sent, not what is stored.
+      const throughSequence = yield* store.latestApplicationSequence;
+      const sentBytes = largeBytes * 2 + 16 * 1024 * 2;
+      const threadStats = yield* store.getAgentReplayStats({
+        threadId,
+        afterSequence,
+        throughSequence,
+        maxEvents: events.length,
+      });
+      const applicationStats = yield* store.getReplayStats({ afterSequence, throughSequence });
+      assert.isAtLeast(threadStats.rawPayloadBytes, sentBytes);
+      assert.isAtLeast(applicationStats.rawPayloadBytes, sentBytes);
+    }),
+  );
+
+  it.effect.each([
+    ["missing", "DELETE FROM orchestration_v2_content_blobs"],
+    ["corrupt", "UPDATE orchestration_v2_content_blobs SET zstd_blob = x'00'"],
+    [
+      "mismatched",
+      `UPDATE orchestration_v2_content_blobs SET zstd_blob = (
+        SELECT zstd_blob FROM orchestration_v2_content_blobs AS other
+        WHERE other.sha256 <> orchestration_v2_content_blobs.sha256 LIMIT 1
+      )`,
+    ],
+  ] as const)("fails a replay whose tool output blob is %s", ([reason, damage]) =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make(`thread:tool-output-${reason}`);
+      yield* store.appendAgentEvents({
+        events: ["a", "b"].map((letter) =>
+          toolOutput(threadId, `${reason}:${letter}`, letter.repeat(20_000), now),
+        ),
+      });
+      yield* sql.unsafe(damage);
+      const error = yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect, Effect.flip);
+      assert.isTrue(isPersistenceDecodeError(error));
+      assert.include(error.message, `ToolOutputBlob(${reason})`);
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
+  it.effect("keeps only the first and last snapshot of a streamed reply", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:streamed-reply");
+      const start = yield* store.latestApplicationSequence;
+      const { queries, trace } = traceSqlRouting();
+      const append = Effect.fnUntraced(function* (
+        events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      ) {
+        const stored = yield* trace(store.appendAgentEvents({ events }));
+        // The stream's head never steps back, not even while snapshots are replaced.
+        assert.equal(yield* store.latestAgentSequence(threadId), stored.at(-1)!.sequence);
+        return stored;
+      });
+      const all: Array<OrchestrationV2StoredEvent> = [];
+      for (let revision = 0; revision < 10; revision++) {
+        all.push(...(yield* append(replySnapshot(threadId, revision, now))));
+        // Work reported mid-reply, whose place between the snapshots must survive.
+        if (revision === 4) {
+          all.push(...(yield* append([toolOutput(threadId, "mid-reply", "done", now)])));
+        }
+      }
+      all.push(...(yield* append(replySnapshot(threadId, 10, now, false))));
+
+      const versions = yield* sql<{ readonly stream_version: number }>`
+        SELECT stream_version FROM orchestration_events WHERE stream_id = ${threadId}
+        ORDER BY sequence
+      `;
+      assert.deepEqual(yield* storedEventIds(threadId), [
+        `${threadId}:message:0`,
+        `${threadId}:item:0`,
+        `${threadId}:reasoning:0`,
+        "event:mid-reply",
+        `${threadId}:message:10`,
+        `${threadId}:item:10`,
+        `${threadId}:reasoning:10`,
+      ]);
+      assert.equal(versions.at(-1)?.stream_version, all.length - 1);
+
+      // Whatever a client had already applied, resuming ends in the state and order of a client
+      // that saw every snapshot.
+      const applied = (events: Iterable<OrchestrationV2StoredEvent>) => {
+        const state = new Map<string, unknown>();
+        for (const { event } of events) {
+          if (event.type !== "message.updated" && event.type !== "turn-item.updated") continue;
+          state.set(`${event.type}:${event.payload.id}`, event.payload);
+        }
+        return [...state];
+      };
+      for (let cursor = start; cursor <= all.at(-1)!.sequence; cursor++) {
+        const rest = yield* store
+          .readAgentEvents({ threadId, afterSequence: cursor })
+          .pipe(Stream.runCollect);
+        const seen = all.filter((stored) => stored.sequence <= cursor);
+        assert.deepEqual(applied([...seen, ...rest]), applied(all), `resumed after ${cursor}`);
+      }
+
+      const replace = queries.find(({ query }) =>
+        query.includes("DELETE FROM orchestration_events AS superseded"),
+      );
+      assert.isDefined(replace);
+      const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+        `EXPLAIN QUERY PLAN ${replace.query}`,
+      )).map((row) => row.detail);
+      assert.isTrue(
+        plan.some((detail) =>
+          /SEARCH caused .*idx_orchestration_events_causation_event_id/.test(detail),
+        ),
+        plan.join("\n"),
+      );
+      assert.isFalse(
+        plan.some((detail) => detail.includes("SCAN")),
+        plan.join("\n"),
+      );
+    }),
+  );
+
+  it.effect("keeps a snapshot that another event names as its cause", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:causing-snapshot");
+      const append = (revision: number) =>
+        store.appendAgentEvents({ events: replySnapshot(threadId, revision, now).slice(0, 1) });
+      yield* append(0);
+      yield* append(1);
+      yield* store.appendAgentEvents({ events: [toolOutput(threadId, "caused", "done", now)] });
+      yield* sql`
+        UPDATE orchestration_events SET causation_event_id = ${`${threadId}:message:1`}
+        WHERE event_id = 'event:caused'
+      `;
+      yield* append(2);
+      yield* append(3);
+      assert.deepEqual(yield* storedEventIds(threadId), [
+        `${threadId}:message:0`,
+        `${threadId}:message:1`,
+        "event:caused",
+        `${threadId}:message:2`,
+        `${threadId}:message:3`,
+      ]);
+    }),
+  );
+
+  it.effect("a rolled-back snapshot never costs a committed one", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const append = (threadId: ThreadId, revision: number) =>
+        store.appendAgentEvents({ events: replySnapshot(threadId, revision, now).slice(0, 1) });
+      const rollBack = <E>(effect: Effect.Effect<unknown, E>) =>
+        sql.withTransaction(Effect.andThen(effect, Effect.fail("rollback"))).pipe(Effect.flip);
+
+      // SQLite hands the rolled-back sequences out again, so both hints now name the new rows.
+      const started = ThreadId.make("thread:rollback-first");
+      yield* rollBack(Effect.andThen(append(started, 0), append(started, 1)));
+      yield* append(started, 2);
+      yield* append(started, 3);
+      assert.deepEqual(yield* storedEventIds(started), [
+        `${started}:message:2`,
+        `${started}:message:3`,
+      ]);
+
+      const replaced = ThreadId.make("thread:rollback-anchor-taken");
+      yield* rollBack(append(replaced, 0));
+      yield* store.appendAgentEvents({ events: [toolOutput(replaced, "taken", "done", now)] });
+      yield* append(replaced, 1);
+      yield* append(replaced, 2);
+      yield* append(replaced, 3);
+      assert.include(yield* storedEventIds(replaced), `${replaced}:message:1`);
+
+      const streaming = ThreadId.make("thread:rollback-later");
+      yield* append(streaming, 0);
+      yield* append(streaming, 1);
+      yield* rollBack(append(streaming, 2));
+      yield* append(streaming, 3);
+      assert.include(yield* storedEventIds(streaming), `${streaming}:message:3`);
+      yield* append(streaming, 4);
+      yield* append(streaming, 5);
+      const kept = yield* storedEventIds(streaming);
+      assert.equal(kept[0], `${streaming}:message:0`);
+      assert.equal(kept.at(-1), `${streaming}:message:5`);
+    }),
+  );
+
   it.effect("measures only a bounded thread replay before decoding its payloads", () =>
     Effect.gen(function* () {
       const store = yield* OrchestrationEventStore.OrchestrationEventStore;

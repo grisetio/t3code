@@ -1476,11 +1476,24 @@ export const ServerSettings = Schema.Struct({
   ),
 
   worktreesDirectory: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  /** macOS only, Labs beta: clone new worktrees from a cached checkout instead of writing every file. */
+  /** Labs beta, macOS and Linux on Btrfs or XFS: clone new worktrees from a cached checkout instead of writing every file. */
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
   previousWorktreesDirectories: Schema.Array(TrimmedString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /**
+   * The Git server this environment exchanges moved work through, as `https://host/base`. Secret
+   * like its token, so no client reads the address of an internal server back. The saved token is
+   * dropped whenever an address is entered, even the same one, so send both together.
+   */
+  handoffGitMirrorUrl: TrimmedString.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+    secretSetting,
+  ),
+  handoffGitMirrorToken: TrimmedString.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+    secretSetting,
   ),
   responseStreamingMode: ResponseStreamingMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("paragraph" as const)),
@@ -1653,6 +1666,8 @@ export const ServerSettings = Schema.Struct({
   /** Empty uses the machine's name. */
   environmentName: EnvironmentName.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   environmentTags: StoredEnvironmentTags.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  /** What automatic routing here weighs each environment by, unless a request brings its own. */
+  loadBalancingWeights: LoadBalancingWeights.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Null inherits t3.json, then local; omit it on the wire for older clients requiring a literal. */
   defaultThreadEnvMode: OmittedWhenNull(ThreadEnvMode),
   newWorktreesStartFromOrigin: Schema.Boolean.pipe(
@@ -2245,6 +2260,8 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   worktreesDirectory: Schema.optionalKey(TrimmedString),
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
+  handoffGitMirrorUrl: Schema.optionalKey(TrimmedString),
+  handoffGitMirrorToken: Schema.optionalKey(TrimmedString),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
@@ -2340,6 +2357,8 @@ export const ServerSettingsPatch = Schema.Struct({
   environmentName: Schema.optionalKey(EnvironmentName),
   /** Replaces the whole list. */
   environmentTags: Schema.optionalKey(EnvironmentTags),
+  /** Merged by environment id. */
+  loadBalancingWeights: Schema.optionalKey(LoadBalancingWeights),
   defaultThreadEnvMode: Schema.optionalKey(Schema.NullOr(ThreadEnvMode)),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: Schema.optionalKey(Schema.NullOr(WorktreeSubmodules)),

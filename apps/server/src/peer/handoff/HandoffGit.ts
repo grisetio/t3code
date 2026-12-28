@@ -1,36 +1,58 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Effect's Digest takes a whole file at once; a bundle is hashed as it is read.
+import * as NodeCrypto from "node:crypto";
 import {
   DelegatedCheckoutPackMetadata,
   type DelegatedCheckoutSyncMode,
+  HandoffMirrorBundleRef,
+  MAX_DIRECT_HANDOFF_BUNDLE_BYTES,
   MAX_HANDOFF_SUBAGENT_BRANCHES,
+  type OrchestrationV2DelegatedFrom,
+  type RepositoryIdentity,
   T3_PROJECT_FILE_NAME,
   VcsProcessTimeoutError,
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
 import { isSafeAutoCloneUrl, withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
-import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Hex from "effect/encoding/Hex";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
+import type { HandoffGitMirror } from "../../config.ts";
 import { branchNameFromHeadRef } from "../../vcs/gitRefs.ts";
 import type * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import { removeLinkedWorktree } from "../../vcs/worktreeRemoval.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
 
-/** A bundle larger than one upload can carry is refused; push the branch first. */
+/** What an upload carries on any route and to any peer, so the most a pack holds unless told more. */
 export const MAX_HANDOFF_BUNDLE_BYTES = 50 * 1024 * 1024;
+/** The mirror refuses a push whose pack is over 256 MiB, and the pack is a little more than the bundle. */
+export const MAX_MIRROR_BUNDLE_BYTES = 240 * 1024 * 1024;
+
+const MIRROR_REMOTE = "t3-handoff-mirror";
+const MIRROR_BUNDLE_PATH = "bundle.git";
+const MIRROR_REQUEST_TIMEOUT_MS = 15_000;
+/** A transfer that stalls ends well before this, by `http.lowSpeedTime`. */
+const MIRROR_TRANSFER_TIMEOUT_MS = 30 * 60_000;
+/** How a mirror that did not answer is tried again; tests need not wait. */
+export const MirrorRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>(
+  "t3/peer/handoff/HandoffGit/MirrorRetrySchedule",
+  { defaultValue: () => Schedule.exponential(Duration.seconds(1)) },
+);
 
 const SUBMODULE_CHECKOUT_TIMEOUT_MS = 120_000;
 const MAX_SUBMODULE_DEPTH = 16;
@@ -99,13 +121,59 @@ export class HandoffNotARepositoryError extends Schema.TaggedError<HandoffNotARe
   }
 }
 
-/** The unpushed work is more than one upload carries. */
+/** The unpushed work is more than the way to the other machine carries. */
 export class HandoffTooLargeError extends Schema.TaggedError<HandoffTooLargeError>()(
   "HandoffTooLargeError",
-  { bundleBytes: Schema.Number },
+  { bundleBytes: Schema.Number, maxBundleBytes: Schema.Number },
 ) {
   override get message(): string {
-    return `The unpushed work is ${Math.ceil(this.bundleBytes / 1024 / 1024)} MiB, over the ${MAX_HANDOFF_BUNDLE_BYTES / 1024 / 1024} MiB a handoff carries. Push the branch, then hand off again.`;
+    return `The unpushed work is ${Math.ceil(this.bundleBytes / 1024 / 1024)} MiB, over the ${this.maxBundleBytes / 1024 / 1024} MiB a handoff to that machine carries. Push the branch, then hand off again.`;
+  }
+}
+
+/**
+ * The Git mirror could not carry a bundle. Git's own output names the mirror's address, so it is
+ * read for the reason and then dropped.
+ */
+export class HandoffMirrorError extends Schema.TaggedError<HandoffMirrorError>()(
+  "HandoffMirrorError",
+  {
+    step: Schema.String,
+    repoSlug: Schema.String,
+    reason: Schema.Literals([
+      "unauthorized",
+      "not-found",
+      "too-large",
+      "rejected",
+      "untrusted",
+      "missing",
+      "mismatch",
+      "timed-out",
+      "unavailable",
+    ]),
+  },
+) {
+  override get message(): string {
+    switch (this.reason) {
+      case "unauthorized":
+        return `The handoff Git mirror refused this machine's token for ${this.repoSlug}. The token needs read and write access.`;
+      case "not-found":
+        return `The handoff Git mirror has no repository named ${this.repoSlug}.`;
+      case "too-large":
+        return "The handoff Git mirror refused the work as too large. Push the branch, then hand off again.";
+      case "rejected":
+        return `The handoff Git mirror refused to change the handoff's ref in ${this.repoSlug}.`;
+      case "untrusted":
+        return "This machine does not trust the handoff Git mirror's TLS certificate.";
+      case "missing":
+        return `The handoff Git mirror here does not hold this work in ${this.repoSlug}. Check that both machines use the same mirror, then hand off again.`;
+      case "mismatch":
+        return "The work on the handoff Git mirror is not what the other machine sent. Hand off again.";
+      case "timed-out":
+        return "The handoff Git mirror took too long. Check that it is running, then hand off again.";
+      case "unavailable":
+        return "The handoff Git mirror did not answer. Check that it is running and reachable, then hand off again.";
+    }
   }
 }
 
@@ -159,6 +227,7 @@ export class HandoffGitStepError extends Schema.TaggedError<HandoffGitStepError>
 export type HandoffGitError =
   | HandoffNotARepositoryError
   | HandoffTooLargeError
+  | HandoffMirrorError
   | HandoffMissingBaseError
   | HandoffBranchCheckedOutError
   | HandoffBranchDivergedError
@@ -176,10 +245,14 @@ export class HandoffGit extends Context.Service<
       readonly cwd: string;
       readonly mode: DelegatedCheckoutSyncMode;
       readonly outDir: string;
+      readonly maxBundleBytes?: number;
     }) => Effect.Effect<
       {
         readonly bundlePath: string;
-        readonly checkout: Omit<DelegatedCheckoutPackMetadata, "bundleAttachmentId">;
+        readonly checkout: Omit<
+          DelegatedCheckoutPackMetadata,
+          "bundleAttachmentId" | "mirrorBundle"
+        >;
       },
       HandoffGitError
     >;
@@ -223,7 +296,33 @@ export class HandoffGit extends Context.Service<
       readonly trackedFolders?: ReadonlyArray<{ readonly path: string; readonly name: string }>;
       /** A new subagent checkout, or a branch carried by a previous move. */
       readonly extras?: ReadonlyArray<Pick<HandoffExtra, "branch" | "cwd">>;
+      /** What the way to the other machine carries. Extras that do not fit are left behind. */
+      readonly maxBundleBytes?: number;
     }) => Effect.Effect<HandoffPackage, HandoffGitError>;
+    /** Whether the mirror serves this repository to this machine's token. */
+    readonly mirrorServes: (
+      mirror: HandoffGitMirror,
+      repoSlug: string,
+    ) => Effect.Effect<boolean, HandoffGitError>;
+    /** Puts a bundle on the mirror under `ref`, replacing what an earlier attempt left there. */
+    readonly sendToMirror: (input: {
+      readonly mirror: HandoffGitMirror;
+      readonly bundle: HandoffMirrorBundleRef;
+      readonly bundlePath: string;
+    }) => Effect.Effect<{ readonly sha256: string; readonly sizeBytes: number }, HandoffGitError>;
+    /** Writes the bundle under `ref` into `outDir` and returns its path once its size and hash match. */
+    readonly fetchFromMirror: (input: {
+      readonly mirror: HandoffGitMirror;
+      readonly bundle: HandoffMirrorBundleRef;
+      readonly sha256: string;
+      readonly sizeBytes: number;
+      readonly outDir: string;
+    }) => Effect.Effect<string, HandoffGitError>;
+    /** Removes exactly `ref` from the mirror. One already gone is no failure. */
+    readonly deleteFromMirror: (input: {
+      readonly mirror: HandoffGitMirror;
+      readonly bundle: HandoffMirrorBundleRef;
+    }) => Effect.Effect<void, HandoffGitError>;
     /**
      * Applies a package in `repoRoot`: a new worktree at `worktreePath` on its
      * branch, with the working tree as it was. Nothing is left behind on failure.
@@ -255,6 +354,66 @@ export class HandoffGit extends Context.Service<
 export const delegatedWorktreeName = (id: string) => `delegated-${id}`;
 
 const isCheckout = Schema.is(DelegatedCheckoutPackMetadata);
+const isRepoSlug = Schema.is(HandoffMirrorBundleRef.fields.repoSlug);
+
+/** The name the mirror serves a repository under, or undefined when it cannot have one. */
+export const mirrorRepoSlug = (repositoryKey: string) =>
+  repositoryKey.split("/").slice(-1).find(isRepoSlug);
+
+/** The one ref a thread's move uses, so both machines derive it instead of trusting the other. */
+export const threadMirrorRef = (handoffId: string) => `refs/handoff/thread/${handoffId}/bundle`;
+
+/**
+ * The one ref a delegated checkout uses. It is named by its content, not by the launch's request
+ * id: that id is rewritten on the way there. Each pack writes a fresh id into its bundle, so two
+ * launches never share a ref, even from one commit.
+ */
+export const delegatedMirrorRef = (
+  from: Pick<OrchestrationV2DelegatedFrom, "environmentId" | "threadId">,
+  bundleSha256: string,
+) =>
+  `refs/handoff/delegated/${NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([from.environmentId, from.threadId, bundleSha256]))
+    .digest("hex")
+    .slice(0, 32)}/bundle`;
+
+/**
+ * Whether a bundle another machine names is this operation's, in a repository this checkout is of.
+ * A fork's two machines may name it by either of its repositories.
+ */
+export const isMirrorBundleOf = (
+  bundle: HandoffMirrorBundleRef,
+  identity: RepositoryIdentity | null,
+  ref: string,
+) =>
+  bundle.ref === ref &&
+  identity !== null &&
+  [identity.canonicalKey, identity.origin?.canonicalKey].some(
+    (key) => key !== undefined && mirrorRepoSlug(key) === bundle.repoSlug,
+  );
+
+/** Git reports an HTTP refusal only in its message. */
+const mirrorFailureReason = (stderr: string): HandoffMirrorError["reason"] => {
+  if (
+    /\b(?:returned error:|HTTP) 40[13]\b|could not read (?:Username|Password)|Authentication failed/.test(
+      stderr,
+    )
+  )
+    return "unauthorized";
+  if (/\breturned error: 404\b|\brepository '[^']*' not found/.test(stderr)) return "not-found";
+  if (/\b(?:returned error:|HTTP) 413\b|pack exceeds maximum allowed size/.test(stderr))
+    return "too-large";
+  if (
+    /\bSSL certificate problem|certificate verification failed|certificate subject name/.test(
+      stderr,
+    )
+  )
+    return "untrusted";
+  if (/couldn't find remote ref/.test(stderr)) return "missing";
+  if (/\[remote rejected\]/.test(stderr)) return "rejected";
+  return "unavailable";
+};
+
 const IDENTITY = {
   GIT_AUTHOR_NAME: "T3 Code",
   GIT_AUTHOR_EMAIL: "t3code@users.noreply.github.com",
@@ -417,6 +576,15 @@ const handoffRef = (handoffId: string, name: string) => `refs/t3code/handoff/${h
  */
 const NO_HOOKS_ARGS = ["-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false"];
 
+/** A bundle is compressed already, and large enough to be streamed instead of held in memory. */
+const MIRROR_STORAGE_CONFIG: ReadonlyArray<readonly [string, string]> = [
+  ["core.compression", "0"],
+  ["core.bigFileThreshold", "1m"],
+  ["fetch.unpackLimit", "1"],
+  ["core.autocrlf", "false"],
+  ["core.attributesFile", "/dev/null"],
+];
+
 const SUBMODULE_PROBE_BRANCH = "t3-handoff-init";
 
 /** Git 2.55+ event-level switches that shut off hooks even from unseen conditional includes. */
@@ -431,7 +599,7 @@ const HOOK_EVENT_DISABLES: ReadonlyArray<readonly [string, string]> = [
 const make = Effect.gen(function* () {
   const processes = yield* VcsProcess.VcsProcess;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const digest = yield* Digest.Digest;
+  const mirrorRetrySchedule = yield* MirrorRetrySchedule;
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -446,6 +614,7 @@ const make = Effect.gen(function* () {
     args: ReadonlyArray<string>,
     options: {
       readonly env?: NodeJS.ProcessEnv;
+      readonly stdin?: string;
       readonly allowNonZeroExit?: boolean;
       readonly onStdoutChunk?: (chunk: Uint8Array) => void;
       readonly timeoutMs?: number;
@@ -460,6 +629,7 @@ const make = Effect.gen(function* () {
         args,
         timeoutMs: options.timeoutMs ?? 120_000,
         ...(options.env === undefined ? {} : { env: options.env }),
+        ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
         ...(options.onStdoutChunk === undefined ? {} : { onStdoutChunk: options.onStdoutChunk }),
         ...(options.outputMode === undefined ? {} : { outputMode: options.outputMode }),
         ...(options.allowNonZeroExit === undefined
@@ -1555,7 +1725,8 @@ const make = Effect.gen(function* () {
     let extras = asked;
     let bundleBytes = yield* bundle(extras);
     // The thread's own work moves even when the subagents' work does not fit beside it.
-    if (bundleBytes > MAX_HANDOFF_BUNDLE_BYTES && extras.some((extra) => extra.commit !== null)) {
+    const maxBundleBytes = input.maxBundleBytes ?? MAX_HANDOFF_BUNDLE_BYTES;
+    if (bundleBytes > maxBundleBytes && extras.some((extra) => extra.commit !== null)) {
       extras = extras.map((extra) =>
         extra.commit === null
           ? extra
@@ -1569,9 +1740,9 @@ const make = Effect.gen(function* () {
       );
       bundleBytes = yield* bundle(extras);
     }
-    if (bundleBytes > MAX_HANDOFF_BUNDLE_BYTES) {
+    if (bundleBytes > maxBundleBytes) {
       yield* fileSystem.remove(bundlePath, { force: true }).pipe(Effect.ignore);
-      return yield* new HandoffTooLargeError({ bundleBytes });
+      return yield* new HandoffTooLargeError({ bundleBytes, maxBundleBytes });
     }
     return {
       bundlePath,
@@ -2008,16 +2179,226 @@ const make = Effect.gen(function* () {
     const size = yield* fileSystem
       .stat(bundlePath)
       .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "stat", cause })));
-    if (size.type !== "File" || Number(size.size) > MAX_HANDOFF_BUNDLE_BYTES)
-      return yield* new HandoffTooLargeError({ bundleBytes: Number(size.size) });
-    const data = yield* fileSystem
-      .readFile(bundlePath)
-      .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "read bundle", cause })));
-    return {
-      bundleSha256: Hex.encode(yield* digest.digest(Digest.sha256, data).pipe(Effect.orDie)),
-      bundleByteSize: data.byteLength,
-    };
+    if (size.type !== "File" || Number(size.size) > MAX_DIRECT_HANDOFF_BUNDLE_BYTES)
+      return yield* new HandoffTooLargeError({
+        bundleBytes: Number(size.size),
+        maxBundleBytes: MAX_DIRECT_HANDOFF_BUNDLE_BYTES,
+      });
+    const hash = NodeCrypto.createHash("sha256");
+    let bundleByteSize = 0;
+    yield* fileSystem.stream(bundlePath, { chunkSize: 1024 * 1024 }).pipe(
+      Stream.runForEach((chunk) =>
+        Effect.sync(() => {
+          hash.update(chunk);
+          bundleByteSize += chunk.byteLength;
+        }),
+      ),
+      Effect.mapError((cause) => new HandoffGitStepError({ step: "read bundle", cause })),
+    );
+    return { bundleSha256: hash.digest("hex"), bundleByteSize };
   });
+
+  /**
+   * One command against the mirror. Its address and token go only through Git's environment, and
+   * the token only to this one repository: the server refuses a request with two logins, so any
+   * header configured here for the same address is cleared first.
+   */
+  const mirrorGit = (
+    { url, token }: HandoffGitMirror,
+    repoSlug: string,
+    cwd: string,
+    args: ReadonlyArray<string>,
+    options: { readonly gitDir?: string; readonly timeoutMs?: number } = {},
+  ) => {
+    const repositoryUrl = `${url}/${repoSlug}.git`;
+    const header = `http.${repositoryUrl}.extraHeader`;
+    const failure = (reason: HandoffMirrorError["reason"]) =>
+      new HandoffMirrorError({ step: gitSubcommand(args), repoSlug, reason });
+    return processes
+      .run({
+        operation: "HandoffGit",
+        command: "git",
+        cwd,
+        args,
+        env: withGitConfigs(
+          {
+            ...NON_INTERACTIVE_ENV,
+            GIT_ALLOW_PROTOCOL: "https:http",
+            ...(options.gitDir === undefined ? {} : { GIT_DIR: options.gitDir }),
+          },
+          [
+            [`remote.${MIRROR_REMOTE}.url`, repositoryUrl],
+            ["credential.helper", ""],
+            ["http.followRedirects", "false"],
+            ["http.lowSpeedLimit", "1000"],
+            ["http.lowSpeedTime", "120"],
+            [header, ""],
+            ...(token === undefined
+              ? []
+              : [[header, `Authorization: Bearer ${Redacted.value(token)}`] as const]),
+            ...MIRROR_STORAGE_CONFIG,
+          ],
+          hostPlatform,
+        ),
+        allowNonZeroExit: true,
+        timeoutMs: options.timeoutMs ?? MIRROR_REQUEST_TIMEOUT_MS,
+      })
+      .pipe(
+        Effect.mapError((cause) =>
+          isTimeoutError(cause)
+            ? failure("timed-out")
+            : new HandoffGitStepError({ step: gitSubcommand(args), cause }),
+        ),
+        Effect.filterOrFail(
+          ({ exitCode }) => exitCode === 0,
+          ({ stderr }) => failure(mirrorFailureReason(stderr)),
+        ),
+        Effect.tapError((error) =>
+          Effect.logWarning("handoff-git.mirror-step-failed", {
+            step: error.step,
+            repoSlug,
+            ...("reason" in error ? { reason: error.reason } : { cause: error.cause }),
+          }),
+        ),
+        Effect.retry({
+          times: 3,
+          schedule: mirrorRetrySchedule,
+          while: (error) => error._tag === "HandoffMirrorError" && error.reason === "unavailable",
+        }),
+      );
+  };
+
+  /** A bare repository that holds one bundle on its way to or from the mirror. */
+  const mirrorRepository = (directory: string) =>
+    fileSystem.makeTempDirectoryScoped({ directory, prefix: "mirror-" }).pipe(
+      Effect.mapError((cause) => new HandoffGitStepError({ step: "init", cause })),
+      Effect.tap((gitDir) =>
+        git(directory, [
+          "init",
+          "--quiet",
+          "--bare",
+          "--template=",
+          "--object-format=sha1",
+          gitDir,
+        ]),
+      ),
+      Effect.map((gitDir) => ({
+        gitDir,
+        run: (
+          args: ReadonlyArray<string>,
+          options: { readonly env?: NodeJS.ProcessEnv; readonly stdin?: string } = {},
+        ) =>
+          git(directory, [...NO_HOOKS_ARGS, ...args], {
+            ...options,
+            env: withGitConfigs(
+              { ...options.env, GIT_DIR: gitDir, GIT_ATTR_NOSYSTEM: "1" },
+              MIRROR_STORAGE_CONFIG,
+              hostPlatform,
+            ),
+          }).pipe(Effect.map(({ stdout }) => stdout.trim())),
+      })),
+    );
+
+  const mirrorServes: HandoffGit["Service"]["mirrorServes"] = Effect.fn("HandoffGit.mirrorServes")(
+    function* (mirror, repoSlug) {
+      const cwd = yield* fileSystem
+        .makeTempDirectoryScoped({ prefix: "t3-handoff-mirror-" })
+        .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "ls-remote", cause })));
+      return yield* mirrorGit(mirror, repoSlug, cwd, [
+        "ls-remote",
+        "--quiet",
+        MIRROR_REMOTE,
+        "refs/handoff/none",
+      ]).pipe(
+        Effect.as(true),
+        Effect.catchIf(
+          (error) => error._tag === "HandoffMirrorError" && error.reason === "not-found",
+          () => Effect.succeed(false),
+        ),
+      );
+    },
+    Effect.scoped,
+  );
+
+  // The mirror takes no shallow push, and a whole history can be over its limit, so the bundle
+  // travels as the only file of a commit without parents.
+  const sendToMirror: HandoffGit["Service"]["sendToMirror"] = Effect.fn("HandoffGit.sendToMirror")(
+    function* ({ mirror, bundle, bundlePath }) {
+      const { bundleSha256: sha256, bundleByteSize: sizeBytes } = yield* hashBundle(bundlePath);
+      const directory = path.dirname(bundlePath);
+      const repository = yield* mirrorRepository(directory);
+      const blob = yield* repository.run(["hash-object", "-w", "--no-filters", "--", bundlePath]);
+      const tree = yield* repository.run(["mktree"], {
+        stdin: `100644 blob ${blob}\t${MIRROR_BUNDLE_PATH}\n`,
+      });
+      const commit = yield* repository.run(["commit-tree", tree, "-m", "T3 Code handoff"], {
+        env: IDENTITY,
+      });
+      yield* mirrorGit(
+        mirror,
+        bundle.repoSlug,
+        directory,
+        [
+          ...NO_HOOKS_ARGS,
+          "push",
+          "--quiet",
+          "--no-verify",
+          MIRROR_REMOTE,
+          `+${commit}:${bundle.ref}`,
+        ],
+        { gitDir: repository.gitDir, timeoutMs: MIRROR_TRANSFER_TIMEOUT_MS },
+      );
+      return { sha256, sizeBytes };
+    },
+    Effect.scoped,
+  );
+
+  const fetchFromMirror: HandoffGit["Service"]["fetchFromMirror"] = Effect.fn(
+    "HandoffGit.fetchFromMirror",
+  )(function* ({ mirror, bundle, sha256, sizeBytes, outDir }) {
+    const mismatch = new HandoffMirrorError({
+      step: "verify",
+      repoSlug: bundle.repoSlug,
+      reason: "mismatch",
+    });
+    const repository = yield* mirrorRepository(outDir);
+    yield* mirrorGit(
+      mirror,
+      bundle.repoSlug,
+      outDir,
+      [...NO_HOOKS_ARGS, "fetch", "--quiet", "--no-tags", "--depth=1", MIRROR_REMOTE, bundle.ref],
+      { gitDir: repository.gitDir, timeoutMs: MIRROR_TRANSFER_TIMEOUT_MS },
+    );
+    // Checked before the file is written: a small pack can hold a very large file.
+    const entry = /^100644 blob [0-9a-f]+ +([0-9]+)\t(.+)$/.exec(
+      yield* repository.run(["ls-tree", "-l", "FETCH_HEAD"]),
+    );
+    if (entry?.[2] !== MIRROR_BUNDLE_PATH || Number(entry[1]) !== sizeBytes) return yield* mismatch;
+    yield* repository.run(["checkout", "--quiet", "FETCH_HEAD", "--", MIRROR_BUNDLE_PATH], {
+      env: { GIT_WORK_TREE: outDir },
+    });
+    const bundlePath = path.join(outDir, MIRROR_BUNDLE_PATH);
+    const hash = yield* hashBundle(bundlePath);
+    if (hash.bundleSha256 !== sha256 || hash.bundleByteSize !== sizeBytes) return yield* mismatch;
+    return bundlePath;
+  }, Effect.scoped);
+
+  const deleteFromMirror: HandoffGit["Service"]["deleteFromMirror"] = Effect.fn(
+    "HandoffGit.deleteFromMirror",
+  )(function* ({ mirror, bundle }) {
+    const directory = yield* fileSystem
+      .makeTempDirectoryScoped({ prefix: "t3-handoff-mirror-" })
+      .pipe(Effect.mapError((cause) => new HandoffGitStepError({ step: "init", cause })));
+    const { gitDir } = yield* mirrorRepository(directory);
+    // Git skips a ref the mirror no longer has, with a warning.
+    yield* mirrorGit(
+      mirror,
+      bundle.repoSlug,
+      directory,
+      [...NO_HOOKS_ARGS, "push", "--quiet", "--no-verify", MIRROR_REMOTE, `:${bundle.ref}`],
+      { gitDir },
+    );
+  }, Effect.scoped);
 
   /**
    * The most commits that fit next to the tip on a `git diff-tree --stdin` line. Git splits a line
@@ -2224,8 +2605,16 @@ const make = Effect.gen(function* () {
 
   const packDelegatedCheckout: HandoffGit["Service"]["packDelegatedCheckout"] = Effect.fn(
     "HandoffGit.packDelegatedCheckout",
-  )(function* ({ cwd, mode, outDir }) {
-    const packed = yield* pack({ cwd, outDir, handoffId: yield* random.uuidV4() }, mode);
+  )(function* ({ cwd, mode, outDir, maxBundleBytes }) {
+    const packed = yield* pack(
+      {
+        cwd,
+        outDir,
+        handoffId: yield* random.uuidV4(),
+        ...(maxBundleBytes === undefined ? {} : { maxBundleBytes }),
+      },
+      mode,
+    );
     const url =
       packed.baseRemoteUrl === null ? null : withoutRemoteUrlCredentials(packed.baseRemoteUrl);
     return {
@@ -2868,6 +3257,10 @@ const make = Effect.gen(function* () {
       pack(input).pipe(Effect.map(({ staged: _staged, ...handoff }) => handoff)),
     ),
     apply,
+    mirrorServes,
+    sendToMirror,
+    fetchFromMirror,
+    deleteFromMirror,
     packDelegatedCheckout,
     applyDelegatedCheckout,
     removeDelegatedCheckout,

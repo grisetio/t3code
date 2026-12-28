@@ -4,7 +4,11 @@ import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { decodeTurnItemPayload, decodeTurnItemPayloadSync } from "./TurnItemPayload.ts";
+import {
+  decodeTurnItemPayload,
+  decodeTurnItemPayloadSync,
+  payloadWithoutToolOutput,
+} from "./TurnItemPayload.ts";
 
 // A row as written by a server with device approval; this branch knows the type.
 const elevationRequest = {
@@ -59,7 +63,7 @@ const futureItem = { ...elevationRequest, type: "future_item" };
 
 it.effect("reads an unknown turn item type as a notice in its place", () =>
   Effect.gen(function* () {
-    const item = yield* decodeTurnItemPayload(JSON.stringify(futureItem));
+    const item = yield* decodeTurnItemPayload(payloadWithoutToolOutput(JSON.stringify(futureItem)));
     assert.strictEqual(item.type, "system_notice");
     assert.strictEqual(String(item.id), futureItem.id);
     assert.strictEqual(item.ordinal, futureItem.ordinal);
@@ -73,11 +77,13 @@ it.effect("reads an unknown turn item type as a notice in its place", () =>
 it.effect("settles an unknown turn item that was still in progress", () =>
   Effect.gen(function* () {
     for (const status of ["idle", "pending", "running", "waiting"]) {
-      const item = yield* decodeTurnItemPayload(JSON.stringify({ ...futureItem, status }));
+      const item = yield* decodeTurnItemPayload(
+        payloadWithoutToolOutput(JSON.stringify({ ...futureItem, status })),
+      );
       assert.strictEqual(item.status, "cancelled");
     }
     const failed = yield* decodeTurnItemPayload(
-      JSON.stringify({ ...futureItem, status: "failed" }),
+      payloadWithoutToolOutput(JSON.stringify({ ...futureItem, status: "failed" })),
     );
     assert.strictEqual(failed.status, "failed");
   }),
@@ -86,50 +92,68 @@ it.effect("settles an unknown turn item that was still in progress", () =>
 it.effect("still rejects a malformed row of a known type", () =>
   Effect.gen(function* () {
     const exit = yield* Effect.exit(
-      decodeTurnItemPayload(JSON.stringify({ ...elevationRequest, type: "system_notice" })),
+      decodeTurnItemPayload(
+        payloadWithoutToolOutput(JSON.stringify({ ...elevationRequest, type: "system_notice" })),
+      ),
     );
     assert.isTrue(Exit.isFailure(exit));
-    const invalid = yield* Effect.exit(decodeTurnItemPayload("{not json"));
+    const invalid = yield* Effect.exit(
+      decodeTurnItemPayload(payloadWithoutToolOutput("{not json")),
+    );
     assert.isTrue(Exit.isFailure(invalid));
   }),
 );
 
 it.effect("decodes elevation requests strictly, never as notices", () =>
   Effect.gen(function* () {
-    const item = yield* decodeTurnItemPayload(JSON.stringify(elevationRequest));
+    const item = yield* decodeTurnItemPayload(
+      payloadWithoutToolOutput(JSON.stringify(elevationRequest)),
+    );
     assert.strictEqual(item.type, "elevation_request");
     const { cwd: _cwd, ...withoutCwd } = elevationRequest;
-    const exit = yield* Effect.exit(decodeTurnItemPayload(JSON.stringify(withoutCwd)));
+    const exit = yield* Effect.exit(
+      decodeTurnItemPayload(payloadWithoutToolOutput(JSON.stringify(withoutCwd))),
+    );
     assert.isTrue(Exit.isFailure(exit));
   }),
 );
 
 it.effect("decodes stored capability requests strictly beside sudo ones", () =>
   Effect.gen(function* () {
-    const item = yield* decodeTurnItemPayload(JSON.stringify(capabilityRequest));
+    const item = yield* decodeTurnItemPayload(
+      payloadWithoutToolOutput(JSON.stringify(capabilityRequest)),
+    );
     assert.strictEqual(item.type === "elevation_request" && item.kind, "capability");
     assert.notProperty(item, "argv");
-    const sudo = decodeTurnItemPayloadSync(JSON.stringify(elevationRequest));
+    const sudo = decodeTurnItemPayloadSync(
+      payloadWithoutToolOutput(JSON.stringify(elevationRequest)),
+    );
     assert.strictEqual(sudo.type === "elevation_request" && sudo.kind, "sudo");
     const { capability: _capability, ...withoutCapability } = capabilityRequest;
-    const exit = yield* Effect.exit(decodeTurnItemPayload(JSON.stringify(withoutCapability)));
+    const exit = yield* Effect.exit(
+      decodeTurnItemPayload(payloadWithoutToolOutput(JSON.stringify(withoutCapability))),
+    );
     assert.isTrue(Exit.isFailure(exit));
   }),
 );
 
 it("reads unknown turn item types as notices on the synchronous path too", () => {
-  const item = decodeTurnItemPayloadSync(JSON.stringify({ ...futureItem, status: "running" }));
+  const item = decodeTurnItemPayloadSync(
+    payloadWithoutToolOutput(JSON.stringify({ ...futureItem, status: "running" })),
+  );
   assert.strictEqual(item.type, "system_notice");
   assert.strictEqual(String(item.id), futureItem.id);
   assert.strictEqual(item.status, "cancelled");
   assert.strictEqual(
-    decodeTurnItemPayloadSync(JSON.stringify(elevationRequest)).type,
+    decodeTurnItemPayloadSync(payloadWithoutToolOutput(JSON.stringify(elevationRequest))).type,
     "elevation_request",
   );
   assert.throws(() =>
-    decodeTurnItemPayloadSync(JSON.stringify({ ...elevationRequest, type: "system_notice" })),
+    decodeTurnItemPayloadSync(
+      payloadWithoutToolOutput(JSON.stringify({ ...elevationRequest, type: "system_notice" })),
+    ),
   );
-  assert.throws(() => decodeTurnItemPayloadSync("{not json"));
+  assert.throws(() => decodeTurnItemPayloadSync(payloadWithoutToolOutput("{not json")));
 });
 
 it.effect("parses each turn item JSON payload at most once across effect and sync paths", () =>
@@ -140,41 +164,45 @@ it.effect("parses each turn item JSON payload at most once across effect and syn
     const parseSpy = vi.spyOn(JSON, "parse");
 
     try {
-      const known = yield* decodeTurnItemPayload(knownPayload);
+      const known = yield* decodeTurnItemPayload(payloadWithoutToolOutput(knownPayload));
       assert.strictEqual(known.type, "elevation_request");
       assert.strictEqual(parseSpy.mock.calls.length, 1);
 
       parseSpy.mockClear();
-      const knownSync = decodeTurnItemPayloadSync(knownPayload);
+      const knownSync = decodeTurnItemPayloadSync(payloadWithoutToolOutput(knownPayload));
       assert.strictEqual(knownSync.type, "elevation_request");
       assert.strictEqual(parseSpy.mock.calls.length, 1);
 
       parseSpy.mockClear();
-      const unknown = yield* decodeTurnItemPayload(unknownPayload);
+      const unknown = yield* decodeTurnItemPayload(payloadWithoutToolOutput(unknownPayload));
       assert.strictEqual(unknown.type, "system_notice");
       assert.strictEqual(parseSpy.mock.calls.length, 1);
 
       parseSpy.mockClear();
-      const unknownSync = decodeTurnItemPayloadSync(unknownPayload);
+      const unknownSync = decodeTurnItemPayloadSync(payloadWithoutToolOutput(unknownPayload));
       assert.strictEqual(unknownSync.type, "system_notice");
       assert.strictEqual(parseSpy.mock.calls.length, 1);
 
       parseSpy.mockClear();
-      const invalidKnown = yield* Effect.result(decodeTurnItemPayload(invalidKnownPayload));
+      const invalidKnown = yield* Effect.result(
+        decodeTurnItemPayload(payloadWithoutToolOutput(invalidKnownPayload)),
+      );
       assert.isTrue(Result.isFailure(invalidKnown) && Schema.isSchemaError(invalidKnown.failure));
       assert.strictEqual(parseSpy.mock.calls.length, 1);
 
       parseSpy.mockClear();
-      assert.throws(() => decodeTurnItemPayloadSync(invalidKnownPayload));
+      assert.throws(() => decodeTurnItemPayloadSync(payloadWithoutToolOutput(invalidKnownPayload)));
       assert.strictEqual(parseSpy.mock.calls.length, 1);
 
       parseSpy.mockClear();
-      const malformed = yield* Effect.result(decodeTurnItemPayload("{not json"));
+      const malformed = yield* Effect.result(
+        decodeTurnItemPayload(payloadWithoutToolOutput("{not json")),
+      );
       assert.isTrue(Result.isFailure(malformed) && Schema.isSchemaError(malformed.failure));
       assert.strictEqual(parseSpy.mock.calls.length, 1);
 
       parseSpy.mockClear();
-      assert.throws(() => decodeTurnItemPayloadSync("{not json"));
+      assert.throws(() => decodeTurnItemPayloadSync(payloadWithoutToolOutput("{not json")));
       assert.strictEqual(parseSpy.mock.calls.length, 1);
     } finally {
       parseSpy.mockRestore();

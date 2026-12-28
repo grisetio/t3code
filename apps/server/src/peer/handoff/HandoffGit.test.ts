@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -2534,7 +2535,41 @@ it.layer(layer)("handing a thread's git work to another checkout", (it) => {
           .pack({ cwd: laptop, handoffId: "h5", outDir })
           .pipe(Effect.flip);
         assert.equal(tooLarge._tag, "HandoffTooLargeError");
+        assert.include(tooLarge.message, "over the 50 MiB a handoff to that machine carries");
         assert.isFalse(yield* fileSystem.exists(path.join(outDir, "h5.bundle")));
+
+        // A way there that carries more takes all of it.
+        const checkout = { cwd: laptop, mode: "working-tree", outDir } as const;
+        assert.equal(
+          (yield* handoff.packDelegatedCheckout(checkout).pipe(Effect.flip))._tag,
+          "HandoffTooLargeError",
+        );
+        const large = yield* handoff.packDelegatedCheckout({
+          ...checkout,
+          maxBundleBytes: HandoffGit.MAX_MIRROR_BUNDLE_BYTES,
+        });
+        const bytes = yield* fileSystem.readFile(large.bundlePath);
+        assert.isAbove(bytes.length, HandoffGit.MAX_HANDOFF_BUNDLE_BYTES);
+        assert.equal(large.checkout.bundleByteSize, bytes.length);
+        const digest = yield* Digest.Digest;
+        assert.equal(
+          large.checkout.bundleSha256,
+          Buffer.from(yield* digest.digest(Digest.sha256, bytes)).toString("hex"),
+        );
+      }),
+    ),
+  );
+
+  // Delegated work is named by its bundle's hash on the Git mirror, and each launch removes its own.
+  it.effect("gives two bundles of one commit their own names on the Git mirror", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const handoff = yield* HandoffGit.HandoffGit;
+        const { laptop, outDir } = yield* repos;
+        const pack = handoff.packDelegatedCheckout({ cwd: laptop, mode: "head", outDir });
+        const [first, second] = [yield* pack, yield* pack];
+        assert.equal(first.checkout.snapshotCommit, second.checkout.snapshotCommit);
+        assert.notEqual(first.checkout.bundleSha256, second.checkout.bundleSha256);
       }),
     ),
   );

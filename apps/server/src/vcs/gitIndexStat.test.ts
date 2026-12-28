@@ -71,7 +71,7 @@ const statAll = (root: string, paths: ReadonlyArray<string>) =>
     }
   });
 
-// The feature is macOS-only; the fixtures need symlinks.
+// The fixtures need symlinks.
 describe.skipIf(!symlinksSupported)("restatIndex", () => {
   it.effect("makes Git trust copied files without reading them", () =>
     Effect.gen(function* () {
@@ -105,6 +105,33 @@ describe.skipIf(!symlinksSupported)("restatIndex", () => {
       NodeFS.writeFileSync(NodePath.join(copy, "a.txt"), "ALPHA\n");
       assert.isNull(restatIndex(parsed, statAll(copy, paths), { verify: true }));
       assert.isNotNull(restatIndex(parsed, statAll(copy, paths), { verify: false }));
+    }),
+  );
+
+  it.effect("tells files apart whose 64-bit inodes share their lower half", () =>
+    Effect.gen(function* () {
+      const { sourceIndex, copy } = yield* makeCopiedCheckout;
+      const parsed = parseIndex(NodeFS.readFileSync(sourceIndex))!;
+      const stats = statAll(
+        copy,
+        parsed.entries.map((entry) => entry.path),
+      );
+      const withInodes = (first: bigint, second: bigint) =>
+        restatIndex(
+          parsed,
+          stats.map((stat, index) =>
+            index > 1 ? stat : { ...stat!, ino: index === 0 ? first : second },
+          ),
+          { verify: true },
+        );
+      const restated = withInodes(133n, 133n + (1n << 32n));
+      assert.isNotNull(restated);
+      // Git's own format still holds the lower 32 bits.
+      const view = new DataView(restated!.buffer);
+      for (const { offset } of parsed.entries.slice(0, 2)) {
+        assert.equal(view.getUint32(offset + 20), 133);
+      }
+      assert.isNull(withInodes(133n, 133n));
     }),
   );
 });
