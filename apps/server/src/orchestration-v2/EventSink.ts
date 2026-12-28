@@ -22,6 +22,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 import * as RcMap from "effect/RcMap";
 import * as Semaphore from "effect/Semaphore";
@@ -30,8 +31,16 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import {
+  ACTIVE_RUN_STATUSES,
+  type ArbiterAdmissionState,
+  readAdmission,
+  readPersistedAdmission,
+} from "../arbiter/ArbiterAdmissionService.ts";
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
+import * as ToolOutputBlobStore from "../persistence/ToolOutputBlobStore.ts";
 import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 
@@ -70,8 +79,36 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
   }
 }
 
-export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
+/** The host arbiter closed admission: nothing was written, and the same command can run after it reopens. */
+export class EnvironmentDrainingError extends Schema.TaggedError<EnvironmentDrainingError>()(
+  "EnvironmentDrainingError",
+  { generation: Schema.Number },
+) {
+  override get message(): string {
+    return "This machine is pausing for its host and starts no new turns right now. Try again once it is back.";
+  }
+}
+const isEnvironmentDrainingError = Schema.is(EnvironmentDrainingError);
+
+/** The draining refusal under however many errors wrapped it on the way out. */
+export function environmentDrainingCause(error: unknown): EnvironmentDrainingError | undefined {
+  let current = error;
+  while (Predicate.isObject(current)) {
+    if (isEnvironmentDrainingError(current)) return current;
+    current = Reflect.get(current, "cause");
+  }
+  return undefined;
+}
+
+export const EventSinkV2Error = Schema.Union([
+  EventSinkWriteError,
+  EventSinkStreamError,
+  EnvironmentDrainingError,
+]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
+
+const isActiveStatus = (status: string | undefined) =>
+  ACTIVE_RUN_STATUSES.some((active) => active === status);
 
 interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
@@ -271,6 +308,11 @@ export interface EventSinkV2Shape {
   readonly latestSequence: (input?: {
     readonly threadId?: ThreadId;
   }) => Effect.Effect<number, EventSinkV2Error>;
+  /**
+   * The host arbiter's fence as last committed. Planning reads it to queue work instead of having
+   * its commit refused; the commit still decides.
+   */
+  readonly admission: Effect.Effect<ArbiterAdmissionState, EventSinkV2Error>;
   readonly readByCommandId: (input: {
     readonly commandId: CommandId;
   }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
@@ -557,6 +599,73 @@ const layerBase: Layer.Layer<
       );
     });
 
+    // The enclosing write or commit span already traces this check.
+    const storedRunStatuses = Effect.fnUntraced(function* (runIds: ReadonlyArray<RunId>) {
+      const rows = yield* sql<{ readonly run_id: string; readonly status: string }>`
+        SELECT run_id, status FROM orchestration_v2_projection_runs
+        WHERE run_id IN ${sql.in(runIds)}
+      `;
+      return new Map(rows.map((row) => [row.run_id, row.status]));
+    });
+
+    /**
+     * Every append goes through here. A run start and the arbiter's close are both write
+     * transactions, so one commits first: either the turn probe counts the run, or this read sees
+     * the fence closed and the start rolls back.
+     */
+    const appendAdmitted = Effect.fnUntraced(function* (
+      input: Parameters<EventStore.EventStoreV2["Service"]["append"]>[0],
+    ) {
+      const activated = input.events.flatMap((event) =>
+        (event.type === "run.created" || event.type === "run.updated") &&
+        isActiveStatus(event.payload.status)
+          ? [event.payload.id]
+          : [],
+      );
+      if (activated.length > 0) {
+        const fence = yield* readAdmission(sql);
+        if (fence.state === "closed") {
+          const statuses = yield* storedRunStatuses(activated);
+          for (const event of input.events) {
+            if (event.type !== "run.created" && event.type !== "run.updated") continue;
+            const { id, status } = event.payload;
+            if (isActiveStatus(status) && !isActiveStatus(statuses.get(id))) {
+              return yield* new EnvironmentDrainingError({ generation: fence.generation });
+            }
+            statuses.set(id, status);
+          }
+        }
+      }
+      return yield* eventStore.append(input);
+    });
+
+    /**
+     * A restart holds queued runs so none is sent after a turn it cut. A drained machine restarts
+     * with nothing cut and its queue waiting only for admission, which must still start it.
+     */
+    const keepQueueThroughDrain = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
+      const holdsQueue = events.some(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.status === "queued" &&
+          event.payload.queueHeld === true,
+      );
+      const admission = yield* readPersistedAdmission(sql);
+      if (!holdsQueue || (admission.state === "open" && !admission.pendingReconcile)) return events;
+      const runs = events.flatMap((event) => (event.type === "run.updated" ? [event.payload] : []));
+      const statuses = yield* storedRunStatuses(runs.map((run) => run.id));
+      if (runs.some((run) => isActiveStatus(statuses.get(run.id)) && !isActiveStatus(run.status))) {
+        return events;
+      }
+      return events.map((event) =>
+        event.type === "run.updated" && event.payload.status === "queued"
+          ? { ...event, payload: { ...event.payload, queueHeld: false } }
+          : event,
+      );
+    });
+
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0] &
         Pick<Parameters<EventSinkV2Shape["write"]>[0], "moveTurnItemToEnd">,
@@ -600,7 +709,7 @@ const layerBase: Layer.Layer<
               : events,
             input.moveTurnItemToEnd,
           );
-          const committed = yield* eventStore.append({
+          const committed = yield* appendAdmitted({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
@@ -678,7 +787,7 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            const storedEvents = yield* eventStore.append({
+            const storedEvents = yield* appendAdmitted({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
             });
@@ -744,7 +853,7 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          const storedEvents = yield* eventStore.append({
+          const storedEvents = yield* appendAdmitted({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
@@ -759,16 +868,16 @@ const layerBase: Layer.Layer<
     });
 
     // Appends the events only if the stored payload still matches, in one transaction.
-    const writeIfStoredPayloadMatches = <E>(
-      readStoredPayload: Effect.Effect<ReadonlyArray<{ readonly payload_json: string }>, E>,
-      expectedJson: string,
+    const writeIfStoredPayloadMatches = <Row extends { readonly payload_json: string }, E>(
+      readStoredPayload: Effect.Effect<ReadonlyArray<Row>, E>,
+      matches: (stored: Row) => boolean,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
     ) =>
       commitThenPublish(
         projectedThreadIds(events),
         Effect.gen(function* () {
           const rows = yield* readStoredPayload;
-          if (rows[0]?.payload_json !== expectedJson) {
+          if (rows[0] === undefined || !matches(rows[0])) {
             return {
               committed: false as const,
               storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -776,7 +885,7 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          const storedEvents = yield* eventStore.append({ events: normalized });
+          const storedEvents = yield* appendAdmitted({ events: normalized });
           const outcomes = yield* applyStoredEvents(storedEvents);
           return { committed: true as const, storedEvents, outcomes };
         }),
@@ -801,7 +910,7 @@ const layerBase: Layer.Layer<
           WHERE provider_thread_id = ${input.expected.id}
           LIMIT 1
         `,
-        expectedJson,
+        (stored) => stored.payload_json === expectedJson,
         input.events,
       );
     });
@@ -814,14 +923,21 @@ const layerBase: Layer.Layer<
         "orchestration_v2.turn_item_id": input.expected.id,
       });
       const expectedJson = yield* ProjectionStore.encodeTurnItemPayload(input.expected);
+      const expected = ToolOutputBlobStore.splitToolOutputJson(input.expected.type, expectedJson);
       return yield* writeIfStoredPayloadMatches(
-        sql<{ readonly payload_json: string }>`
-          SELECT payload_json
+        sql<{ readonly payload_json: string; readonly output_blob_sha256: string | null }>`
+          SELECT payload_json, output_blob_sha256
           FROM orchestration_v2_projection_turn_items
           WHERE turn_item_id = ${input.expected.id}
           LIMIT 1
         `,
-        expectedJson,
+        // Rows written before blobs existed hold a large output inline. The hash stands for the
+        // output's exact bytes, so an offloaded row compares without reading its blob.
+        (stored) =>
+          stored.output_blob_sha256 === null
+            ? stored.payload_json === expectedJson
+            : stored.output_blob_sha256 === expected.blob?.sha256 &&
+              stored.payload_json === expected.payloadJson,
         input.events,
       );
     });
@@ -841,7 +957,7 @@ const layerBase: Layer.Layer<
           WHERE subagent_id = ${input.expected.id}
           LIMIT 1
         `,
-        expectedJson,
+        (stored) => stored.payload_json === expectedJson,
         input.events,
       );
     });
@@ -921,12 +1037,16 @@ const layerBase: Layer.Layer<
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
+          const events =
+            input.commandType === "provider-runtime.reconcile"
+              ? yield* keepQueueThroughDrain(input.events)
+              : input.events;
           const normalized = yield* normalizeEvents(
             runId === undefined
-              ? input.events
-              : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+              ? events
+              : yield* updateDelegatedCompletionOnly(events, (id) => id === runId),
           );
-          const storedEvents = yield* eventStore.append({
+          const storedEvents = yield* appendAdmitted({
             commandId: input.commandId,
             events: normalized,
           });
@@ -1296,82 +1416,34 @@ const layerBase: Layer.Layer<
       threadViewers.isViewed,
     );
 
+    // A draining refusal says nothing went wrong with the write, so callers get it as it is.
+    const writeError =
+      (input: { readonly commandId?: CommandId; readonly events: ReadonlyArray<unknown> }) =>
+      (cause: unknown) =>
+        environmentDrainingCause(cause) ??
+        new EventSinkWriteError({
+          eventCount: input.events.length,
+          ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+          cause,
+        });
+
     return EventSinkV2.of({
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
       write: (input) =>
-        writeEffect({ ...input, effects: [] }).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                eventCount: input.events.length,
-                ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-                cause,
-              }),
-          ),
-        ),
-      writeWithEffects: (input) =>
-        writeEffect(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                eventCount: input.events.length,
-                ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-                cause,
-              }),
-          ),
-        ),
+        writeEffect({ ...input, effects: [] }).pipe(Effect.mapError(writeError(input))),
+      writeWithEffects: (input) => writeEffect(input).pipe(Effect.mapError(writeError(input))),
       writeIfRunCurrent: (input) =>
-        writeIfRunCurrentEffect(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                eventCount: input.events.length,
-                ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-                cause,
-              }),
-          ),
-        ),
+        writeIfRunCurrentEffect(input).pipe(Effect.mapError(writeError(input))),
       writeIfProviderThreadOwner: (input) =>
-        writeIfProviderThreadOwnerEffect(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                eventCount: input.events.length,
-                ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-                cause,
-              }),
-          ),
-        ),
+        writeIfProviderThreadOwnerEffect(input).pipe(Effect.mapError(writeError(input))),
       writeIfProviderThreadUnchanged: (input) =>
-        writeIfProviderThreadUnchangedEffect(input).pipe(
-          Effect.mapError(
-            (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
-          ),
-        ),
+        writeIfProviderThreadUnchangedEffect(input).pipe(Effect.mapError(writeError(input))),
       writeIfTurnItemUnchanged: (input) =>
-        writeIfTurnItemUnchangedEffect(input).pipe(
-          Effect.mapError(
-            (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
-          ),
-        ),
+        writeIfTurnItemUnchangedEffect(input).pipe(Effect.mapError(writeError(input))),
       writeIfSubagentUnchanged: (input) =>
-        writeIfSubagentUnchangedEffect(input).pipe(
-          Effect.mapError(
-            (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
-          ),
-        ),
-      commitCommand: (input) =>
-        commitCommandEffect(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                commandId: input.commandId,
-                eventCount: input.events.length,
-                cause,
-              }),
-          ),
-        ),
+        writeIfSubagentUnchangedEffect(input).pipe(Effect.mapError(writeError(input))),
+      commitCommand: (input) => commitCommandEffect(input).pipe(Effect.mapError(writeError(input))),
       commitRejectedCommand: (input) =>
         commitRejectedCommandEffect(input).pipe(
           Effect.mapError(
@@ -1420,6 +1492,10 @@ const layerBase: Layer.Layer<
               }),
           ),
         ),
+      admission: readAdmission(sql).pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError((cause) => new EventSinkStreamError({ cause })),
+      ),
       readByCommandId: (input) =>
         eventStore.readByCommandId(input).pipe(
           Stream.mapError(

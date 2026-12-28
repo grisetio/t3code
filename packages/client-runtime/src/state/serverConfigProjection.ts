@@ -20,14 +20,15 @@ export interface ServerConfigProjection {
 }
 
 /**
- * Published themes, usage-limit sources and host pressure are current machine
+ * Published themes, usage-limit sources, host pressure and admission are current machine
  * state, so a cache could restore a set the machine no longer reports.
  */
 export function withoutEnvironmentThemes(config: ServerConfig): ServerConfig {
   if (
     config.environmentThemes === undefined &&
     config.usageLimitSources === undefined &&
-    config.hostPressure === undefined
+    config.hostPressure === undefined &&
+    config.arbiterAdmission === undefined
   ) {
     return config;
   }
@@ -35,6 +36,7 @@ export function withoutEnvironmentThemes(config: ServerConfig): ServerConfig {
     environmentThemes: _themes,
     usageLimitSources: _sources,
     hostPressure: _pressure,
+    arbiterAdmission: _admission,
     ...rest
   } = config;
   return rest;
@@ -191,6 +193,14 @@ export function applyServerConfigProjection(
         heldPressure !== undefined && event.config.environment.capabilities.hostPressure === true
           ? heldPressure
           : undefined;
+      const heldAdmission = Option.isSome(current)
+        ? current.value.config.arbiterAdmission
+        : undefined;
+      const carriedAdmission =
+        heldAdmission !== undefined &&
+        event.config.environment.capabilities.arbiterAdmission === true
+          ? heldAdmission
+          : undefined;
       const config: ServerConfig = {
         ...event.config,
         providers: withHeldProviderCatalogs(
@@ -200,6 +210,7 @@ export function applyServerConfigProjection(
         ...(carriedThemes === undefined ? {} : { environmentThemes: carriedThemes }),
         ...(carriedSources === undefined ? {} : { usageLimitSources: carriedSources }),
         ...(carriedPressure === undefined ? {} : { hostPressure: carriedPressure }),
+        ...(carriedAdmission === undefined ? {} : { arbiterAdmission: carriedAdmission }),
       };
       return Option.some({
         // Every reconnect re-sends the whole config, usually unchanged apart from timestamps.
@@ -271,6 +282,18 @@ export function applyServerConfigProjection(
                 ...config,
                 hostPressure: reuseUnchanged(projection.config.hostPressure, event.payload),
               },
+          latestEvent: event,
+          source: "live",
+        });
+      });
+    case "arbiterAdmissionUpdated":
+      return Option.flatMap(current, (projection) => {
+        // As with pressure: an open host changes nothing here, but is still replayed.
+        const open = event.payload.acceptingTurns && !event.payload.draining;
+        if (open && projection.config.arbiterAdmission === undefined) return current;
+        const { arbiterAdmission: _previous, ...config } = projection.config;
+        return Option.some({
+          config: open ? config : { ...config, arbiterAdmission: event.payload },
           latestEvent: event,
           source: "live",
         });

@@ -1826,6 +1826,26 @@
       }
     ]
   ],
+  "1205c2c6ef440888": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Valde en miljö ", ["count"], " gång"],
+        "other": ["Valde en miljö ", ["count"], " gånger"]
+      }
+    ]
+  ],
+  "9fd91a654f3737d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Försökte välja en miljö ", ["count"], " gång"],
+        "other": ["Försökte välja en miljö ", ["count"], " gånger"]
+      }
+    ]
+  ],
   "26cb6119cdefb0ca": [
     [
       "count",
@@ -2747,6 +2767,7 @@
   "84d2e00915e85ac4": "Kunde inte skapa miljöns auktoriseringsbevis.",
   "bb92b468263bf828": "Kunde inte läsa in miljöns auktoriseringsnyckel.",
   "10a08bee0ec77b65": "Tidsgränsen nåddes när miljöns autentiseringsuppgift skulle förnyas.",
+  "b554ce38015db36b": "Miljön avvisade autentiseringsbegäran.",
   "9c707077ee352c90": [
     "Den här klienten stöds inte av servern. Uppdatera appen eller använd en kompatibel version för att ansluta till ",
     ["host"],
@@ -2944,7 +2965,6 @@
   "3db2fe8775c0c11c": "Miljösessionen har återkallats.",
   "6a7eefcdebd51956": "Miljöns autentiseringsuppgift är ogiltig.",
   "0a923bdf389555ac": "Miljöns autentiseringsuppgift ger inte den åtkomst som krävs.",
-  "b554ce38015db36b": "Miljön avvisade autentiseringsbegäran.",
   "db50d2b507e02eee": "Miljöns slutpunkt hittades inte.",
   "4ae4eca99dafb0dc": "Den här enheten väntar på godkännande på värden.",
   "c168c9fffdde7ad8": "Miljön kunde inte auktorisera anslutningen.",
@@ -2970,13 +2990,13 @@
     ["host"],
     ", en annan dator. Lägg till den som en egen miljö i stället."
   ],
+  "515cd49a93147b17": "Den här enheten kunde inte signera parkopplingsbegäran.",
   "a00650204a67f954": "Bara en adress som T3 Connect hittat kan parkopplas direkt.",
   "3706b4712aa54731": "Anslut till den här miljön innan du parkopplar direkt.",
   "4d46008614db6682": "Anslut till den här miljön via T3 Connect innan du parkopplar direkt.",
   "19ec7f443ee94399": "Uppdatera T3 Code i den här miljön för att parkoppla direkt.",
   "2f27f3ecb9bf8c15": ["Miljön kunde inte utfärda en parkopplingskod: ", ["cause"]],
   "fdf05ae83a79abfe": "Den här miljön är inte längre sparad.",
-  "515cd49a93147b17": "Den här enheten kunde inte signera parkopplingsbegäran.",
   "392aee0f679754d8": "Du loggade ut från T3 Connect under parkopplingen.",
   "9e0bfb0117e752dd": "Miljöns URL är ogiltig.",
   "78b74c9039fcde9a": "Bara sparade bearer-miljöer kan redigeras.",
@@ -5416,6 +5436,20 @@
       }
     ]
   ],
+  "c615f8a09a7905c4": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Valde en miljö för nytt arbete",
+        "declined": "Avböjde att välja en miljö för nytt arbete",
+        "failed": "Kunde inte välja en miljö för nytt arbete",
+        "inProgress": "Väljer en miljö för nytt arbete",
+        "other": "Väljer en miljö för nytt arbete",
+        "stopped": "Slutade välja en miljö för nytt arbete"
+      }
+    ]
+  ],
   "30b0370337d33f46": [
     [
       "status",
@@ -5955,6 +5989,7 @@
   "289a225a6b746ff3": "Stäng en förhandsvisningsflik",
   "71eba0368e8e3de1": "Läs miljöinställningar",
   "4feb18d51be76d7b": "Lista länkade miljöer",
+  "58496be423945964": "Välj en miljö för nytt arbete",
   "5c45e4a749201072": "Be om att länka en miljö",
   "a8522353343a1b62": "Glöm en länkad miljö",
   "4dd1e2dd1d52ded5": "Uppdatera miljöinställningar",
@@ -9061,6 +9096,7 @@
   "73ea724d46b688d0": "Sidofältet visas",
   "1ed74c01ee24f8c4": "Sidofältet är dolt",
   "6df8a4887307f8cb": "För stor för att kopiera.",
+  "b975e75b183b6fac": "Kloningen avbröts.",
   "749d60dc1975f103": [
     "Kunde inte kopiera ",
     [
@@ -11830,6 +11866,8 @@
       }
     ]
   ],
+  "3c8b1e05cbc668b3": ["Kunde inte klona projektet till ", ["machine"], ": ", ["reason"]],
+  "2318cd6adae57475": "Projektet klonades klart efter att du lämnade utkastet. Öppna utkastet och skicka igen.",
   "c9cebcbb002b8170": "Behåll bilagorna på den här datorn",
   "57c5c4fe882f1167": "Ta bort bilagorna innan du väljer automatisk routning och bifoga dem sedan på den valda datorn.",
   "f7f2709e6c390635": "Kunde inte byta dator",
@@ -17967,10 +18005,43 @@
   "96fd7b15a8863857": [["environment"], " föredra"],
   "bf2c60bedab84daa": [["environment"], " mer sällan"],
   "5013d99244264f02": [["environment"], " endast manuellt"],
+  "1ad421cc2b6dc4db": ["Kunde inte öppna ", ["environment"], " igen"],
+  "de5d57cefc721c1d": [["environment"], " startar inga nya körningar"],
+  "3030ebae4d242e05": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Värdens arbiter har pausat den. ",
+          ["count"],
+          " körning håller på att avslutas. Nya meddelanden väntar tills den öppnas igen."
+        ],
+        "other": [
+          "Värdens arbiter har pausat den. ",
+          ["count"],
+          " körningar håller på att avslutas. Nya meddelanden väntar tills den öppnas igen."
+        ]
+      }
+    ]
+  ],
+  "0ed527227b4fb352": "Värdens arbiter har pausat den. Nya meddelanden väntar tills den öppnas igen.",
+  "274e26542048da30": "Öppnar igen…",
+  "eb09e7fd8ec540e9": "Pausade datorer",
   "cba32673d613be50": "Av",
   "7cbf6648fc51999c": "Balansera belastningen automatiskt",
   "0437f14dc850d81d": ["Belastningsinställning för ", ["environment"]],
-  "a49a651079f9664d": "Nya trådar i delade projekt startar på den dator som har mest ledig CPU och minne, viktat efter varje dators inställning.",
+  "28ad416c28a061e9": [
+    "Öppna ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " igen?"
+  ],
+  "8e5db4c66f22ae61": "Värdens arbiter har pausat den här datorn och kan fortfarande använda dess minne. Om du öppnar den igen förlorar arbitern kontrollen och alla väntande körningar startar, vilket kan göra att datorns minne tar slut. Öppna den bara om arbitern har hängt sig eller inte längre finns.",
+  "cc8ca6ff369ca366": "Öppna ändå",
+  "6e70a29ebf3428b9": "Nya trådar i delade projekt startar på den dator som har mest ledig CPU och minne, viktat efter varje dators inställning. En länkad dator utan projektet klonar det när du skickar. Agenter som väljer en dator använder samma inställningar.",
   "eee9cceb562f819c": "Det gick inte att ändra inställningen.",
   "d05c902c7595fac6": "Kör agenter på den här datorn. Stäng av för att bara använda T3 Code med fjärrmiljöer.",
   "6dae9abc78e31699": "Avstängd. Agenter körs bara i fjärrmiljöer.",

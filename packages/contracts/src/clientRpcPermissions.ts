@@ -115,6 +115,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.elevationRevoke]: AuthEnvironmentMaintainScope,
   [WS_METHODS.elevationUninstall]: AuthEnvironmentMaintainScope,
   [WS_METHODS.elevationSetPolicy]: AuthEnvironmentMaintainScope,
+  // Overrules the host's memory arbiter, a host-level change like those above.
+  [WS_METHODS.arbiterReopen]: AuthEnvironmentMaintainScope,
   [WS_METHODS.peerLinksPairClient]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksPairLink]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksLinkBack]: AuthAccessWriteScope,

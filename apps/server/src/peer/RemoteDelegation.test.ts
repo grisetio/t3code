@@ -268,7 +268,12 @@ const continuationOf = (runId: RunId) => RunId.make(`${runId}:restarted`);
 
 const boxToolkitLayer = (
   thread: BoxThread,
-  checkout?: { root: string; path: Ref.Ref<string | null> },
+  checkout?: {
+    root: string;
+    path: Ref.Ref<string | null>;
+    git: typeof HandoffGit.layer;
+    settings: Parameters<typeof ServerSettings.layerTest>[0];
+  },
 ) => {
   const boxRepositories =
     checkout === undefined
@@ -700,7 +705,7 @@ const boxToolkitLayer = (
         ? Layer.empty
         : DelegatedCheckoutService.layer.pipe(
             Layer.provide(layerBoxThreads),
-            Layer.provide(HandoffGit.layer),
+            Layer.provide(checkout.git),
             Layer.provide(RepositoryIdentityResolver.layer),
             Layer.provide(
               ProviderReplayHarness.layerWithRegistry(
@@ -775,7 +780,7 @@ const boxToolkitLayer = (
     ),
     Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
     Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(ServerSettings.layerTest(checkout?.settings)),
     Layer.provide(NodeServices.layer),
   );
 };
@@ -834,6 +839,7 @@ const makeLaptop = (
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
   repo?: string,
+  handoffGit: typeof HandoffGit.layer = HandoffGit.layer,
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -865,7 +871,7 @@ const makeLaptop = (
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
-          Layer.provide(HandoffGit.layer.pipe(Layer.provide(VcsProcess.layer))),
+          Layer.provide(handoffGit.pipe(Layer.provide(VcsProcess.layer))),
           Layer.provide(FetchHttpClient.layer),
           Layer.provide(NodeServices.layer),
           Layer.provide(
@@ -1441,77 +1447,123 @@ it.effect("a sensitive parent cannot delegate or send to an account on a linked 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.live.each(["head", "working-tree"] as const)(
-  "ships %s over the linked MCP and upload routes",
-  (mode) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const forge = yield* makeForge;
-      const root = forge.root + "/box";
-      yield* git(forge.root, ["clone", "--quiet", forge.origin, root]);
-      yield* git(root, ["remote", "set-url", "origin", forge.remoteUrl]);
-      yield* fs.writeFileString(forge.laptopRepo + "/app.ts", "unpublished");
-      yield* git(forge.laptopRepo, ["commit", "--quiet", "-am", "local"]);
-      yield* fs.writeFileString(forge.laptopRepo + "/app.ts", "dirty");
-      yield* fs.writeFileString(forge.laptopRepo + "/new", "untracked");
-      const path = yield* Ref.make<string | null>(null);
-      const thread = yield* makeBoxThread;
-      const uploads = yield* Layer.merge(AssetSigner.layer, DocumentText.layer).pipe(
-        Layer.provide(
-          ServerSecretStore.layer.pipe(
-            Layer.provideMerge(
-              ServerConfig.layerTest(process.cwd(), { prefix: "t3-checkout-upload-" }),
-            ),
+it.live.each([
+  { mode: "head", way: "upload" },
+  { mode: "working-tree", way: "upload" },
+  { mode: "working-tree", way: "mirror" },
+] as const)("ships $mode over the linked MCP and $way routes", ({ mode, way }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const forge = yield* makeForge;
+    const root = forge.root + "/box";
+    yield* git(forge.root, ["clone", "--quiet", forge.origin, root]);
+    yield* git(root, ["remote", "set-url", "origin", forge.remoteUrl]);
+    yield* fs.writeFileString(forge.laptopRepo + "/app.ts", "unpublished");
+    yield* git(forge.laptopRepo, ["commit", "--quiet", "-am", "local"]);
+    yield* fs.writeFileString(forge.laptopRepo + "/app.ts", "dirty");
+    yield* fs.writeFileString(forge.laptopRepo + "/new", "untracked");
+    const path = yield* Ref.make<string | null>(null);
+    const thread = yield* makeBoxThread;
+    // Both machines reach one mirror. ThreadHandoff.test.ts covers its Git transport over HTTP.
+    const mirrored: Array<string> = [];
+    const held = forge.root + "/mirrored.bundle";
+    const layerMirroredGit = Layer.effect(
+      HandoffGit.HandoffGit,
+      Effect.map(
+        HandoffGit.HandoffGit,
+        (real) =>
+          ({
+            ...real,
+            mirrorServes: () => Effect.succeed(true),
+            sendToMirror: ({ bundle, bundlePath }) =>
+              fs.copyFile(bundlePath, held).pipe(
+                Effect.orDie,
+                Effect.tap(() => Effect.sync(() => mirrored.push(`send ${bundle.ref}`))),
+                Effect.as({ sha256: "unused", sizeBytes: 0 }),
+              ),
+            fetchFromMirror: ({ bundle }) =>
+              Effect.sync(() => {
+                mirrored.push(`fetch ${bundle.ref}`);
+                return held;
+              }),
+            deleteFromMirror: ({ bundle }) =>
+              Effect.sync(() => {
+                mirrored.push(`delete ${bundle.ref}`);
+              }),
+          }) satisfies HandoffGit.HandoffGit["Service"],
+      ),
+    ).pipe(Layer.provide(HandoffGit.layer));
+    const mirrorSettings =
+      way === "mirror" ? { handoffGitMirrorUrl: "https://mirror.test/git" } : {};
+    const uploads = yield* Layer.merge(AssetSigner.layer, DocumentText.layer).pipe(
+      Layer.provide(
+        ServerSecretStore.layer.pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-checkout-upload-" }),
           ),
         ),
-        Layer.build,
-      );
-      const b = yield* servePeer(
-        descriptorOf("environment-box", "Box", {
-          remoteDelegatedCheckout: true,
-          runScopedThreadWait: true,
-        }),
-        boxToolkitLayer(thread, { root, path }),
-        ServerHttp.layerAttachmentUploadRoute,
-      ).pipe(Effect.provide(Layer.succeedContext(uploads)));
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers, undefined, Effect.void, forge.laptopRepo);
-      yield* linkTo(a.links, b, "auto");
-      yield* seedParent(a);
-      const result = yield* a.call("delegate_task", {
-        task: "Run on the box.",
-        target: { environmentId: box.environmentId },
-        isolation: "worktree",
-        syncCheckout: mode,
-        clientRequestId: "remote-test",
-      });
-      expect(result.isError, JSON.stringify(result.content)).toBe(false);
-      expect(result.structuredContent).toMatchObject({
-        remoteChild: {
-          threadId: yield* Ref.get(thread.launched),
-          environmentId: box.environmentId,
-        },
-      });
-      const dir = yield* Ref.get(path);
-      expect(dir).toBeTruthy();
-      expect(yield* fs.readFileString(dir + "/app.ts")).toBe(
-        mode === "head" ? "unpublished" : "dirty",
-      );
-      expect(yield* fs.exists(dir + "/new")).toBe(mode === "working-tree");
-      expect(yield* fs.readFileString(root + "/app.ts")).toContain("version = 1");
-      expect((yield* git(dir!, ["branch", "--show-current"])).trim()).toBe("");
-      expect(yield* Ref.get(thread.delegatedFrom)).toMatchObject({ threadId: parentThreadId });
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.merge(NodeHttpServer.layerTest, VcsProcess.layer).pipe(
-          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
-        ),
+      ),
+      Layer.build,
+    );
+    const b = yield* servePeer(
+      descriptorOf("environment-box", "Box", {
+        remoteDelegatedCheckout: true,
+        runScopedThreadWait: true,
+        handoffGitMirror: way === "mirror",
+      }),
+      boxToolkitLayer(thread, { root, path, git: layerMirroredGit, settings: mirrorSettings }),
+      ServerHttp.layerAttachmentUploadRoute,
+    ).pipe(Effect.provide(Layer.succeedContext(uploads)));
+    const offers = yield* SubscriptionRef.make<
+      ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+    >([]);
+    const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+    const a = yield* makeLaptop(
+      database,
+      offers,
+      undefined,
+      Effect.void,
+      forge.laptopRepo,
+      layerMirroredGit,
+    );
+    yield* a.settings.updateSettings(mirrorSettings);
+    yield* linkTo(a.links, b, "auto");
+    yield* seedParent(a);
+    const result = yield* a.call("delegate_task", {
+      task: "Run on the box.",
+      target: { environmentId: box.environmentId },
+      isolation: "worktree",
+      syncCheckout: mode,
+      clientRequestId: "remote-test",
+    });
+    expect(result.isError, JSON.stringify(result.content)).toBe(false);
+    expect(result.structuredContent).toMatchObject({
+      remoteChild: {
+        threadId: yield* Ref.get(thread.launched),
+        environmentId: box.environmentId,
+      },
+    });
+    const dir = yield* Ref.get(path);
+    expect(dir).toBeTruthy();
+    expect(yield* fs.readFileString(dir + "/app.ts")).toBe(
+      mode === "head" ? "unpublished" : "dirty",
+    );
+    expect(yield* fs.exists(dir + "/new")).toBe(mode === "working-tree");
+    expect(yield* fs.readFileString(root + "/app.ts")).toContain("version = 1");
+    expect((yield* git(dir!, ["branch", "--show-current"])).trim()).toBe("");
+    expect(yield* Ref.get(thread.delegatedFrom)).toMatchObject({ threadId: parentThreadId });
+    const ref = mirrored[0]?.replace("send ", "");
+    expect(mirrored).toEqual(
+      way === "mirror" ? [`send ${ref}`, `fetch ${ref}`, `delete ${ref}`] : [],
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.merge(NodeHttpServer.layerTest, VcsProcess.layer).pipe(
+        Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
       ),
     ),
+  ),
 );
 
 it.effect("a task named only by environment inherits the parent's model, within the link", () =>

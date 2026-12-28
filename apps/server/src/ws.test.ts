@@ -9,6 +9,7 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
   AuthEnvironmentScope,
+  AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -29,6 +30,7 @@ import {
   OrchestrationV2ThreadFamily,
   OrchestrationV2WorktreeThreadIds,
   EnvironmentId,
+  type EnvironmentRouteInput,
   EventId,
   GitManagerError,
   VcsProcessSpawnError,
@@ -153,6 +155,8 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
+import * as EnvironmentRouter from "./routing/EnvironmentRouterService.ts";
+import * as ArbiterAdmission from "./arbiter/ArbiterAdmissionService.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as PreviewManager from "./preview/Manager.ts";
@@ -1655,6 +1659,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(PeerThreadRelay.PeerThreadRelay)({}),
   Layer.mock(PeerClientPairing.PeerClientPairing)({}),
   Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+  Layer.mock(EnvironmentRouter.EnvironmentRouter)({}),
+  Layer.mock(ArbiterAdmission.ArbiterAdmissionService)({}),
   Layer.mock(PortScanner.PortDiscovery)({ trackAgent: () => () => undefined }),
   Layer.mock(PreviewManager.PreviewManager)({}),
   Layer.mock(ProcessDiagnostics.ProcessDiagnostics)({}),
@@ -2398,6 +2404,245 @@ it.effect("a scratch folder whose Git check recovers after the snapshot reaches 
       ),
     ),
   ),
+);
+
+/** Everything a session's handlers need besides the admission fence, which these run for real. */
+const layerAdmissionRpcServices = Layer.mergeAll(
+  layerUnusedConfigRpcServices,
+  Layer.mock(ExternalLauncher.ExternalLauncher)({
+    resolveAvailableEditors: () => Effect.succeed([]),
+    resolveSettledAvailableEditors: () => Effect.succeed([]),
+    resolveFileManagerRevealKind: () => Effect.undefined,
+    resolveSettledFileManagerRevealKind: () => Effect.undefined,
+  }),
+  Layer.mock(ProviderRegistry.ProviderRegistry)({
+    getProviders: Effect.succeed([]),
+    streamChanges: Stream.never,
+  }),
+  Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+  Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
+    resolveTargets: () => Effect.succeed([]),
+    resolveSettledTargets: () => Effect.succeed([]),
+  }),
+  HostCapabilities.layerTest(testHostCapabilities),
+  Layer.mock(DirectEndpoints.DirectEndpoints)({
+    resolve: () => Effect.succeed([]),
+    resolveAvailable: () => Effect.succeed([]),
+  }),
+  Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+    scratchRoot: Effect.succeedNone,
+    namedProjectsRoot: process.cwd(),
+  }),
+  Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+  Layer.mock(ServerEnvironment.ServerEnvironment)({
+    getDescriptor: Effect.succeed({
+      environmentId: EnvironmentId.make("admission-test"),
+      label: "Admission test",
+      platform: { os: "linux", arch: "x64" },
+      serverVersion: "0.0.0",
+      capabilities: { repositoryIdentity: false },
+    }),
+  }),
+  Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+    getDescriptor: () =>
+      Effect.succeed({
+        policy: "loopback-browser",
+        bootstrapMethods: [],
+        sessionMethods: ["browser-session-cookie"],
+        sessionCookieName: "admission-test-session",
+      }),
+  }),
+);
+const layerAdmissionTest = Layer.mergeAll(
+  Layer.fresh(layerConfigSources),
+  ArbiterAdmission.layer.pipe(
+    Layer.provide(Layer.merge(Layer.fresh(SqlitePersistence.layerMemory), FetchHttpClient.layer)),
+  ),
+  Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+  Layer.mock(ServerBrowser.ServerBrowser)({}),
+);
+
+it.effect("only a client that asks for it hears that admission moved", () =>
+  Effect.gen(function* () {
+    const arbiter = yield* ArbiterAdmission.ArbiterAdmissionService;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const older = yield* Queue.unbounded<ServerConfigStreamEvent>();
+    const current = yield* Queue.unbounded<ServerConfigStreamEvent>();
+    const olderId = RpcMessage.RequestId("older");
+    const currentId = RpcMessage.RequestId("current");
+    const server = yield* RpcServer.makeNoSerialization(RpcGroup.make(WsSubscribeServerConfigRpc), {
+      ...WS_RPC_SERVER_OPTIONS,
+      onFromServer: (response) =>
+        response._tag === "Chunk"
+          ? Queue.offerAll(response.requestId === olderId ? older : current, response.values)
+          : Effect.void,
+    }).pipe(
+      Effect.provide(
+        layerWsRpc(
+          {
+            sessionId: AuthSessionId.make("admission-test"),
+            subject: "admission-test",
+            method: "browser-session-cookie",
+            scopes: [],
+          },
+          {},
+          yield* ServerBrowser.ServerBrowser,
+          () => Effect.void,
+          { secretReferences: true },
+        ).pipe(
+          Layer.provide(
+            Layer.merge(
+              layerAdmissionRpcServices,
+              Layer.succeed(ArbiterAdmission.ArbiterAdmissionService, arbiter),
+            ),
+          ),
+        ),
+      ),
+    );
+    const next = (events: Queue.Queue<ServerConfigStreamEvent>, requestId: typeof olderId) =>
+      Queue.take(events).pipe(
+        Effect.tap(() => server.write(0, { _tag: "Ack", requestId })),
+        Effect.map((event) => ({ type: event.type, payload: "payload" in event && event.payload })),
+      );
+    for (const [id, payload] of [
+      [olderId, {}],
+      [currentId, { arbiterAdmission: true }],
+    ] as const) {
+      yield* server.write(0, {
+        _tag: "Request",
+        id,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload,
+        headers: Headers.empty,
+      });
+    }
+    assert.equal((yield* next(older, olderId)).type, "snapshot");
+    assert.equal((yield* next(current, currentId)).type, "snapshot");
+    assert.deepEqual(yield* next(current, currentId), {
+      type: "arbiterAdmissionUpdated",
+      payload: { acceptingTurns: true, draining: false, generation: 0 },
+    });
+
+    yield* arbiter.close(4);
+    assert.deepEqual(yield* next(current, currentId), {
+      type: "arbiterAdmissionUpdated",
+      payload: { acceptingTurns: false, draining: true, generation: 4 },
+    });
+    // An event an older client cannot decode would end its connection. Its next one is this.
+    yield* settings.updateSettings({ defaultAutoPull: true });
+    assert.equal((yield* next(older, olderId)).type, "settingsUpdated");
+  }).pipe(Effect.scoped, Effect.provide(layerAdmissionTest)),
+);
+
+it.effect(
+  "a client routes, reads the drain, and reopens only with the scope and confirmation",
+  () =>
+    Effect.gen(function* () {
+      const arbiter = yield* ArbiterAdmission.ArbiterAdmissionService;
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const asked: Array<EnvironmentRouteInput> = [];
+      const decision = {
+        selected: {
+          environmentId: EnvironmentId.make("box"),
+          projectId: null,
+          needsClone: true,
+          score: 3,
+        },
+        candidates: [],
+      };
+      const layerRouter = Layer.mock(EnvironmentRouter.EnvironmentRouter)({
+        choose: (input) => {
+          asked.push(input);
+          return input.projectId === undefined
+            ? Effect.succeed(decision)
+            : Effect.fail(
+                new EnvironmentRouter.EnvironmentRouteProjectNotFoundError({
+                  projectId: input.projectId,
+                }),
+              );
+        },
+      });
+      const connect = Effect.fnUntraced(function* (scopes: ReadonlyArray<AuthEnvironmentScope>) {
+        const exits = yield* Queue.unbounded<Exit.Exit<unknown, unknown>>();
+        const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
+          ...WS_RPC_SERVER_OPTIONS,
+          onFromServer: (response) =>
+            response._tag === "Exit" ? Queue.offer(exits, response.exit) : Effect.void,
+        }).pipe(
+          Effect.provide(
+            layerWsRpc(
+              {
+                sessionId: AuthSessionId.make("admission-test"),
+                subject: "admission-test",
+                method: "browser-session-cookie",
+                scopes: [...scopes],
+              },
+              {},
+              browser,
+              () => Effect.void,
+              { secretReferences: true },
+            ).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  layerAdmissionRpcServices,
+                  layerRouter,
+                  Layer.succeed(ArbiterAdmission.ArbiterAdmissionService, arbiter),
+                ),
+              ),
+              Layer.merge(RpcAuthorization.layer(scopes)),
+            ),
+          ),
+        );
+        return Effect.fnUntraced(function* (
+          tag:
+            | typeof WS_METHODS.environmentRouteChoose
+            | typeof WS_METHODS.arbiterStatus
+            | typeof WS_METHODS.arbiterReopen,
+          payload: object,
+        ) {
+          yield* server.write(0, {
+            _tag: "Request",
+            id: RpcMessage.RequestId(tag),
+            tag,
+            payload: payload as never,
+            headers: Headers.empty,
+          });
+          const exit = yield* Queue.take(exits);
+          return Exit.isSuccess(exit) ? exit.value : Option.getOrThrow(Exit.findErrorOption(exit));
+        });
+      });
+      const operator = yield* connect([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]);
+      const maintainer = yield* connect([AuthEnvironmentMaintainScope]);
+
+      const request = { weights: { box: 100 }, allowCloneOnDemand: true };
+      assert.deepEqual(yield* operator(WS_METHODS.environmentRouteChoose, request), decision);
+      assert.deepEqual(asked, [request]);
+      assert.include(
+        yield* operator(WS_METHODS.environmentRouteChoose, { projectId: ProjectId.make("gone") }),
+        { _tag: "EnvironmentRouteError", reason: "project-not-found" },
+      );
+
+      yield* arbiter.close(2);
+      assert.deepEqual(yield* operator(WS_METHODS.arbiterStatus, {}), {
+        acceptingTurns: false,
+        draining: true,
+        generation: 2,
+        state: "closed",
+        source: "arbiter",
+        activeTurns: 0,
+      });
+      const confirmed = { confirmRelinquishArbiter: true };
+      assert.include(yield* operator(WS_METHODS.arbiterReopen, confirmed), {
+        _tag: "EnvironmentAuthorizationError",
+      });
+      assert.include(
+        yield* maintainer(WS_METHODS.arbiterReopen, { confirmRelinquishArbiter: false }),
+        { _tag: "ArbiterError", reason: "unconfirmed" },
+      );
+      assert.equal((yield* arbiter.current).state, "closed");
+      yield* maintainer(WS_METHODS.arbiterReopen, confirmed);
+      assert.deepInclude(yield* arbiter.current, { state: "open", source: "manual_break_glass" });
+    }).pipe(Effect.scoped, Effect.provide(layerAdmissionTest)),
 );
 
 it.effect("access changes made while the snapshot loads reach the client after it", () =>

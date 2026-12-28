@@ -105,6 +105,27 @@ export function normalizeEnvironmentTags(
   return tags;
 }
 
+const HostVirtualization = Schema.Literals(["kvm", "apple-virtualization", "hyper-v", "wsl2"]);
+const HostGpu = Schema.Literals(["apple-silicon", "cuda", "rocm", "vulkan", "metal", "directx"]);
+const HostRuntime = Schema.Literals([
+  "docker",
+  "podman",
+  "nix",
+  "colima",
+  "orbstack",
+  "lima",
+  "systemd",
+]);
+
+/** Everything `HostCapabilities` can say a host has, as one flat list a run can require. */
+export const HostCapabilityName = Schema.Literals([
+  "guiSession",
+  ...HostVirtualization.literals,
+  ...HostGpu.literals,
+  ...HostRuntime.literals,
+]);
+export type HostCapabilityName = typeof HostCapabilityName.Type;
+
 /**
  * What the server detects about its host, for agents choosing where to run work. Read-only and
  * forward compatible: values a newer server adds are dropped by older readers.
@@ -112,22 +133,12 @@ export function normalizeEnvironmentTags(
 export const HostCapabilities = Schema.Struct({
   /** A user is signed in to a graphical session, so GUI apps and simulators can run. */
   guiSession: Schema.optionalKey(Schema.Boolean),
-  virtualization: Schema.optionalKey(
-    ForwardCompatibleArray(Schema.Literals(["kvm", "apple-virtualization", "hyper-v", "wsl2"])),
-  ),
-  gpu: Schema.optionalKey(
-    ForwardCompatibleArray(
-      Schema.Literals(["apple-silicon", "cuda", "rocm", "vulkan", "metal", "directx"]),
-    ),
-  ),
+  virtualization: Schema.optionalKey(ForwardCompatibleArray(HostVirtualization)),
+  gpu: Schema.optionalKey(ForwardCompatibleArray(HostGpu)),
   deviceApproval: ForwardCompatibleOptional(
     Schema.Literals(["unavailable", "uninstalled", "installed", "enrolled"]),
   ),
-  runtimes: Schema.optionalKey(
-    ForwardCompatibleArray(
-      Schema.Literals(["docker", "podman", "nix", "colima", "orbstack", "lima", "systemd"]),
-    ),
-  ),
+  runtimes: Schema.optionalKey(ForwardCompatibleArray(HostRuntime)),
 });
 export type HostCapabilities = typeof HostCapabilities.Type;
 
@@ -204,7 +215,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   projectWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
   settledWorktreeCleanup: Schema.optionalKey(Schema.Boolean),
   worktreesDirectory: Schema.optionalKey(Schema.Boolean),
-  /** Sent by macOS servers, which honor the fastWorktreeCheckout setting. */
+  /** Sent where the server can clone files copy-on-write: macOS, and Linux on Btrfs or XFS. */
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
   threadAutoSettlementScope: Schema.optionalKey(Schema.Boolean),
   threadRestartContinuation: Schema.optionalKey(Schema.Boolean),
@@ -343,6 +354,15 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   peerReciprocalLink: Schema.optionalKey(Schema.Boolean),
   /** Accepts `t3_delegated_checkout_launch` from a linked environment. */
   remoteDelegatedCheckout: Schema.optionalKey(Schema.Boolean),
+  /** Has a Git mirror of its own that `mirrorBundle` imports and launches fetch from. */
+  handoffGitMirror: Schema.optionalKey(Schema.Boolean),
+  /** Takes linked Git bundles up to `MAX_DIRECT_HANDOFF_BUNDLE_BYTES` on a direct route. */
+  largeHandoffBundles: Schema.optionalKey(Schema.Boolean),
+  /** Answers `environment.routeChoose`; clients without it balance load by themselves. */
+  serverAutoRouter: Schema.optionalKey(Schema.Boolean),
+  /** Answers `arbiter.status` and `arbiter.reopen`, and sends `arbiterAdmissionUpdated` to config
+      subscribers that ask for it. */
+  arbiterAdmission: Schema.optionalKey(Schema.Boolean),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */
   wsAckWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))),
 });

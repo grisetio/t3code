@@ -281,21 +281,36 @@ class AntigravityDatabaseDecodeError extends Schema.TaggedError<AntigravityDatab
   }
 }
 
-/** Batch rows while capping per-page blob bytes so multi-MB rows cannot stall the event loop. */
-const GENERATION_PAGE_ROWS = 1;
-const STEP_PAGE_ROWS = 256;
+interface MetadataRow {
+  readonly idx: number;
+  readonly entry: Metadata;
+}
 
-const readDatabase = Effect.fn("readDatabase")(function* (
+/** Batch rows while capping per-page blob bytes so multi-MB rows cannot stall the event loop. */
+const METADATA_TABLES = {
+  gen_metadata: { column: "data", pageRows: 1 },
+  steps: { column: "metadata", pageRows: 256 },
+} as const;
+
+/** Runs `read` in one snapshot of a conversation store; null when the file is not one. */
+const readConversation = <A>(
   path: string,
-  sessionId: string,
-  fallbackTimestamp: number,
-) {
-  const decode = <A>(evaluate: () => A) =>
+  read: (conversation: {
+    readonly db: NodeSqlite.DatabaseSync;
+    readonly tables: ReadonlySet<unknown>;
+    readonly decode: <B>(evaluate: () => B) => Effect.Effect<B, AntigravityDatabaseDecodeError>;
+    readonly rows: (
+      table: keyof typeof METADATA_TABLES,
+      afterIdx?: number,
+    ) => Effect.Effect<ReadonlyArray<MetadataRow>, AntigravityDatabaseDecodeError>;
+  }) => Effect.Effect<A, AntigravityDatabaseDecodeError>,
+): Effect.Effect<A | null, AntigravityDatabaseDecodeError> => {
+  const decode = <B>(evaluate: () => B) =>
     Effect.try({
       try: evaluate,
       catch: (cause) => new AntigravityDatabaseDecodeError({ path, cause }),
     });
-  return yield* Effect.acquireUseRelease(
+  return Effect.acquireUseRelease(
     decode(() => {
       const db = new NodeSqlite.DatabaseSync(path, { readOnly: true, allowExtension: false });
       try {
@@ -322,86 +337,45 @@ const readDatabase = Effect.fn("readDatabase")(function* (
         );
         // Not a conversation store, e.g. agy's conversation_summaries.db index.
         if (!tables.has("gen_metadata") && !tables.has("steps")) return null;
-        // Seek by rowid regardless of indexes; idx normally aliases rowid, but sort for layouts where it does not.
-        const readMetadata = Effect.fnUntraced(function* (
-          query: string,
-          pageRows: number,
-          step: boolean,
+        const rows = Effect.fnUntraced(function* (
+          table: keyof typeof METADATA_TABLES,
+          afterIdx?: number,
         ) {
-          const statement = yield* decode(() => db.prepare(query));
-          const entries: Array<{ idx: number; entry: Metadata }> = [];
-          let after = -Infinity;
+          const entries: MetadataRow[] = [];
+          if (!tables.has(table)) return entries;
+          const { column, pageRows } = METADATA_TABLES[table];
+          // Seek by rowid regardless of indexes; idx normally aliases rowid, but sort for layouts where it does not.
+          const cursor = afterIdx === undefined ? "rowid" : "idx";
+          const statement = yield* decode(() =>
+            db.prepare(
+              `SELECT ${cursor} AS cursor, idx, ${column} AS data FROM ${table} WHERE ${cursor} > ? ORDER BY ${cursor} LIMIT ?`,
+            ),
+          );
+          let after = afterIdx ?? -Infinity;
           while (true) {
             const page = yield* decode(() => {
               const rows = statement.all(after, pageRows);
-              let lastRowId = after;
+              let last = after;
               for (const row of rows) {
-                const rowId = row["row_id"];
-                if (typeof rowId === "number") lastRowId = rowId;
+                if (typeof row["cursor"] === "number") last = row["cursor"];
                 // Filter outside SQL to bound scans to one page, including rows without metadata.
                 const data = row["data"];
-                if (step && data === null) continue;
+                if (table === "steps" && data === null) continue;
                 const idx = row["idx"];
                 if (typeof idx !== "number") {
                   throw new Error("Invalid Antigravity metadata idx");
                 }
-                entries.push({ idx, entry: metadata(blob(data), step) });
+                entries.push({ idx, entry: metadata(blob(data), table === "steps") });
               }
-              return { count: rows.length, lastRowId };
+              return { count: rows.length, last };
             });
             if (page.count < pageRows) break;
-            after = page.lastRowId;
+            after = page.last;
             yield* Effect.yieldNow;
           }
           return entries.sort((a, b) => a.idx - b.idx);
         });
-        const generations = tables.has("gen_metadata")
-          ? yield* readMetadata(
-              "SELECT rowid AS row_id, idx, data FROM gen_metadata WHERE rowid > ? ORDER BY rowid LIMIT ?",
-              GENERATION_PAGE_ROWS,
-              false,
-            )
-          : [];
-        let trajectoryTimestamp: number | null = null;
-        if (tables.has("trajectory_metadata_blob")) {
-          const rows = yield* decode(() =>
-            db.prepare("SELECT data FROM trajectory_metadata_blob").all(),
-          );
-          for (const row of rows) {
-            trajectoryTimestamp ??= yield* decode(() =>
-              pipe(
-                blob(row["data"]),
-                (bytes) => fields(bytes, TRAJECTORY_FIELDS),
-                (message) => nested(message, 2, TIMESTAMP_FIELDS),
-                timestamp,
-              ),
-            );
-          }
-        }
-        const steps = tables.has("steps")
-          ? yield* readMetadata(
-              "SELECT rowid AS row_id, idx, metadata AS data FROM steps WHERE rowid > ? ORDER BY rowid LIMIT ?",
-              STEP_PAGE_ROWS,
-              true,
-            )
-          : [];
-        return yield* decode(() => {
-          const models = new Map<number, string | null>();
-          for (const { entry } of [...generations, ...steps]) {
-            if (entry.modelId > 0 && isConcreteModel(entry.model))
-              rememberModel(models, entry.modelId, entry.model);
-          }
-          return {
-            candidates: usageCandidates(
-              sessionId,
-              generations,
-              steps,
-              trajectoryTimestamp,
-              fallbackTimestamp,
-            ),
-            models,
-          };
-        });
+        return yield* read({ db, tables, decode, rows });
       }),
     (db) =>
       Effect.sync(() => {
@@ -413,12 +387,69 @@ const readDatabase = Effect.fn("readDatabase")(function* (
         } catch {}
       }),
   );
+};
+
+function namedModels(rows: ReadonlyArray<MetadataRow>): Map<number, string | null> {
+  const models = new Map<number, string | null>();
+  for (const { entry } of rows) {
+    if (entry.modelId > 0 && isConcreteModel(entry.model))
+      rememberModel(models, entry.modelId, entry.model);
+  }
+  return models;
+}
+
+const readDatabase = Effect.fn("readDatabase")(function* (
+  path: string,
+  sessionId: string,
+  fallbackTimestamp: number,
+) {
+  return yield* readConversation(path, ({ db, tables, decode, rows }) =>
+    Effect.gen(function* () {
+      const generations = yield* rows("gen_metadata");
+      let trajectoryTimestamp: number | null = null;
+      if (tables.has("trajectory_metadata_blob")) {
+        const blobs = yield* decode(() =>
+          db.prepare("SELECT data FROM trajectory_metadata_blob").all(),
+        );
+        for (const row of blobs) {
+          trajectoryTimestamp ??= yield* decode(() =>
+            pipe(
+              blob(row["data"]),
+              (bytes) => fields(bytes, TRAJECTORY_FIELDS),
+              (message) => nested(message, 2, TIMESTAMP_FIELDS),
+              timestamp,
+            ),
+          );
+        }
+      }
+      const steps = yield* rows("steps");
+      return yield* decode(() => ({
+        candidates: usageCandidates(
+          sessionId,
+          generations,
+          steps,
+          trajectoryTimestamp,
+          fallbackTimestamp,
+        ),
+        models: namedModels([...generations, ...steps]),
+      }));
+    }),
+  );
 });
+
+/** Response ids, which the agent repeats on the step, generation, and retry copies of one usage. */
+const responseKeys = (usage: Fields) =>
+  ([11, 12, 7] as const).flatMap((key) => {
+    const id = textAt(usage, key);
+    return id ? [`antigravity:${key}:${id}`] : [];
+  });
+
+const rowResponseKeys = (row: MetadataRow) => row.entry.usages.flatMap(responseKeys);
 
 function usageCandidates(
   sessionId: string,
-  generations: ReadonlyArray<{ idx: number; entry: Metadata }>,
-  steps: ReadonlyArray<{ idx: number; entry: Metadata }>,
+  generations: ReadonlyArray<MetadataRow>,
+  steps: ReadonlyArray<MetadataRow>,
   trajectoryTimestamp: number | null,
   fallbackTimestamp: number,
 ): UsageCandidate[] {
@@ -456,10 +487,7 @@ function usageCandidates(
           0
         )
           continue;
-        const keys = ([11, 12, 7] as const).flatMap((key) => {
-          const id = textAt(usage, key);
-          return id ? [`antigravity:${key}:${id}`] : [];
-        });
+        const keys = responseKeys(usage);
         const record: UsageRecord = {
           provider: "antigravity",
           sessionId,
@@ -818,6 +846,118 @@ const resolveCandidates = Effect.fn("readAntigravityUsage.resolveCandidates")(fu
     }
   }
   return files as readonly AntigravityUsageFile[];
+});
+
+/**
+ * The last rows an earlier turn accounts for. `gen_metadata` numbers model calls and `steps`
+ * numbers trajectory steps, so one index cannot bound both.
+ */
+export interface AntigravityUsageBoundary {
+  readonly stepIndex: number;
+  readonly generationIndex: number;
+}
+
+const UNNAMED_MODEL = /^antigravity-(?:model-\d+|unknown)$/;
+
+const lastRows = (
+  db: NodeSqlite.DatabaseSync,
+  tables: ReadonlySet<unknown>,
+): AntigravityUsageBoundary => {
+  const last = (table: keyof typeof METADATA_TABLES) => {
+    const idx = tables.has(table)
+      ? db.prepare(`SELECT max(idx) AS idx FROM ${table}`).get()?.["idx"]
+      : undefined;
+    return typeof idx === "number" ? idx : -1;
+  };
+  return { stepIndex: last("steps"), generationIndex: last("gen_metadata") };
+};
+
+export const readAntigravityUsageBoundary = Effect.fn("readAntigravityUsageBoundary")(function* (
+  path: string,
+) {
+  return yield* readConversation(path, ({ db, tables, decode }) =>
+    decode(() => lastRows(db, tables)),
+  );
+});
+
+/**
+ * Sums the usage recorded after `boundary`, and returns the boundary that ends the same snapshot,
+ * so the next read neither repeats nor skips a row. `usage` is undefined when no row has counts.
+ */
+export const readAntigravityUsageAfter = Effect.fn("readAntigravityUsageAfter")(function* (
+  path: string,
+  sessionId: string,
+  boundary: AntigravityUsageBoundary,
+) {
+  const range = yield* readConversation(path, ({ db, tables, decode, rows }) =>
+    Effect.gen(function* () {
+      const steps = yield* rows("steps", boundary.stepIndex);
+      const recorded = yield* rows("gen_metadata", boundary.generationIndex);
+      const unmatched = yield* decode(() => {
+        const stepKeys = new Set(steps.flatMap(rowResponseKeys));
+        const genKeys = new Set(recorded.flatMap(rowResponseKeys));
+        const hasUnmatchedUsage = (
+          entries: ReadonlyArray<MetadataRow>,
+          peerKeys: ReadonlySet<string>,
+        ) =>
+          entries.some((row) =>
+            row.entry.usages.some((usage) => {
+              const keys = responseKeys(usage);
+              return keys.length > 0 && !keys.some((key) => peerKeys.has(key));
+            }),
+          );
+        return {
+          genNeedsEarlierSteps: hasUnmatchedUsage(recorded, stepKeys),
+          stepNeedsEarlierGens: hasUnmatchedUsage(steps, genKeys),
+        };
+      });
+      // A generation and its step can cross the boundary in either order, so deduplicate both ways.
+      const earlierSteps = unmatched.genNeedsEarlierSteps
+        ? (yield* rows("steps")).filter((row) => row.idx <= boundary.stepIndex)
+        : [];
+      const earlierGenerations = unmatched.stepNeedsEarlierGens
+        ? (yield* rows("gen_metadata")).filter((row) => row.idx <= boundary.generationIndex)
+        : [];
+      return yield* decode(() => {
+        const accounted = new Set(
+          [...earlierSteps, ...earlierGenerations].flatMap(rowResponseKeys),
+        );
+        const candidates = usageCandidates(sessionId, recorded, steps, null, 0).filter(
+          (candidate) => !candidate.keys.some((key) => accounted.has(key)),
+        );
+        return {
+          boundary: lastRows(db, tables),
+          data: {
+            candidates,
+            models: namedModels([...recorded, ...steps]),
+          },
+        };
+      });
+    }),
+  );
+  if (range === null) return null;
+  const files = yield* resolveCandidates([{ root: path, path, data: range.data }]);
+  const records = files.flatMap((file) => file.records);
+  if (records.length === 0) return { usage: undefined, boundary: range.boundary };
+  const sum = (count: (totals: UsageRecord["totals"]) => number) =>
+    records.reduce((total, record) => total + count(record.totals), 0);
+  const models = [...new Set(records.map((record) => record.model))].filter(
+    (model) => !UNNAMED_MODEL.test(model),
+  );
+  return {
+    usage: {
+      inputTokens: sum(
+        (totals) =>
+          totals.uncachedInputTokens + totals.cachedInputTokens + totals.cacheCreationTokens,
+      ),
+      cachedInputTokens: sum((totals) => totals.cachedInputTokens),
+      cacheCreationTokens: sum((totals) => totals.cacheCreationTokens),
+      outputTokens: sum((totals) => totals.outputTokens),
+      reasoningTokens: sum((totals) => totals.reasoningTokens),
+      ...(models.length === 0 ? {} : { models }),
+    },
+    boundary: range.boundary,
+  };
 });
 
 function filterFilesBySinceMs(

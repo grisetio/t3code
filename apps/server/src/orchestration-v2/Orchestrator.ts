@@ -182,7 +182,7 @@ import {
   isBufferedProviderNotification,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
-import { EventSinkV2 } from "./EventSink.ts";
+import { EnvironmentDrainingError, environmentDrainingCause, EventSinkV2 } from "./EventSink.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -454,6 +454,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorProviderSelectionBusyError,
   OrchestratorRuntimeModeAboveCeilingError,
   OrchestratorSteerBlockedByQuestionError,
+  EnvironmentDrainingError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -473,6 +474,11 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  /**
+   * Starts what waited out a drain: queued runs, and restart continuations left in the outbox.
+   * Does nothing while admission is closed. At startup, run it only after runtime recovery.
+   */
+  readonly onAdmissionOpened: Effect.Effect<void, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
@@ -2911,6 +2917,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         return wakes.length > 0;
       }
+      // After the holds above: only this call knows which run just ended, and reopening starts
+      // whatever is still unheld.
+      if ((yield* eventSink.admission).state === "closed") return;
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
       // Started runs have prompts; cancelled queued messages do not.
       const newerRunIds = projection.runs
@@ -3688,7 +3697,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
     (effect, threadId, options?) =>
       effect.pipe(
-        Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
+        Effect.catch((cause) =>
+          // Admission closed after this start was planned. The run is still queued.
+          environmentDrainingCause(cause) === undefined
+            ? failQueuedRunStart(threadId, cause, options?.queuedRunId)
+            : Effect.void,
+        ),
       ),
   );
 
@@ -4057,13 +4071,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const queuesBehindContinuation = yield* FiberMap.make<ThreadId>();
   const resumeQueuedRuns = Effect.gen(function* () {
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
     for (const threadId of threadIds) {
       const resumedThread = yield* Effect.gen(function* () {
         if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
-        yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
+        const start = threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
+        const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+        const endedRun = latestExecutedRun(runs);
+        if (endedRun !== null && (yield* awaitsRestartContinuation(endedRun))) {
+          // The continuation resumes the turn a restart cut, and declines once a later run started.
+          yield* effectOutbox.awaitSettled(`effect:restart-continuation:${endedRun.id}`).pipe(
+            Effect.andThen(start),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to resume the queue behind a restart continuation", {
+                threadId,
+                cause,
+              }),
+            ),
+            FiberMap.run(queuesBehindContinuation, threadId, { onlyIfMissing: true }),
+          );
+          return false;
+        }
+        yield* start;
         return true;
       }).pipe(
         Effect.catch((cause) =>
@@ -4083,6 +4115,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (cause) =>
         new OrchestratorDispatchError({
           commandId: CommandId.make("command:system:resume-queued-runs"),
+          commandType: "message.dispatch",
+          cause,
+        }),
+    ),
+  );
+
+  const onAdmissionOpened = Effect.gen(function* () {
+    if ((yield* eventSink.admission).state === "closed") return;
+    // Workers that skipped a continuation sleep until their next poll.
+    yield* effectOutbox.notifyAvailable();
+    yield* resumeQueuedRuns;
+  }).pipe(
+    Effect.withSpan("Orchestrator.onAdmissionOpened"),
+    Effect.mapError(
+      (cause) =>
+        new OrchestratorDispatchError({
+          commandId: CommandId.make("command:system:admission-opened"),
           commandType: "message.dispatch",
           cause,
         }),
@@ -8052,6 +8101,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    onQueuedForAdmission?: () => void,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
@@ -8894,7 +8944,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "defer_start" ||
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
-    const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
+    // A closed fence would refuse this start at commit. A message that may wait joins the queue
+    // instead, which starts when admission reopens. The queue cannot deliver a fork or merge.
+    const admission =
+      queueBehindRun === undefined && startsOrQueuesRun
+        ? yield* eventSink.admission.pipe(mapDispatchError(command))
+        : undefined;
+    const waitsForAdmission = admission?.state === "closed";
+    if (
+      waitsForAdmission &&
+      (dispatchMode.type !== "queue_after_active" ||
+        pendingMergeBackTransfers.length > 0 ||
+        (pendingForkTransferForThread(projection) !== undefined &&
+          (!freshContext || command.scheduledTaskId !== undefined)))
+    ) {
+      return yield* new EnvironmentDrainingError({ generation: admission.generation });
+    }
+    const shouldQueue = (queueBehindRun !== undefined || waitsForAdmission) && startsOrQueuesRun;
+    if (shouldQueue && waitsForAdmission) {
+      onQueuedForAdmission?.();
+    }
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
@@ -8909,7 +8978,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       shouldQueue &&
       // A steer whose run ended keeps the thread's selection, as it did before it queued.
-      queueBehindRun !== steerFollowUpSource &&
+      (waitsForAdmission || queueBehindRun !== steerFollowUpSource) &&
       steerWhenReadyRunId === undefined &&
       command.modelSelection === undefined &&
       queuedRunStop === undefined &&
@@ -8956,9 +9025,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queueProviderThread =
         activeProviderThread ??
         projection.providerThreads.find(
-          (candidate) => candidate.id === queueBehindRun.providerThreadId,
+          (candidate) => candidate.id === queueBehindRun?.providerThreadId,
         );
-      if (queueProviderThread === undefined) {
+      if (queueBehindRun !== undefined && queueProviderThread === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -8970,7 +9039,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
       const targetProviderThread = freshContext
         ? undefined
-        : modelSelection.instanceId === queueProviderThread.providerInstanceId
+        : modelSelection.instanceId === queueProviderThread?.providerInstanceId
           ? queueProviderThread
           : rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0];
       const queuedAdapter = yield* providerAdapters
@@ -8986,14 +9055,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const queuedCapabilities =
         selectedProviderSession?.capabilities ??
         (yield* queuedAdapter.getCapabilities().pipe(mapDispatchError(command)));
-      yield* mapDispatchError(command)(
-        commandPolicy.ensureQueuedMessages({
-          commandId: command.commandId,
-          threadId: command.threadId,
-          providerInstanceId: modelSelection.instanceId,
-          capabilities: queuedCapabilities,
-        }),
-      );
+      // Waiting for admission asks nothing of the provider: the message starts an ordinary turn.
+      if (!waitsForAdmission) {
+        yield* mapDispatchError(command)(
+          commandPolicy.ensureQueuedMessages({
+            commandId: command.commandId,
+            threadId: command.threadId,
+            providerInstanceId: modelSelection.instanceId,
+            capabilities: queuedCapabilities,
+          }),
+        );
+      }
       const queuedProviderThread: OrchestrationV2ProviderThread = targetProviderThread ?? {
         id: idAllocator.derive.providerThread({
           driver: queuedAdapter.driver,
@@ -9017,7 +9089,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
       const rootNodeId = idAllocator.derive.rootNode({ runId });
       const checkpointScope =
-        queueBehindRun.status === "preparing" || worktreeMissingRun !== undefined
+        queueBehindRun?.status === "preparing" || worktreeMissingRun !== undefined
           ? null
           : yield* runtimePolicy.resolve({ thread: projection.thread, modelSelection }).pipe(
               Effect.flatMap((resolvedRuntimePolicy) =>
@@ -9100,6 +9172,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
           !wakeSkipsHold &&
+          // Without a drain this message starts now, past an older held queue.
+          !waitsForAdmission &&
           queuedRunStop?.skipsHeldQueue !== true)
           ? { queueHeld: true }
           : {}),
@@ -18014,6 +18088,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly reason: string;
       };
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
+      readonly queuedForAdmission?: boolean;
     },
     OrchestratorV2Error
   > {
@@ -18033,6 +18108,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       | undefined;
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
+    let queuedForAdmission = false;
+    const markQueuedForAdmission = () => {
+      queuedForAdmission = true;
+    };
     switch (command.type) {
       case "thread.create": {
         yield* dispatchThreadCreate(command, events);
@@ -18042,6 +18121,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             withoutGuestAttribution(initialMessage),
             events,
             effects,
+            markQueuedForAdmission,
           );
         }
         break;
@@ -18299,7 +18379,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         yield* dispatchThreadMutation(command, events, effects);
         if (continuation !== undefined) {
-          cancelUnsettledEffects = yield* dispatchMessage(continuation, events, effects);
+          cancelUnsettledEffects = yield* dispatchMessage(
+            continuation,
+            events,
+            effects,
+            markQueuedForAdmission,
+          );
           yield* recordSubagentFollowup(continuation, events).pipe(mapDispatchError(command));
         }
         break;
@@ -18338,7 +18423,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 text: guestSend.text,
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
-        cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
+        cancelUnsettledEffects = yield* dispatchMessage(
+          dispatched,
+          events,
+          effects,
+          markQueuedForAdmission,
+        );
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         break;
       }
@@ -18644,6 +18734,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(updateDelegatedCompletionOnlyRunId === undefined
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
+      ...(queuedForAdmission ? { queuedForAdmission } : {}),
     };
   });
 
@@ -18797,6 +18888,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ) {
             return yield* cause;
           }
+          const draining = environmentDrainingCause(cause);
+          if (draining !== undefined) return yield* draining;
           // Resolving a turn's policy refuses the same way, from inside the decision.
           const ceiling = runtimePolicyCeilingCause(cause);
           if (ceiling !== undefined) {
@@ -18921,6 +19014,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(
         Effect.mapError(
           (cause) =>
+            // The rolled-back commit left no receipt, so the same command can run again.
+            environmentDrainingCause(cause) ??
             new OrchestratorDispatchError({
               commandId: command.commandId,
               commandType: command.type,
@@ -19006,6 +19101,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
+    if (
+      plan.queuedForAdmission &&
+      (yield* eventSink.admission.pipe(Effect.orElseSucceed(() => undefined)))?.state === "open"
+    ) {
+      yield* mapDispatchError(command)(startNextQueuedRun(commandThreadId(command)));
+    }
+
     return {
       sequence: committed.receipt.resultSequence,
       storedEvents: committed.storedEvents,
@@ -19017,6 +19119,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const dispatchWithReceiptEffect: typeof dispatchCommandWithReceipt = (...args) => {
     const [command] = args;
     const dispatch = dispatchCommandWithReceipt(...args);
+    if (command.type === "message.dispatch" && command.dispatchMode.type === "queue_after_active") {
+      // Admission closed between this plan and its commit. A new plan sees that and queues.
+      return dispatch.pipe(
+        Effect.retry({ times: 1, while: (error) => error._tag === "EnvironmentDrainingError" }),
+      );
+    }
     if (command.type !== "thread.stop") return dispatch;
     return dispatch.pipe(
       Effect.tap((result) =>
@@ -19820,6 +19928,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeQueuedRuns,
+    onAdmissionOpened,
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,

@@ -313,7 +313,8 @@ it.effect("exports full history with size, scope, and missing-thread checks", ()
     const sql = Context.get(services, SqlClient.SqlClient);
     const commandItemId = items.find((item) => item.type === "command_execution")!.id;
     const setCommandPayload = (payload: Statement.Fragment) => sql`
-      UPDATE orchestration_v2_projection_turn_items SET payload_json = ${payload}
+      UPDATE orchestration_v2_projection_turn_items
+      SET payload_json = ${payload}, output_blob_sha256 = NULL
       WHERE turn_item_id = ${commandItemId}
     `;
     const fill = (bytes: number) => sql`printf('%.*c', ${bytes}, 'x')`;

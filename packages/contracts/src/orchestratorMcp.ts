@@ -778,6 +778,35 @@ export type OrchestratorMcpImportedMessage = typeof OrchestratorMcpImportedMessa
 
 export const MAX_HANDOFF_SUBAGENT_BRANCHES = 500;
 
+const HandoffSubagentBranches = Schema.Array(
+  Schema.Struct({
+    branch: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
+    commit: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+  }),
+).check(Schema.isMaxLength(MAX_HANDOFF_SUBAGENT_BRANCHES));
+
+/** The commits a move's bundle carries, however it travels. */
+const HandoffCheckoutIdentity = Schema.Struct({
+  branch: Schema.NullOr(GitRefName),
+  tip: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+  snapshot: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+});
+
+const Sha256Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+
+/**
+ * Where a bundle waits on the Git mirror both environments have configured. Each reaches the mirror
+ * by its own address and token, so neither is named here.
+ */
+export const HandoffMirrorBundleRef = Schema.Struct({
+  /** The mirror serves the repository at `/<repoSlug>.git`. */
+  repoSlug: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)),
+  ref: Schema.String.check(
+    Schema.isPattern(/^refs\/handoff\/(?:thread|delegated)\/[A-Za-z0-9-]{1,128}\/bundle$/),
+  ),
+});
+export type HandoffMirrorBundleRef = typeof HandoffMirrorBundleRef.Type;
+
 export const OrchestratorMcpThreadImportInput = Schema.Struct({
   group: Schema.optional(ThreadGroup),
   /** Where the conversation comes from; with `handoffId`, this names the import. */
@@ -802,24 +831,32 @@ export const OrchestratorMcpThreadImportInput = Schema.Struct({
   bundle: Schema.optional(
     Schema.Struct({
       attachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
-      branch: Schema.NullOr(GitRefName),
-      tip: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
-      snapshot: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+      ...HandoffCheckoutIdentity.fields,
     }),
   ),
   // Older receivers reject unknown top-level arguments, but silently discard nested fields.
-  subagentBranches: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        branch: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
-        commit: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
-      }),
-    ).check(Schema.isMaxLength(MAX_HANDOFF_SUBAGENT_BRANCHES)),
+  subagentBranches: Schema.optional(HandoffSubagentBranches),
+  /** `bundle`, waiting on the Git mirror instead of uploaded. Sent only to a `handoffGitMirror` peer. */
+  mirrorBundle: Schema.optional(
+    Schema.Struct({
+      ...HandoffMirrorBundleRef.fields,
+      sha256: Sha256Hex,
+      sizeBytes: PositiveInt,
+      ...HandoffCheckoutIdentity.fields,
+      subagentBranches: Schema.optional(HandoffSubagentBranches),
+    }),
   ),
   messages: Schema.Array(OrchestratorMcpImportedMessage).check(Schema.isMaxLength(2_000)),
   /** Sent as the thread's first message here, so its agent picks up where it left off. */
   continuationPrompt: Schema.optional(OrchestratorMcpPrompt),
-});
+}).check(
+  Schema.makeFilter(
+    ({ bundle, mirrorBundle }) =>
+      bundle === undefined ||
+      mirrorBundle === undefined ||
+      "The Git work arrives as either `bundle` or `mirrorBundle`, not both.",
+  ),
+);
 export type OrchestratorMcpThreadImportInput = typeof OrchestratorMcpThreadImportInput.Type;
 
 /** The message that starts a moved thread's first turn where it landed. */
@@ -927,8 +964,6 @@ export const GitHexObjectId = Schema.String.check(
 );
 export type GitHexObjectId = typeof GitHexObjectId.Type;
 
-const Sha256Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
-
 /** A `/`-separated path that stays below the repository root. */
 const RelativeRepositoryPath = RepositorySubdirectory.check(
   Schema.makeFilter(
@@ -941,7 +976,8 @@ const RelativeRepositoryPath = RepositorySubdirectory.check(
 );
 
 /**
- * The caller's checkout, packed as a git bundle uploaded with `t3_attachment_prepare_upload`.
+ * The caller's checkout, packed as a git bundle that is uploaded with
+ * `t3_attachment_prepare_upload` or waits on the Git mirror, one or the other.
  * The target picks the worktree path and never takes a branch: the child works detached at
  * `snapshotCommit`, which in `head` mode is `headCommit` itself.
  */
@@ -956,10 +992,17 @@ export const DelegatedCheckoutPackMetadata = Schema.Struct({
   baseRemoteUrl: Schema.optionalKey(RepositoryRemoteUrl),
   /** Where the caller works below the repository root; the root when absent. */
   repositorySubdirectory: Schema.optionalKey(RelativeRepositoryPath),
-  bundleAttachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  bundleAttachmentId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+  /** Sent only to a `handoffGitMirror` peer. */
+  mirrorBundle: Schema.optionalKey(HandoffMirrorBundleRef),
   bundleSha256: Sha256Hex,
   bundleByteSize: PositiveInt,
 }).check(
+  Schema.makeFilter(
+    (pack) =>
+      (pack.bundleAttachmentId === undefined) !== (pack.mirrorBundle === undefined) ||
+      "A checkout arrives as either `bundleAttachmentId` or `mirrorBundle`.",
+  ),
   Schema.makeFilter(
     (pack) =>
       pack.mode === "working-tree" ||

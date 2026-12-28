@@ -1831,6 +1831,26 @@
       }
     ]
   ],
+  "1205c2c6ef440888": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Eligió un entorno ", ["count"], " vez"],
+        "other": ["Eligió un entorno ", ["count"], " veces"]
+      }
+    ]
+  ],
+  "9fd91a654f3737d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Intentó elegir un entorno ", ["count"], " vez"],
+        "other": ["Intentó elegir un entorno ", ["count"], " veces"]
+      }
+    ]
+  ],
   "26cb6119cdefb0ca": [
     [
       "count",
@@ -2746,6 +2766,7 @@
   "84d2e00915e85ac4": "No se pudo crear la prueba de autorización del entorno.",
   "bb92b468263bf828": "No se pudo cargar la clave de autorización del entorno.",
   "10a08bee0ec77b65": "Se agotó el tiempo al renovar la credencial del entorno.",
+  "b554ce38015db36b": "El entorno rechazó la solicitud de autenticación.",
   "9c707077ee352c90": [
     "Este servidor no admite este cliente. Actualiza la app o usa una versión compatible para conectarte a ",
     ["host"],
@@ -2947,7 +2968,6 @@
   "3db2fe8775c0c11c": "La sesión del entorno fue revocada.",
   "6a7eefcdebd51956": "La credencial del entorno no es válida.",
   "0a923bdf389555ac": "La credencial del entorno no concede el acceso necesario.",
-  "b554ce38015db36b": "El entorno rechazó la solicitud de autenticación.",
   "db50d2b507e02eee": "No se encontró el endpoint del entorno.",
   "4ae4eca99dafb0dc": "Este dispositivo está esperando aprobación en el host.",
   "c168c9fffdde7ad8": "El entorno no pudo autorizar la conexión.",
@@ -2973,13 +2993,13 @@
     ["host"],
     ", otra máquina. Añádela como un entorno propio."
   ],
+  "515cd49a93147b17": "Este dispositivo no pudo firmar la solicitud de emparejamiento.",
   "a00650204a67f954": "Solo se puede emparejar directamente una dirección que haya encontrado T3 Connect.",
   "3706b4712aa54731": "Conéctate a este entorno antes de emparejar directamente.",
   "4d46008614db6682": "Conéctate a este entorno mediante T3 Connect antes de emparejar directamente.",
   "19ec7f443ee94399": "Actualiza T3 Code en este entorno para emparejar directamente.",
   "2f27f3ecb9bf8c15": ["El entorno no pudo emitir un código de emparejamiento: ", ["cause"]],
   "fdf05ae83a79abfe": "Este entorno ya no está guardado.",
-  "515cd49a93147b17": "Este dispositivo no pudo firmar la solicitud de emparejamiento.",
   "392aee0f679754d8": "Cerraste sesión en T3 Connect durante el emparejamiento.",
   "9e0bfb0117e752dd": "La URL del entorno no es válida.",
   "78b74c9039fcde9a": "Solo se pueden editar los entornos bearer guardados.",
@@ -5453,6 +5473,20 @@
       }
     ]
   ],
+  "c615f8a09a7905c4": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Eligió un entorno para el nuevo trabajo",
+        "declined": "Se rechazó elegir un entorno para el nuevo trabajo",
+        "failed": "No se pudo elegir un entorno para el nuevo trabajo",
+        "inProgress": "Eligiendo un entorno para el nuevo trabajo",
+        "other": "Eligiendo un entorno para el nuevo trabajo",
+        "stopped": "Se dejó de elegir un entorno para el nuevo trabajo"
+      }
+    ]
+  ],
   "30b0370337d33f46": [
     [
       "status",
@@ -5992,6 +6026,7 @@
   "289a225a6b746ff3": "Cerrar una pestaña de vista previa",
   "71eba0368e8e3de1": "Leer las preferencias del entorno",
   "4feb18d51be76d7b": "Listar entornos vinculados",
+  "58496be423945964": "Elegir un entorno para el nuevo trabajo",
   "5c45e4a749201072": "Pedir vincular un entorno",
   "a8522353343a1b62": "Olvidar un entorno vinculado",
   "4dd1e2dd1d52ded5": "Actualizar las preferencias del entorno",
@@ -9116,6 +9151,7 @@
   "73ea724d46b688d0": "Barra lateral visible",
   "1ed74c01ee24f8c4": "Barra lateral oculta",
   "6df8a4887307f8cb": "Demasiado grande para copiarlo.",
+  "b975e75b183b6fac": "Se canceló la clonación.",
   "749d60dc1975f103": [
     [
       "count",
@@ -11878,6 +11914,8 @@
       }
     ]
   ],
+  "3c8b1e05cbc668b3": ["No se pudo clonar el proyecto en ", ["machine"], ": ", ["reason"]],
+  "2318cd6adae57475": "El proyecto terminó de clonarse después de que salieras del borrador. Abre el borrador y envía de nuevo.",
   "c9cebcbb002b8170": "Mantener los adjuntos en esta máquina",
   "57c5c4fe882f1167": "Quita los adjuntos antes de elegir el enrutamiento automático y adjúntalos en la máquina seleccionada.",
   "f7f2709e6c390635": "No se pudo cambiar de máquina",
@@ -18071,10 +18109,43 @@
   "96fd7b15a8863857": [["environment"], " preferir"],
   "bf2c60bedab84daa": [["environment"], " con menos frecuencia"],
   "5013d99244264f02": [["environment"], " solo manual"],
+  "1ad421cc2b6dc4db": ["No se pudo reabrir ", ["environment"]],
+  "de5d57cefc721c1d": [["environment"], " no inicia nuevas ejecuciones"],
+  "3030ebae4d242e05": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "El árbitro del host la ha pausado. ",
+          ["count"],
+          " ejecución aún está terminando. Los mensajes nuevos esperan hasta que se reabra."
+        ],
+        "other": [
+          "El árbitro del host la ha pausado. ",
+          ["count"],
+          " ejecuciones aún están terminando. Los mensajes nuevos esperan hasta que se reabra."
+        ]
+      }
+    ]
+  ],
+  "0ed527227b4fb352": "El árbitro del host la ha pausado. Los mensajes nuevos esperan hasta que se reabra.",
+  "274e26542048da30": "Reabriendo…",
+  "eb09e7fd8ec540e9": "Máquinas en pausa",
   "cba32673d613be50": "Desactivado",
   "7cbf6648fc51999c": "Equilibrar la carga automáticamente",
   "0437f14dc850d81d": ["Preferencia de carga de ", ["environment"]],
-  "a49a651079f9664d": "Los nuevos hilos de los proyectos compartidos empiezan en la máquina con más CPU y memoria libres, ponderado por la preferencia de cada máquina.",
+  "28ad416c28a061e9": [
+    "¿Reabrir ",
+    {
+      "i": 1,
+      "v": "v"
+    },
+    "?"
+  ],
+  "8e5db4c66f22ae61": "El árbitro del host pausó esta máquina y puede que aún esté usando su memoria. Al reabrirla, el árbitro pierde el control y se inician todas las ejecuciones en espera, lo que puede agotar la memoria de la máquina. Reábrela solo si el árbitro está bloqueado o ya no existe.",
+  "cc8ca6ff369ca366": "Reabrir de todos modos",
+  "6e70a29ebf3428b9": "Los nuevos hilos de los proyectos compartidos empiezan en la máquina con más CPU y memoria libres, ponderado por la preferencia de cada máquina. Una máquina vinculada que no tenga el proyecto lo clona cuando envías. Los agentes que eligen una máquina usan las mismas preferencias.",
   "eee9cceb562f819c": "No se pudo cambiar este ajuste.",
   "d05c902c7595fac6": "Ejecuta agentes en este equipo. Desactívalo para usar T3 Code solo con entornos remotos.",
   "6dae9abc78e31699": "Desactivado. Los agentes solo se ejecutan en entornos remotos.",

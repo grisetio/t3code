@@ -12,6 +12,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -273,6 +274,69 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       expect(serialized).not.toContain(secret);
       expect(desktop.devAuthToken).toBeUndefined();
       expect(staticWeb.devAuthToken).toBeUndefined();
+    }),
+  );
+
+  it.effect("reads the host arbiter's token and status address, and never shows either back", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { join } = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-arbiter-" });
+      const token = "arbiter-token-with-at-least-32-characters";
+      const tokenFile = join(baseDir, "arbiter-token");
+      yield* fs.writeFileString(tokenFile, `${token}\n`);
+      const resolve = (env: Record<string, string>) =>
+        resolveServerConfig(
+          {
+            mode: Option.some("web" as const),
+            port: Option.some(8788),
+            host: Option.none(),
+            baseDir: Option.some(baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.none(),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.none(),
+            logWebSocketEvents: Option.none(),
+            tailscaleServeEnabled: Option.none(),
+            tailscaleServePort: Option.none(),
+            lan: Option.none(),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.merge(ConfigProvider.layer(ConfigProvider.fromEnv({ env })), NetService.layer),
+          ),
+        );
+      const tokenOf = (env: Record<string, string>) =>
+        resolve(env).pipe(
+          Effect.map(({ arbiterToken }) => arbiterToken && Redacted.value(arbiterToken)),
+        );
+
+      expect(yield* tokenOf({ T3CODE_ARBITER_TOKEN: token })).toBe(token);
+      expect(yield* tokenOf({ T3CODE_ARBITER_TOKEN_FILE: tokenFile })).toBe(token);
+      // A missing secret must not keep the server from starting. Its routes stay shut instead.
+      expect(
+        yield* tokenOf({ T3CODE_ARBITER_TOKEN_FILE: join(baseDir, "missing") }),
+      ).toBeUndefined();
+      expect(yield* tokenOf({})).toBeUndefined();
+      const configured = yield* resolve({ T3CODE_ARBITER_TOKEN: token });
+      expect(yield* encodeUnknownJson(configured.arbiterToken)).not.toContain(token);
+
+      for (const address of ["http://127.0.0.1:7777/v1/status", "https://arbiter.lan/v1/status"]) {
+        const { arbiterStatusUrl } = yield* resolve({ T3CODE_ARBITER_STATUS_URL: address });
+        expect(arbiterStatusUrl).toBe(address);
+      }
+      for (const address of [
+        "http://arbiter.lan/v1/status",
+        "https://user:hunter2@arbiter.lan/v1/status",
+        "file:///run/arbiter",
+        "arbiter",
+      ]) {
+        const error = yield* resolve({ T3CODE_ARBITER_STATUS_URL: address }).pipe(Effect.flip);
+        expect(String(error)).toContain("T3CODE_ARBITER_STATUS_URL");
+        expect(String(error)).not.toContain(address);
+      }
     }),
   );
 

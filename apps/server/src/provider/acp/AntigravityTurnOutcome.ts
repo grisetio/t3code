@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
+import type { AcpTurnUsageFallback } from "@t3tools/provider-acp/server/adapter";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -11,6 +12,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import {
+  type AntigravityUsageBoundary,
+  readAntigravityUsageAfter,
+  readAntigravityUsageBoundary,
+} from "../Drivers/antigravityUsageReader.ts";
 import { antigravityPlannerStepHasToolCalls } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
@@ -359,6 +365,35 @@ function turnFailure(
 }
 
 const conversationSegments = ["antigravity-acp", "conversations"];
+const sessionLogSegments = (sessionId: string) => [...conversationSegments, `${sessionId}.db`];
+
+interface SessionLog {
+  readonly root: string;
+  /** Undefined until the session's first prompt creates it. */
+  readonly file: NonNullable<Awaited<ReturnType<typeof antigravityManagedPath>>> | undefined;
+}
+
+/** The session's own unlinked database, or undefined when its path is a link or other foreign entry. */
+const findSessionLog = (profileDirectory: string, sessionId: string) =>
+  Effect.tryPromise({
+    try: async (): Promise<SessionLog | undefined> => {
+      if (!NATIVE_SESSION_ID.test(sessionId)) return undefined;
+      const root = await antigravityProfileRoot(profileDirectory);
+      if (root === undefined) return undefined;
+      if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
+        return undefined;
+      }
+      const segments = sessionLogSegments(sessionId);
+      const file = await antigravityManagedPath(root, segments, "file");
+      if (file !== undefined) return { root, file };
+      const present = await NodeFSP.lstat(NodePath.join(root, ...segments)).then(
+        () => true,
+        () => false,
+      );
+      return present ? undefined : { root, file: undefined };
+    },
+    catch: sessionLogError,
+  }).pipe(Effect.orElseSucceed(() => undefined));
 
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
@@ -389,37 +424,19 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   const typedOnly: PromptOutcomeCheck = (result) =>
     DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
-  const segments = [...conversationSegments, `${sessionId}.db`];
-  const before = yield* Effect.tryPromise({
-    try: async () => {
-      const root = await antigravityProfileRoot(profileDirectory);
-      if (root === undefined) return undefined;
-      if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
-        return undefined;
-      }
-      const database = await antigravityManagedPath(root, segments, "file");
-      // A path that exists but fails the proof is a link or other foreign entry.
-      if (database === undefined) {
-        const present = await NodeFSP.lstat(NodePath.join(root, ...segments)).then(
-          () => true,
-          () => false,
-        );
-        return present ? undefined : { root, identity: undefined, startIndex: -1 };
-      }
-      return { root, identity: database.info, startIndex: undefined };
-    },
-    catch: sessionLogError,
-  }).pipe(Effect.orElseSucceed(() => undefined));
-  if (before === undefined) {
+  const log = yield* findSessionLog(profileDirectory, sessionId);
+  if (log === undefined) {
     yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
     return typedOnly;
   }
+  const before = { root: log.root, identity: log.file?.info };
   const startIndex =
-    before.startIndex ??
-    (yield* readSteps(NodePath.join(before.root, ...segments), lastStepIndex).pipe(
-      Effect.map((index) => index ?? -1),
-      Effect.orElseSucceed(() => undefined),
-    ));
+    log.file === undefined
+      ? -1
+      : yield* readSteps(log.file.path, lastStepIndex).pipe(
+          Effect.map((index) => index ?? -1),
+          Effect.orElseSucceed(() => undefined),
+        );
   if (startIndex === undefined) {
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
     return typedOnly;
@@ -443,7 +460,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   ): Effect.fn.Return<AntigravityPromptOutcome | undefined> {
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
-      try: () => antigravityManagedPath(before.root, segments, "file"),
+      try: () => antigravityManagedPath(before.root, sessionLogSegments(sessionId), "file"),
       catch: sessionLogError,
     }).pipe(Effect.orElseSucceed(() => undefined));
     const sameFile =
@@ -480,3 +497,88 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   });
   return check;
 });
+
+interface AccountedSession {
+  readonly root: string;
+  /** Undefined when the session had no database yet, so the one it creates is all unaccounted. */
+  readonly identity: { readonly dev: number; readonly ino: number } | undefined;
+  readonly boundary: AntigravityUsageBoundary;
+}
+
+/** False for a replaced database, including one that reuses the inode but holds fewer rows. */
+const continuesAccounting = (
+  known: AccountedSession,
+  log: SessionLog,
+  last: AntigravityUsageBoundary,
+) =>
+  known.root === log.root &&
+  (known.identity === undefined ||
+    (known.identity.dev === log.file?.info.dev && known.identity.ino === log.file.info.ino)) &&
+  known.boundary.stepIndex <= last.stepIndex &&
+  known.boundary.generationIndex <= last.generationIndex;
+
+/**
+ * Antigravity records each reply's usage in the session database, also for turns that settle with
+ * no `session/prompt` response. Each settled turn moves the session's boundary to the last row it
+ * covers. A wake's reply can be recorded before its turn starts, so the wake counts from the
+ * boundary the previous turn left; with none, its usage stays unknown.
+ */
+export const makeAntigravityTurnUsageFallback = (
+  profileDirectory: string,
+): AcpTurnUsageFallback => {
+  const accounted = new Map<string, AccountedSession>();
+  const account = (sessionId: string, log: SessionLog, boundary: AntigravityUsageBoundary) => {
+    const info = log.file?.info;
+    accounted.set(sessionId, {
+      root: log.root,
+      identity: info === undefined ? undefined : { dev: info.dev, ino: info.ino },
+      boundary,
+    });
+  };
+  const unreadable = Effect.logWarning("Could not read usage from the Antigravity session log.");
+
+  return {
+    begin: Effect.fn("AntigravityTurnUsage.begin")(
+      function* (sessionId) {
+        const log = yield* findSessionLog(profileDirectory, sessionId);
+        if (log === undefined) return;
+        const recorded =
+          log.file === undefined ? null : yield* readAntigravityUsageBoundary(log.file.path);
+        const last = recorded ?? { stepIndex: -1, generationIndex: -1 };
+        const known = accounted.get(sessionId);
+        // Rows since the last turn stay with this one, so none is skipped.
+        if (known !== undefined && continuesAccounting(known, log, last)) return;
+        account(sessionId, log, last);
+      },
+      Effect.catch(() => unreadable),
+    ),
+    reported: Effect.fn("AntigravityTurnUsage.reported")(
+      function* (sessionId) {
+        // If no new boundary can be read, the next wake must not count this turn again.
+        accounted.delete(sessionId);
+        const log = yield* findSessionLog(profileDirectory, sessionId);
+        if (log?.file === undefined) return;
+        const last = yield* readAntigravityUsageBoundary(log.file.path);
+        if (last !== null) account(sessionId, log, last);
+      },
+      Effect.catch(() => unreadable),
+    ),
+    recover: Effect.fn("AntigravityTurnUsage.recover")(
+      function* (sessionId) {
+        const log = yield* findSessionLog(profileDirectory, sessionId);
+        if (log?.file === undefined) return undefined;
+        const known = accounted.get(sessionId);
+        if (known === undefined) {
+          const last = yield* readAntigravityUsageBoundary(log.file.path);
+          if (last !== null) account(sessionId, log, last);
+          return undefined;
+        }
+        const range = yield* readAntigravityUsageAfter(log.file.path, sessionId, known.boundary);
+        if (range === null) return undefined;
+        account(sessionId, log, range.boundary);
+        return continuesAccounting(known, log, range.boundary) ? range.usage : undefined;
+      },
+      Effect.catch(() => unreadable.pipe(Effect.as(undefined))),
+    ),
+  };
+};

@@ -20,8 +20,9 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as ToolOutputBlobStore from "../persistence/ToolOutputBlobStore.ts";
 import { JAVASCRIPT_TRIM_WHITESPACE } from "./deferredCommandMessage.ts";
-import { decodeTurnItemPayload } from "./TurnItemPayload.ts";
+import { decodeTurnItemPayload, type StoredTurnItemPayload } from "./TurnItemPayload.ts";
 import {
   ProjectionStoreReadError,
   ProjectionStoreThreadNotFoundError,
@@ -35,7 +36,7 @@ interface FindRow {
   readonly sourceItemId: TurnItemId;
 }
 interface FindPayload extends FindRow {
-  readonly payload: string;
+  readonly payload: StoredTurnItemPayload;
   readonly entryId: string;
   readonly runId: OrchestrationV2TurnItem["runId"];
   readonly type: OrchestrationV2TurnItem["type"];
@@ -284,16 +285,18 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
     const sources = yield* encodeSources(
       rows.map((row) => ({ threadId: row.sourceThreadId, id: row.sourceItemId })),
     ).pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
-    const payloads = yield* sql<{
-      thread_id: string;
-      turn_item_id: string;
-      payload_json: string;
-      entry_id: string;
-      run_id: OrchestrationV2TurnItem["runId"];
-      item_type: OrchestrationV2TurnItem["type"];
-      empty_text: number | null;
-    }>`
+    const payloads = yield* sql<
+      StoredTurnItemPayload & {
+        thread_id: string;
+        turn_item_id: string;
+        entry_id: string;
+        run_id: OrchestrationV2TurnItem["runId"];
+        item_type: OrchestrationV2TurnItem["type"];
+        empty_text: number | null;
+      }
+    >`
       SELECT item.thread_id, item.turn_item_id, item.payload_json,
+        ${sql.literal(ToolOutputBlobStore.selectToolOutput("item"))},
         COALESCE(json_extract(item.payload_json, '$.messageId'), item.turn_item_id) AS entry_id,
         json_extract(item.payload_json, '$.runId') AS run_id,
         json_extract(item.payload_json, '$.type') AS item_type,
@@ -302,6 +305,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       JOIN json_each(${sources}) AS wanted
         ON item.thread_id = json_extract(wanted.value, '$.threadId')
           AND item.turn_item_id = json_extract(wanted.value, '$.id')
+      ${sql.literal(ToolOutputBlobStore.joinToolOutput("item"))}
     `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
     const byThread = new Map<string, Map<string, (typeof payloads)[number]>>();
     for (const row of payloads) {
@@ -315,7 +319,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         ? Effect.fail(new ProjectionStoreReadError({ threadId }))
         : Effect.succeed({
             ...row,
-            payload: payload.payload_json,
+            payload,
             entryId: payload.entry_id,
             runId: payload.run_id,
             type: payload.item_type,

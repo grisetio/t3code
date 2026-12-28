@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Command, Flag } from "effect/cli";
 
+import * as ProjectionMaintenance from "../src/orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import { rebuildMessageSearch } from "../src/orchestration-v2/messageSearchIndex.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
@@ -456,6 +457,10 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
             AND stream_id IN (SELECT thread_id FROM resumable_families)`;
         }),
       );
+      // A database an older checkout seeded may predate the blob table.
+      const blobTables = yield* sql`SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'orchestration_v2_content_blobs'`;
+      if (blobTables.length > 0) yield* ProjectionMaintenance.deleteUnreferencedContentBlobs();
     }
     const left = yield* resumableThreadIds();
     if (left.length > 0) {
@@ -569,11 +574,17 @@ const pruneSnapshot = Effect.fn("pruneDevDbSnapshot")(function* (input: RunMigra
         WHERE EXISTS (
           SELECT 1 FROM json_each(scripts_json) AS script
           WHERE json_extract(script.value, '$.runOnSettle') IS NOT NULL)`;
+      // A copy taken while the host arbiter drained the live server has no arbiter to reopen it.
+      yield* sql`INSERT OR REPLACE INTO arbiter_admission_state
+        (id, generation, state, source, pending_reconcile, updated_at_unix_ms)
+        VALUES (1, 0, 'open', 'default', 0, 0)`;
       for (const table of CLEARED_TABLES) {
         yield* sql`DELETE FROM ${sql(table)}`;
       }
     }),
   );
+  // The copy takes every blob; only the kept threads' tool outputs belong in the result.
+  yield* ProjectionMaintenance.deleteUnreferencedContentBlobs();
 
   const keptProjects = yield* sql<{ title: string; threads: number }>`
     SELECT

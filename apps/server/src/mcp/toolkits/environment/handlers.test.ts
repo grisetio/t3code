@@ -1,8 +1,10 @@
 import { expect, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   CALM_HOST_PRESSURE,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  type EnvironmentRouteInput,
   type Project,
   ProjectId,
   ProviderInstanceId,
@@ -21,6 +23,7 @@ import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandE
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
 import * as Projects from "../../../project/ProjectService.ts";
+import * as EnvironmentRouter from "../../../routing/EnvironmentRouterService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -39,6 +42,8 @@ const layerEnvironment = (overrides: {
   readonly updateProjectMcpServer?: Settings.ServerSettingsService["Service"]["updateProjectMcpServer"];
   readonly consumeSecret?: SecretRequests.SecretRequests["Service"]["consume"];
   readonly settings?: typeof DEFAULT_SERVER_SETTINGS;
+  readonly choose?: EnvironmentRouter.EnvironmentRouter["Service"]["choose"];
+  readonly linked?: true;
 }) =>
   Layer.mergeAll(
     ThreadCommandExecutor.layer,
@@ -63,7 +68,12 @@ const layerEnvironment = (overrides: {
         providerSessionId: "provider:preferences",
         providerInstanceId: ProviderInstanceId.make("codex"),
       },
-      client: undefined,
+      client: overrides.linked && {
+        sessionId: AuthSessionId.make("session:linked"),
+        label: "T3 Code · Laptop",
+        access: "auto",
+        linked: true,
+      },
       capabilities: new Set(["orchestration" as const]),
       issuedAt: 0,
     }),
@@ -96,6 +106,9 @@ const layerEnvironment = (overrides: {
     }),
     Layer.mock(SecretRequests.SecretRequests)(
       overrides.consumeSecret === undefined ? {} : { consume: overrides.consumeSecret },
+    ),
+    Layer.mock(EnvironmentRouter.EnvironmentRouter)(
+      overrides.choose === undefined ? {} : { choose: overrides.choose },
     ),
     Layer.mock(HostResources.HostResources)({
       read: Effect.succeed({
@@ -140,6 +153,69 @@ it.effect("t3_environment_read says what the host can run and how the user tags 
       ),
     ),
   ),
+);
+
+it.effect(
+  "t3_environment_choose routes for this environment's agents, never for a fenced link",
+  () => {
+    const asked: Array<EnvironmentRouteInput> = [];
+    const selected = {
+      environmentId: EnvironmentId.make("environment:box"),
+      projectId: null,
+      needsClone: true,
+      score: 12,
+    };
+    const requirements = {
+      projectId,
+      requiredArch: "arm64",
+      requiredTags: ["gpu"],
+      excludeEnvironmentIds: [environmentId],
+    } as const;
+    const choose = (
+      input: typeof requirements | { readonly projectId: ProjectId },
+      linked?: true,
+    ) =>
+      EnvironmentToolkit.pipe(
+        Effect.flatMap((toolkit) =>
+          toolkit.handle("t3_environment_choose", input).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((results) => results.at(-1)?.result),
+          ),
+        ),
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+            Layer.provideMerge(
+              layerEnvironment({
+                getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
+                choose: (request) => {
+                  asked.push(request);
+                  return request.projectId === projectId
+                    ? Effect.succeed({ selected, candidates: [{ ...selected, rejections: [] }] })
+                    : Effect.fail(
+                        new EnvironmentRouter.EnvironmentRouteProjectNotFoundError({
+                          projectId: request.projectId!,
+                        }),
+                      );
+                },
+                ...(linked && { linked }),
+              }),
+            ),
+          ),
+        ),
+      );
+    return Effect.gen(function* () {
+      expect(yield* choose(requirements)).toMatchObject({ selected });
+      expect(asked).toEqual([requirements]);
+      expect(yield* choose({ projectId: ProjectId.make("project:gone") })).toMatchObject({
+        code: "invalid_request",
+      });
+      asked.length = 0;
+      // Its links are this environment's to use, not those of work another one sent here.
+      expect(yield* choose(requirements, true)).toMatchObject({ code: "capability_denied" });
+      expect(asked).toEqual([]);
+    });
+  },
 );
 
 it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it back", () => {

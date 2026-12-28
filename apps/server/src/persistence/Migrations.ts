@@ -153,6 +153,8 @@ import Migration0134 from "./Migrations/134_RefreshLinkLabelSearchText.ts";
 import Migration0135 from "./Migrations/135_ScheduledTaskGateScript.ts";
 import Migration0136 from "./Migrations/136_PeerLinkMetadata.ts";
 import Migration0137 from "./Migrations/137_DelegatedEphemeralCheckouts.ts";
+import Migration0138 from "./Migrations/138_ToolOutputBlobsAndCausationIndex.ts";
+import Migration0139 from "./Migrations/139_ArbiterAdmissionState.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -293,6 +295,8 @@ const migrationEntries = [
   [135, "ScheduledTaskGateScript", Migration0135],
   [136, "PeerLinkMetadata", Migration0136],
   [137, "DelegatedEphemeralCheckouts", Migration0137],
+  [138, "ToolOutputBlobsAndCausationIndex", Migration0138],
+  [139, "ArbiterAdmissionState", Migration0139],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

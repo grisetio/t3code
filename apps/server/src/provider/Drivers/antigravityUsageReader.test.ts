@@ -15,6 +15,7 @@ import {
   encodeAntigravityUsageCache,
   makeAntigravityUsageCache,
   readAntigravityUsage,
+  readAntigravityUsageAfter,
   readAntigravityUsageFromCache,
 } from "./antigravityUsageReader.ts";
 
@@ -416,5 +417,180 @@ describe("readAntigravityUsage", () => {
         assert.include(afterCorrupt.errors, path.join(dir, "cached-session.db"));
         assert.isFalse(reloadedCache.databases.has(path.join(dir, "cached-session.db")));
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("readAntigravityUsageAfter", () => {
+  // `gen_metadata` numbers model calls and `steps` numbers trajectory steps, so generation 1
+  // belongs to step 4 here.
+  it.effect("sums each usage once and only from rows after the boundary", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const file = path.join(yield* tempDir, "session-1.db");
+      const usage = (id: string, input: number, output: number) => [
+        ...protoNumber(2, input),
+        ...protoNumber(3, output),
+        ...protoNumber(4, 5),
+        ...protoNumber(5, 20),
+        ...protoNumber(9, 10),
+        ...protoText(11, id),
+      ];
+      const retried = [
+        ...protoNumber(1, 1026),
+        ...protoNumber(2, 12),
+        ...protoNumber(3, 3),
+        ...protoText(11, "retry-2"),
+      ];
+      const step = (body: readonly number[], retry?: readonly number[]) =>
+        new Uint8Array([
+          ...protoBytes(9, body),
+          ...(retry === undefined ? [] : protoBytes(28, protoBytes(2, retry))),
+        ]);
+      const generation = (body: readonly number[], retry?: readonly number[]) =>
+        new Uint8Array(
+          protoBytes(1, [
+            ...protoBytes(4, body),
+            ...(retry === undefined ? [] : protoBytes(17, protoBytes(2, retry))),
+            ...protoText(19, "Gemini 3 Pro"),
+          ]),
+        );
+      yield* seedDatabase(file, (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          for (const [idx, metadata] of [
+            null,
+            step(usage("response-1", 1000, 400)),
+            null,
+            null,
+            step(usage("response-2", 100, 40), retried),
+            // A checkpoint's usage is never copied to `gen_metadata`.
+            step(usage("checkpoint", 7, 11)),
+          ].entries()) {
+            yield* db.run("INSERT INTO steps VALUES (?, ?)", [idx, metadata]);
+          }
+          for (const [idx, data] of [
+            generation(usage("response-1", 1000, 400)),
+            generation(usage("response-2", 100, 40), retried),
+            // Its step has no usage yet.
+            generation(usage("response-3", 200, 60)),
+          ].entries()) {
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [idx, data]);
+          }
+        }),
+      );
+
+      const boundary = { stepIndex: 5, generationIndex: 2 };
+      const read = (stepIndex: number, generationIndex: number) =>
+        readAntigravityUsageAfter(file, "session-1", { stepIndex, generationIndex });
+      const secondTurn = {
+        usage: {
+          inputTokens: 100 + 12 + 7 + 200 + 3 * (5 + 20),
+          cachedInputTokens: 60,
+          cacheCreationTokens: 15,
+          outputTokens: 40 + 3 + 11 + 60,
+          reasoningTokens: 30,
+          models: ["gemini-3-pro", "claude-opus-4-6"],
+        },
+        boundary,
+      };
+      assert.deepStrictEqual(yield* read(1, 0), secondTurn);
+      // The first turn settled between its step and its generation; it is not counted again.
+      assert.deepStrictEqual(yield* read(1, -1), secondTurn);
+      assert.deepStrictEqual(yield* read(5, 2), { usage: undefined, boundary });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not double-count a late step whose generation was already counted", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const file = path.join(yield* tempDir, "late-step.db");
+      const usage = (id: string, input: number, output: number) => [
+        ...protoNumber(2, input),
+        ...protoNumber(3, output),
+        ...protoText(11, id),
+      ];
+      const step = (body: readonly number[]) => new Uint8Array(protoBytes(9, body));
+      const generation = (body: readonly number[]) =>
+        new Uint8Array(protoBytes(1, [...protoBytes(4, body), ...protoText(19, "Gemini 3 Pro")]));
+      yield* seedDatabase(file, (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          // Turn 1 settled after generation A wrote, before step A landed.
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            0,
+            generation(usage("resp-a", 100, 10)),
+          ]);
+        }),
+      );
+      const turn1 = yield* readAntigravityUsageAfter(file, "late-step", {
+        stepIndex: -1,
+        generationIndex: -1,
+      });
+      assert.strictEqual(turn1?.usage?.inputTokens, 100);
+      assert.deepStrictEqual(turn1?.boundary, { stepIndex: -1, generationIndex: 0 });
+
+      // Step A arrives late alongside response B before the next wake settles.
+      yield* seedDatabase(file, (db) =>
+        Effect.gen(function* () {
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [0, step(usage("resp-a", 100, 10))]);
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [1, step(usage("resp-b", 20, 5))]);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            1,
+            generation(usage("resp-b", 20, 5)),
+          ]);
+        }),
+      );
+      const turn2 = yield* readAntigravityUsageAfter(file, "late-step", turn1!.boundary);
+      assert.strictEqual(turn2?.usage?.inputTokens, 20);
+      assert.strictEqual(turn2?.usage?.outputTokens, 5);
+      const whole = yield* readAntigravityUsageAfter(file, "late-step", {
+        stepIndex: -1,
+        generationIndex: -1,
+      });
+      assert.strictEqual(whole?.usage?.inputTokens, 120);
+
+      // Same-row case: primary B and already-counted retry A share one step alongside generation B.
+      const combinedFile = path.join(yield* tempDir, "late-retry-step.db");
+      const stepWithRetry = (primary: readonly number[], retry: readonly number[]) =>
+        new Uint8Array([...protoBytes(9, primary), ...protoBytes(28, protoBytes(2, retry))]);
+      yield* seedDatabase(combinedFile, (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            0,
+            generation(usage("resp-a", 100, 10)),
+          ]);
+        }),
+      );
+      const first = yield* readAntigravityUsageAfter(combinedFile, "late-retry-step", {
+        stepIndex: -1,
+        generationIndex: -1,
+      });
+      assert.strictEqual(first?.usage?.inputTokens, 100);
+      yield* seedDatabase(combinedFile, (db) =>
+        Effect.gen(function* () {
+          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
+            0,
+            stepWithRetry(usage("resp-b", 20, 5), usage("resp-a", 100, 10)),
+          ]);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            1,
+            generation(usage("resp-b", 20, 5)),
+          ]);
+        }),
+      );
+      const next = yield* readAntigravityUsageAfter(
+        combinedFile,
+        "late-retry-step",
+        first!.boundary,
+      );
+      assert.strictEqual(next?.usage?.inputTokens, 20);
+      assert.strictEqual(next?.usage?.outputTokens, 5);
+      const combinedWhole = yield* readAntigravityUsageAfter(combinedFile, "late-retry-step", {
+        stepIndex: -1,
+        generationIndex: -1,
+      });
+      assert.strictEqual(combinedWhole?.usage?.inputTokens, 120);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -366,6 +366,8 @@ layer("066_RepairClientSettlementTimestamps", (it) => {
       assert.deepEqual(yield* snapshot, repaired);
 
       const maintenance = yield* ProjectionReplay.ProjectionReplay;
+      // The stores a rebuild runs only support the current schema.
+      yield* runMigrations();
       assert.isTrue((yield* maintenance.rebuild).valid);
       assert.deepEqual(yield* imported, expectedImported);
     }),

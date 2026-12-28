@@ -485,6 +485,31 @@ type AcpPromptOutcomeCheck = (
   options?: { readonly retired?: boolean },
 ) => Effect.Effect<AcpPromptOutcome | undefined>;
 
+/** The recorded usage of one turn. Input includes cache reads and writes, as in `TurnTokenUsage`. */
+type AcpRecordedTurnUsage = Readonly<
+  Record<
+    | "inputTokens"
+    | "cachedInputTokens"
+    | "cacheCreationTokens"
+    | "outputTokens"
+    | "reasoningTokens",
+    number
+  >
+> & { readonly models?: ReadonlyArray<string> };
+
+/**
+ * Usage an agent records itself, for turns that settle with no `session/prompt` usage: a wake
+ * continuation sends no prompt, and a turn can settle while its prompt is still open.
+ */
+export interface AcpTurnUsageFallback {
+  /** Runs before a turn's first prompt. A continuation skips it: its reply may already be recorded. */
+  readonly begin: (sessionId: string) => Effect.Effect<void>;
+  /** The turn settled with prompt usage, so what the agent recorded until now is accounted for. */
+  readonly reported: (sessionId: string) => Effect.Effect<void>;
+  /** The turn settled without it. Returns what the agent recorded since the last settled turn. */
+  readonly recover: (sessionId: string) => Effect.Effect<AcpRecordedTurnUsage | undefined>;
+}
+
 export interface AcpApprovalPresentation {
   readonly requestKind?: ProviderRequestKind;
   readonly prompt?: string;
@@ -846,6 +871,7 @@ export interface AcpAdapterV2Flavor {
   readonly hasPendingReply?: (sessionId: string) => Effect.Effect<boolean>;
   /** The model the agent ran the session's latest reply on, when ACP does not report it. */
   readonly executedModel?: (sessionId: string) => Effect.Effect<string | undefined>;
+  readonly turnUsageFallback?: AcpTurnUsageFallback;
   readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
   /** Interrupt the local prompt fiber before `session/cancel` (Grok wedged prompts). */
   readonly interruptPromptOnCancel?: boolean;
@@ -2233,6 +2259,8 @@ interface ActiveAcpTurn {
 }
 
 const PROMPT_OUTCOME_CHECK_TIMEOUT = Duration.seconds(5);
+/** Bounds `turnUsageFallback`; a turn's start and settlement wait on it. */
+const TURN_USAGE_FALLBACK_TIMEOUT = Duration.seconds(5);
 /** Bounds `readPromptBackgroundActivity`; send and steer hold runtime permits while it runs. */
 const PROMPT_BACKGROUND_ACTIVITY_READ_TIMEOUT = Duration.seconds(5);
 
@@ -10936,6 +10964,39 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         });
 
+        /** Bounded and never failing: it runs while a turn starts or settles. */
+        const useTurnUsageFallback = <A>(
+          sessionId: string,
+          use: (fallback: AcpTurnUsageFallback) => Effect.Effect<A>,
+        ) =>
+          flavor.turnUsageFallback === undefined
+            ? Effect.undefined
+            : use(flavor.turnUsageFallback).pipe(
+                Effect.timeout(TURN_USAGE_FALLBACK_TIMEOUT),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("failed to read an ACP agent's recorded usage", {
+                    driver,
+                    sessionId,
+                    cause,
+                  }).pipe(Effect.as(undefined)),
+                ),
+              );
+
+        const settleTurnTokenUsage = Effect.fnUntraced(function* (
+          sessionId: string,
+          usage: TurnTokenUsage,
+        ): Effect.fn.Return<TurnTokenUsage> {
+          if (usage.usageStatus !== "unavailable") {
+            yield* useTurnUsageFallback(sessionId, (fallback) => fallback.reported(sessionId));
+            return usage;
+          }
+          const recorded = yield* useTurnUsageFallback(sessionId, (fallback) =>
+            fallback.recover(sessionId),
+          );
+          // The record can trail the reply, so it never proves the turn's usage complete.
+          return recorded === undefined ? usage : { ...usage, ...recorded, usageStatus: "partial" };
+        });
+
         const finalizeTurn = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           status: "completed" | "interrupted" | "failed" | "cancelled",
@@ -11047,18 +11108,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? undefined
               : yield* flavor.executedModel(context.nativeThreadId);
           const settledTurn = providerTurnPayload(context, settledStatus, now);
-          const turn: OrchestrationV2ProviderTurn =
-            executedModel === undefined
-              ? settledTurn
+          const turnTokenUsage =
+            settledTurn.turnTokenUsage === undefined
+              ? undefined
+              : yield* settleTurnTokenUsage(context.nativeThreadId, settledTurn.turnTokenUsage);
+          // `executedModel` names only the latest reply's model.
+          const usedSeveralModels = (turnTokenUsage?.models?.length ?? 0) > 1;
+          const turn: OrchestrationV2ProviderTurn = {
+            ...settledTurn,
+            ...(executedModel === undefined ? {} : { model: executedModel }),
+            ...(turnTokenUsage === undefined
+              ? {}
               : {
-                  ...settledTurn,
-                  model: executedModel,
-                  ...(settledTurn.turnTokenUsage === undefined
-                    ? {}
-                    : {
-                        turnTokenUsage: { ...settledTurn.turnTokenUsage, models: [executedModel] },
-                      }),
-                };
+                  turnTokenUsage:
+                    executedModel === undefined || usedSeveralModels
+                      ? turnTokenUsage
+                      : { ...turnTokenUsage, models: [executedModel] },
+                }),
+          };
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver,
@@ -12655,6 +12722,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 : yield* flavor.watchPromptOutcome(requestedSessionId);
             context.turnOutcomeCheck = checkPromptOutcome;
             context.inactivityOutcomeCheck = checkPromptOutcome;
+            yield* useTurnUsageFallback(requestedSessionId, (fallback) =>
+              fallback.begin(requestedSessionId),
+            );
             const promptGeneration = yield* Ref.get(runtimeCallbackGeneration);
             const promptOptions = {
               dispatched: context.promptDispatched,

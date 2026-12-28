@@ -137,10 +137,20 @@ export const AttachmentCreateUploadUrlInput = Schema.Union([
   ImageAttachmentCreateUploadUrlInput,
   fileAttachmentCreateUploadUrlInput(PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES),
 ]);
-/** Uploads an agent tool prepares stay within the usual cap. */
+/** The most Git work a linked environment uploads here when no mirror carries it. */
+export const MAX_DIRECT_HANDOFF_BUNDLE_BYTES = 256 * 1024 * 1024;
+export const GIT_BUNDLE_MIME_TYPE = "application/x-git-bundle";
+/**
+ * Uploads an agent tool prepares stay within the usual cap, but for the Git bundle a linked
+ * environment moves its work in. The server refuses that size from any other caller.
+ */
 export const AgentAttachmentCreateUploadUrlInput = Schema.Union([
   ImageAttachmentCreateUploadUrlInput,
   fileAttachmentCreateUploadUrlInput(PROVIDER_SEND_TURN_MAX_FILE_BYTES),
+  Schema.Struct({
+    ...fileAttachmentCreateUploadUrlInput(MAX_DIRECT_HANDOFF_BUNDLE_BYTES).fields,
+    mimeType: Schema.Literal(GIT_BUNDLE_MIME_TYPE),
+  }),
 ]);
 export type AttachmentCreateUploadUrlInput = typeof AttachmentCreateUploadUrlInput.Type;
 

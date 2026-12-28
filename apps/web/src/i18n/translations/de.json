@@ -1836,6 +1836,26 @@
       }
     ]
   ],
+  "1205c2c6ef440888": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " Mal eine Umgebung ausgewählt"],
+        "other": [["count"], " Mal eine Umgebung ausgewählt"]
+      }
+    ]
+  ],
+  "9fd91a654f3737d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Versucht, ", ["count"], " Mal eine Umgebung auszuwählen"],
+        "other": ["Versucht, ", ["count"], " Mal eine Umgebung auszuwählen"]
+      }
+    ]
+  ],
   "26cb6119cdefb0ca": [
     [
       "count",
@@ -2761,6 +2781,7 @@
   "84d2e00915e85ac4": "Der Autorisierungsnachweis für die Umgebung konnte nicht erstellt werden.",
   "bb92b468263bf828": "Der Autorisierungsschlüssel der Umgebung konnte nicht geladen werden.",
   "10a08bee0ec77b65": "Zeitüberschreitung beim Erneuern der Zugangsdaten der Umgebung.",
+  "b554ce38015db36b": "Die Umgebung hat die Authentifizierungsanfrage abgelehnt.",
   "9c707077ee352c90": [
     "Dieser Client wird von diesem Server nicht unterstützt. Aktualisiere deine App oder verwende eine kompatible Version, um dich mit ",
     ["host"],
@@ -2962,7 +2983,6 @@
   "3db2fe8775c0c11c": "Die Umgebungssitzung wurde widerrufen.",
   "6a7eefcdebd51956": "Die Zugangsdaten der Umgebung sind ungültig.",
   "0a923bdf389555ac": "Die Zugangsdaten der Umgebung gewähren nicht den erforderlichen Zugriff.",
-  "b554ce38015db36b": "Die Umgebung hat die Authentifizierungsanfrage abgelehnt.",
   "db50d2b507e02eee": "Der Endpunkt der Umgebung wurde nicht gefunden.",
   "4ae4eca99dafb0dc": "Dieses Gerät wartet auf die Genehmigung auf dem Host.",
   "c168c9fffdde7ad8": "Die Umgebung konnte die Verbindung nicht autorisieren.",
@@ -2988,13 +3008,13 @@
     ["host"],
     ", einem anderen Rechner. Füge sie stattdessen als eigene Umgebung hinzu."
   ],
+  "515cd49a93147b17": "Dieses Gerät konnte die Kopplungsanfrage nicht signieren.",
   "a00650204a67f954": "Nur eine Adresse, die T3 Connect gefunden hat, kann direkt gekoppelt werden.",
   "3706b4712aa54731": "Verbinde dich mit dieser Umgebung, bevor du direkt koppelst.",
   "4d46008614db6682": "Verbinde dich über T3 Connect mit dieser Umgebung, bevor du direkt koppelst.",
   "19ec7f443ee94399": "Aktualisiere T3 Code in dieser Umgebung, um direkt zu koppeln.",
   "2f27f3ecb9bf8c15": ["Die Umgebung konnte keinen Kopplungscode ausstellen: ", ["cause"]],
   "fdf05ae83a79abfe": "Diese Umgebung ist nicht mehr gespeichert.",
-  "515cd49a93147b17": "Dieses Gerät konnte die Kopplungsanfrage nicht signieren.",
   "392aee0f679754d8": "Du hast dich während der Kopplung von T3 Connect abgemeldet.",
   "9e0bfb0117e752dd": "Die URL der Umgebung ist ungültig.",
   "78b74c9039fcde9a": "Nur gespeicherte Bearer-Umgebungen können bearbeitet werden.",
@@ -5510,6 +5530,20 @@
       }
     ]
   ],
+  "c615f8a09a7905c4": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Umgebung für neue Arbeit ausgewählt",
+        "declined": "Auswählen einer Umgebung für neue Arbeit abgelehnt",
+        "failed": "Umgebung für neue Arbeit konnte nicht ausgewählt werden",
+        "inProgress": "Umgebung für neue Arbeit wird ausgewählt",
+        "other": "Umgebung für neue Arbeit wird ausgewählt",
+        "stopped": "Auswählen einer Umgebung für neue Arbeit abgebrochen"
+      }
+    ]
+  ],
   "30b0370337d33f46": [
     [
       "status",
@@ -6049,6 +6083,7 @@
   "289a225a6b746ff3": "Vorschau-Tab schließen",
   "71eba0368e8e3de1": "Umgebungseinstellungen lesen",
   "4feb18d51be76d7b": "Verknüpfte Umgebungen auflisten",
+  "58496be423945964": "Umgebung für neue Arbeit auswählen",
   "5c45e4a749201072": "Verknüpfung einer Umgebung anfragen",
   "a8522353343a1b62": "Verknüpfte Umgebung entfernen",
   "4dd1e2dd1d52ded5": "Umgebungseinstellungen aktualisieren",
@@ -9200,6 +9235,7 @@
   "73ea724d46b688d0": "Seitenleiste eingeblendet",
   "1ed74c01ee24f8c4": "Seitenleiste ausgeblendet",
   "6df8a4887307f8cb": "Zu groß zum Kopieren.",
+  "b975e75b183b6fac": "Das Klonen wurde abgebrochen.",
   "749d60dc1975f103": [
     [
       "count",
@@ -11997,6 +12033,13 @@
       }
     ]
   ],
+  "3c8b1e05cbc668b3": [
+    "Das Projekt konnte nicht auf ",
+    ["machine"],
+    " geklont werden: ",
+    ["reason"]
+  ],
+  "2318cd6adae57475": "Das Projekt wurde fertig geklont, nachdem du den Entwurf verlassen hast. Öffne den Entwurf und sende erneut.",
   "c9cebcbb002b8170": "Anhänge auf diesem Rechner behalten",
   "57c5c4fe882f1167": "Entferne die Anhänge, bevor du automatisches Routing wählst, und hänge sie dann auf dem ausgewählten Rechner an.",
   "f7f2709e6c390635": "Rechner konnte nicht gewechselt werden",
@@ -18154,10 +18197,42 @@
   "96fd7b15a8863857": [["environment"], " bevorzugen"],
   "bf2c60bedab84daa": [["environment"], " seltener"],
   "5013d99244264f02": [["environment"], " nur manuell"],
+  "1ad421cc2b6dc4db": [["environment"], " konnte nicht wieder geöffnet werden"],
+  "de5d57cefc721c1d": [["environment"], " startet keine neuen Läufe"],
+  "3030ebae4d242e05": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [
+          "Der Host-Arbiter hat ihn pausiert. ",
+          ["count"],
+          " Lauf wird noch abgeschlossen. Neue Nachrichten warten, bis er wieder öffnet."
+        ],
+        "other": [
+          "Der Host-Arbiter hat ihn pausiert. ",
+          ["count"],
+          " Läufe werden noch abgeschlossen. Neue Nachrichten warten, bis er wieder öffnet."
+        ]
+      }
+    ]
+  ],
+  "0ed527227b4fb352": "Der Host-Arbiter hat ihn pausiert. Neue Nachrichten warten, bis er wieder öffnet.",
+  "274e26542048da30": "Wird wieder geöffnet…",
+  "eb09e7fd8ec540e9": "Pausierte Rechner",
   "cba32673d613be50": "Aus",
   "7cbf6648fc51999c": "Last automatisch verteilen",
   "0437f14dc850d81d": ["Lastpräferenz für ", ["environment"]],
-  "a49a651079f9664d": "Neue Threads in gemeinsamen Projekten starten auf dem Rechner mit der meisten freien CPU und dem meisten freien Speicher, gewichtet nach der Präferenz jedes Rechners.",
+  "28ad416c28a061e9": [
+    {
+      "i": 1,
+      "v": "v"
+    },
+    " wieder öffnen?"
+  ],
+  "8e5db4c66f22ae61": "Der Host-Arbiter hat diesen Rechner pausiert und nutzt möglicherweise noch seinen Speicher. Wenn du ihn wieder öffnest, verliert der Arbiter die Kontrolle und alle wartenden Läufe starten, was den Arbeitsspeicher des Rechners erschöpfen kann. Öffne ihn nur, wenn der Arbiter hängt oder nicht mehr läuft.",
+  "cc8ca6ff369ca366": "Trotzdem wieder öffnen",
+  "6e70a29ebf3428b9": "Neue Threads in gemeinsamen Projekten starten auf dem Rechner mit der meisten freien CPU und dem meisten freien Speicher, gewichtet nach der Präferenz jedes Rechners. Ein verknüpfter Rechner ohne das Projekt klont es beim Senden. Agenten, die einen Rechner auswählen, nutzen dieselben Präferenzen.",
   "eee9cceb562f819c": "Diese Einstellung konnte nicht geändert werden.",
   "d05c902c7595fac6": "Agenten auf diesem Computer ausführen. Ausschalten, um T3 Code nur mit Remote-Umgebungen zu nutzen.",
   "6dae9abc78e31699": "Ausgeschaltet. Agenten laufen nur in Remote-Umgebungen.",

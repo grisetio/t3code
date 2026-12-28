@@ -15,8 +15,10 @@ import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
 import * as Project from "../../../project/ProjectService.ts";
+import * as EnvironmentRouter from "../../../routing/EnvironmentRouterService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
+import { assertNotLinked } from "../../linkOrigin.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
@@ -318,6 +320,20 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         hostCapabilities: yield* hostCapabilities.get,
         ...(current.environmentTags.length === 0 ? {} : { tags: current.environmentTags }),
       };
+    }),
+  ),
+  t3_environment_choose: McpToolAccess.reads((requirements) =>
+    Effect.gen(function* () {
+      const caller = yield* access;
+      yield* assertNotLinked(caller, "use this environment's links");
+      const router = yield* EnvironmentRouter.EnvironmentRouter;
+      return yield* router.choose(requirements).pipe(
+        Effect.catchTags({
+          EnvironmentRouteProjectNotFoundError: ({ message }) => Effect.fail(invalid(message)),
+          EnvironmentRoutingError: ({ message }) =>
+            Effect.fail(new OrchestratorMcpFailure({ code: "orchestration_error", message })),
+        }),
+      );
     }),
   ),
   t3_environment_preferences_update: McpToolAccess.writesEnvironment((patch, check) =>

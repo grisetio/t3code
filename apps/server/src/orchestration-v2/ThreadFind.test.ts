@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
@@ -340,6 +341,33 @@ describe("V2 thread find", () => {
         (yield* projection.searchThread({ threadId, query: "check", index: 99 })).activeIndex,
         3,
       );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("hides an empty reply's fallback for a page rendered in an offloaded output", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      const reply = item("reply", 2, "");
+      const toolCall = (output: object): OrchestrationV2TurnItem => ({
+        ...reply,
+        id: TurnItemId.make("render"),
+        ordinal: 1,
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__html_render",
+        input: {},
+        output: { ...output, content: [{ type: "text", text: "x".repeat(20_000) }] },
+      });
+      yield* putItems([toolCall({}), reply]);
+      const search = projection.searchThread({ threadId, query: "empty response" });
+      assert.equal((yield* search).totalMatches, 1);
+      const htmlRender = { attachmentId: "thread-find-page", title: "Page", height: 300 };
+      yield* putItems([toolCall({ structuredContent: { htmlRender } })], "rendered");
+      const blobs = yield* Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`SELECT sha256 FROM orchestration_v2_content_blobs`,
+      );
+      assert.lengthOf(blobs, 2);
+      assert.equal((yield* search).totalMatches, 0);
     }).pipe(Effect.provide(layerTest)),
   );
 

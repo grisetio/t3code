@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -36,6 +38,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
+import { makeTurnInput } from "../../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
@@ -1423,6 +1426,89 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         );
         expect(levelOf(yield* h.instance.snapshot.getSnapshot, "gemini-test-low")).toBe("high");
         yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "reads a turn's usage from the profile's session log when its prompt reports none",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const threadId = ThreadId.make("thread-antigravity-recorded-usage");
+        const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-usage-" }),
+        });
+        const session = yield* h.instance.orchestrationAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-antigravity-usage"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const events = yield* Stream.toQueue(session.events, { capacity: "unbounded" });
+        const settledUsage = Effect.fn("settledUsage")(function* (ordinal: number) {
+          yield* session.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId: h.instance.instanceId,
+              runtimePolicy,
+              modelSelection,
+              now,
+              ordinal,
+            }),
+          );
+          const seen = yield* Stream.fromQueue(events).pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          );
+          const settled = [...seen].findLast((event) => event.type === "provider_turn.updated");
+          return settled?.type === "provider_turn.updated"
+            ? settled.providerTurn.turnTokenUsage
+            : undefined;
+        });
+
+        const conversations = h.path.join(h.profileDirectory, "antigravity-acp", "conversations");
+        yield* h.fs.makeDirectory(conversations, { recursive: true });
+        // The mock agent reports no prompt usage, and this turn leaves no log either.
+        const unavailable = {
+          usageScope: "main_agent",
+          usageStatus: "unavailable",
+          hasSubagents: false,
+        };
+        expect(yield* settledUsage(1)).toEqual(unavailable);
+
+        const log = new NodeSqlite.DatabaseSync(
+          h.path.join(conversations, `${providerThread.nativeThreadRef?.nativeId}.db`),
+        );
+        try {
+          log.exec(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)",
+          );
+          // Field 9 is the usage: 90 uncached input, 12 output, 30 cached input.
+          log
+            .prepare("INSERT INTO steps VALUES (0, 15, ?)")
+            .run(new Uint8Array([0x4a, 0x06, 0x10, 90, 0x18, 12, 0x28, 30]));
+        } finally {
+          log.close();
+        }
+        expect(yield* settledUsage(2)).toEqual({
+          ...unavailable,
+          usageStatus: "partial",
+          inputTokens: 120,
+          cachedInputTokens: 30,
+          cacheCreationTokens: 0,
+          outputTokens: 12,
+          reasoningTokens: 0,
+        });
       }),
   );
 

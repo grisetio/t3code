@@ -665,6 +665,7 @@ export interface ServerConfigSubscriptionOptions {
   readonly environmentThemes?: boolean | ((target: ConnectionTarget) => boolean);
   readonly usageLimitSources?: boolean;
   readonly hostPressure?: boolean;
+  readonly arbiterAdmission?: boolean;
   readonly usageLimitsCommand?: boolean;
   readonly providerCatalogsOnDemand?: boolean;
   readonly providerCatalogDigests?: boolean;
@@ -790,12 +791,13 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
     ) {
       // A cached stall would read as a fresh freeze on the next launch, and
       // serverTime changes every connect, which would rewrite the cache each time.
-      // Pressure is live-only.
+      // Pressure and admission are live-only.
       const {
         environmentThemes: _themes,
         usageLimitSources: _sources,
         lastEventLoopStall: _stall,
         hostPressure: _pressure,
+        arbiterAdmission: _admission,
         serverTime: _serverTime,
         ...cacheable
       } = config;
@@ -883,6 +885,7 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
       ...(environmentThemes ? { environmentThemes: true } : {}),
       ...(subscription.usageLimitSources === true ? { usageLimitSources: true } : {}),
       ...(subscription.hostPressure === true ? { hostPressure: true } : {}),
+      ...(subscription.arbiterAdmission === true ? { arbiterAdmission: true } : {}),
       ...(subscription.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
       ...(subscription.providerCatalogsOnDemand === true ? { providerCatalogsOnDemand: true } : {}),
       ...(subscription.providerCatalogDigests === true ? { providerCatalogDigests: true } : {}),
@@ -1290,6 +1293,7 @@ export function createServerEnvironmentAtoms<R, E>(
     readonly environmentThemes?: ServerConfigSubscriptionOptions["environmentThemes"];
     readonly usageLimitSources?: boolean;
     readonly hostPressure?: boolean;
+    readonly arbiterAdmission?: boolean;
     readonly usageLimitsCommand?: boolean;
     readonly providerCatalogsOnDemand?: boolean;
     readonly providerCatalogDigests?: boolean;
@@ -1328,6 +1332,7 @@ export function createServerEnvironmentAtoms<R, E>(
               : {}),
             ...(options.usageLimitSources === true ? { usageLimitSources: true } : {}),
             ...(options.hostPressure === true ? { hostPressure: true } : {}),
+            ...(options.arbiterAdmission === true ? { arbiterAdmission: true } : {}),
             ...(options.usageLimitsCommand === true ? { usageLimitsCommand: true } : {}),
             ...(options.providerCatalogsOnDemand === true
               ? { providerCatalogsOnDemand: true }
@@ -1979,6 +1984,13 @@ export function createServerEnvironmentAtoms<R, E>(
       );
     },
   });
+  const arbiterStatus = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:server:arbiter-status",
+    tag: WS_METHODS.arbiterStatus,
+    idleTtlMs: 0,
+    staleTimeMs: 5_000,
+    refreshIntervalMs: 5_000,
+  });
 
   return {
     configValueAtom,
@@ -2146,6 +2158,23 @@ export function createServerEnvironmentAtoms<R, E>(
       staleTimeMs: 5_000,
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
+    }),
+    /** Asks this environment, and it the ones it links to, which should take a new run. */
+    routeChoice: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:route-choice",
+      idleTtlMs: 0,
+      staleTimeMs: 5_000,
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.environmentRouteChoose>) =>
+        request(WS_METHODS.environmentRouteChoose, input).pipe(Effect.timeout("8 seconds")),
+    }),
+    /** Mount it only while `arbiterAdmission` reports a drain: it follows the runs left to finish. */
+    arbiterStatus,
+    reopenArbiter: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:reopen-arbiter",
+      tag: WS_METHODS.arbiterReopen,
+      concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
+      onSettled: ({ environmentId }, registry) =>
+        Effect.sync(() => registry.refresh(arbiterStatus({ environmentId, input: {} }))),
     }),
     /** The same snapshot, refreshed while a thread's details card shows machine load. */
     liveHostResources: createEnvironmentQueryAtomFamily(runtime, {

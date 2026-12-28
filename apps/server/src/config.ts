@@ -5,10 +5,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as LogLevel from "effect/LogLevel";
 import * as Path from "effect/Path";
-import type * as Redacted from "effect/Redacted";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
-import type { OtlpEndpointSource } from "@t3tools/contracts";
+import type { OtlpEndpointSource, ServerSettings } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
@@ -112,6 +113,13 @@ export class ServerConfig extends Context.Service<
     readonly logWebSocketEvents: boolean;
     readonly tailscaleServeEnabled: boolean;
     readonly tailscaleServePort: number;
+    /**
+     * What the host's memory arbiter signs in to `/api/arbiter/*` with. Unset, or shorter than
+     * `MIN_ARBITER_TOKEN_CHARACTERS`, refuses it.
+     */
+    readonly arbiterToken?: Redacted.Redacted<string> | undefined;
+    /** The arbiter's own status, polled to notice a drain it has not announced here. */
+    readonly arbiterStatusUrl?: string | undefined;
   }
 >()("t3/config/ServerConfig") {
   static readonly layerTest = (
@@ -119,6 +127,8 @@ export class ServerConfig extends Context.Service<
     baseDirOrPrefix: string | { readonly prefix: string },
   ) => layerTest(cwd, baseDirOrPrefix);
 }
+
+export const MIN_ARBITER_TOKEN_CHARACTERS = 32;
 
 export const sampleRoutineSpans = (config: ServerConfig["Service"]) =>
   config.traceTimingEnabled && LogLevel.isGreaterThanOrEqualTo(config.traceMinLevel, "Info");
@@ -301,4 +311,96 @@ export const resolveStaticDir = Effect.fn(function* () {
     return monorepoClient;
   }
   return undefined;
+});
+
+/** The Git server moved work goes through: each repository is `<url>/<slug>.git`. */
+export interface HandoffGitMirror {
+  readonly url: string;
+  readonly token: Redacted.Redacted | undefined;
+}
+
+export class HandoffGitMirrorConfigError extends Schema.TaggedError<HandoffGitMirrorConfigError>()(
+  "HandoffGitMirrorConfigError",
+  {
+    problem: Schema.Literals(["url", "cleartext", "token", "token-file", "token-without-url"]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    switch (this.problem) {
+      case "url":
+        return "The handoff Git mirror's address must be an https URL without a login, query or fragment.";
+      case "cleartext":
+        return "The handoff Git mirror has a token, so its address must use https.";
+      case "token":
+        return "The handoff Git mirror's token has spaces or control characters.";
+      case "token-file":
+        return "The file T3CODE_HANDOFF_GIT_MIRROR_TOKEN_FILE names could not be read.";
+      case "token-without-url":
+        return "T3CODE_HANDOFF_GIT_MIRROR_TOKEN and T3CODE_HANDOFF_GIT_MIRROR_TOKEN_FILE apply only to T3CODE_HANDOFF_GIT_MIRROR_URL. Set that too.";
+    }
+  }
+}
+
+const LOOPBACK_MIRROR_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+/**
+ * The mirror this environment uses, or undefined when none is configured. The host's variables
+ * replace both settings: a client that can write settings must not send the host's token elsewhere.
+ */
+export const resolveHandoffGitMirror = Effect.fn("ServerConfig.resolveHandoffGitMirror")(function* (
+  settings: Pick<ServerSettings, "handoffGitMirrorUrl" | "handoffGitMirrorToken">,
+): Effect.fn.Return<
+  HandoffGitMirror | undefined,
+  HandoffGitMirrorConfigError,
+  FileSystem.FileSystem
+> {
+  const environment = yield* HostProcess.Environment;
+  const variable = (name: string) => environment[name]?.trim() || undefined;
+  const hostUrl = variable("T3CODE_HANDOFF_GIT_MIRROR_URL");
+  const hostToken = variable("T3CODE_HANDOFF_GIT_MIRROR_TOKEN");
+  const hostTokenFile = variable("T3CODE_HANDOFF_GIT_MIRROR_TOKEN_FILE");
+  const address = hostUrl ?? settings.handoffGitMirrorUrl;
+  if (address === "") return undefined;
+  if (
+    hostUrl === undefined &&
+    settings.handoffGitMirrorToken === "" &&
+    (hostToken !== undefined || hostTokenFile !== undefined)
+  ) {
+    return yield* new HandoffGitMirrorConfigError({ problem: "token-without-url" });
+  }
+  const url = URL.canParse(address) ? new URL(address) : undefined;
+  if (
+    url === undefined ||
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username !== "" ||
+    url.password !== "" ||
+    /[?#]/.test(address)
+  ) {
+    return yield* new HandoffGitMirrorConfigError({ problem: "url" });
+  }
+  const token =
+    hostUrl === undefined
+      ? settings.handoffGitMirrorToken
+      : (hostToken ??
+        (hostTokenFile === undefined
+          ? ""
+          : yield* FileSystem.FileSystem.pipe(
+              Effect.flatMap((fileSystem) => fileSystem.readFileString(hostTokenFile)),
+              Effect.map((content) => content.trim()),
+              Effect.filterOrFail((content) => content !== ""),
+              Effect.mapError(
+                (cause) => new HandoffGitMirrorConfigError({ problem: "token-file", cause }),
+              ),
+            )));
+  if (/[^\x21-\x7e]/.test(token)) {
+    return yield* new HandoffGitMirrorConfigError({ problem: "token" });
+  }
+  if (token !== "" && url.protocol === "http:" && !LOOPBACK_MIRROR_HOSTS.has(url.hostname)) {
+    return yield* new HandoffGitMirrorConfigError({ problem: "cleartext" });
+  }
+  return {
+    url: `${url.origin}${url.pathname.replace(/\/+$/, "")}`,
+    token: token === "" ? undefined : Redacted.make(token),
+  };
 });

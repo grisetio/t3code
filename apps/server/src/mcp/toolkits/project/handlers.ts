@@ -794,12 +794,16 @@ const handlersWith = (
             code: "invalid_request",
             message: "The project was not found.",
           });
+        const bundle = input.bundle ?? input.mirrorBundle;
         if (input.subagentBranches?.length && input.bundle === undefined)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
-            message: "Subagent branches require a Git bundle.",
+            message:
+              input.mirrorBundle === undefined
+                ? "Subagent branches require a Git bundle."
+                : "The subagent branches of a mirror bundle go in mirrorBundle.",
           });
-        if (input.worktreePath !== undefined && input.bundle !== undefined)
+        if (input.worktreePath !== undefined && bundle !== undefined)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
             message: "A bundle lands in a new worktree; omit worktreePath.",
@@ -858,7 +862,7 @@ const handlersWith = (
             });
           }
         });
-        const bundle = input.bundle;
+        const subagentBranches = input.subagentBranches ?? input.mirrorBundle?.subagentBranches;
         const workspace =
           bundle === undefined
             ? undefined
@@ -868,14 +872,15 @@ const handlersWith = (
                 handoffId: input.source.handoffId,
                 fenced: linkOrigin !== undefined && linkOriginIsFenced(linkOrigin),
                 bundle,
-                subagentBranches: input.subagentBranches,
+                subagentBranches,
                 uploadOwner: McpInvocationContext.pendingUploadOwner(scope),
               });
         // A moved thread keeps its group only where Thread groups is on.
-        const { group, ...moved } = input;
-        return yield* imports
+        const { group, mirrorBundle, ...moved } = input;
+        const imported = yield* imports
           .importThread({
             ...moved,
+            ...(subagentBranches === undefined ? {} : { subagentBranches }),
             ...(scope.threadGroups === true && group !== undefined ? { group } : {}),
             ...(worktreePath === undefined ? {} : { worktreePath }),
             runtimeMode: offeredMode,
@@ -898,6 +903,14 @@ const handlersWith = (
                   }),
             ),
           );
+        // Also on a replay: the import that landed may have been cut off before this.
+        if (mirrorBundle !== undefined)
+          yield* handoffs.discardMirrorBundle({
+            repoRoot: project.workspaceRoot,
+            handoffId: input.source.handoffId,
+            bundle: mirrorBundle,
+          });
+        return imported;
       }),
     // A moved thread carries the link that moved it, like a launch.
     "stamped",

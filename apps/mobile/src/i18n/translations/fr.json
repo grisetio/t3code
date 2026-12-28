@@ -6678,6 +6678,26 @@
       }
     ]
   ],
+  "1205c2c6ef440888": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Environnement choisi ", ["count"], " fois"],
+        "other": ["Environnement choisi ", ["count"], " fois"]
+      }
+    ]
+  ],
+  "9fd91a654f3737d8": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Tentative de choix d’un environnement ", ["count"], " fois"],
+        "other": ["Tentative de choix d’un environnement ", ["count"], " fois"]
+      }
+    ]
+  ],
   "26cb6119cdefb0ca": [
     [
       "count",
@@ -7584,6 +7604,7 @@
   "84d2e00915e85ac4": "Impossible de créer la preuve d’autorisation de l’environnement.",
   "bb92b468263bf828": "Impossible de charger la clé d’autorisation de l’environnement.",
   "10a08bee0ec77b65": "Délai dépassé lors du renouvellement des identifiants de l’environnement.",
+  "b554ce38015db36b": "L’environnement a rejeté la demande d’authentification.",
   "9c707077ee352c90": [
     "Ce client n’est pas pris en charge par ce serveur. Mettez à jour votre app ou utilisez une version compatible pour vous connecter à ",
     ["host"],
@@ -7784,7 +7805,6 @@
   "3db2fe8775c0c11c": "La session de l’environnement a été révoquée.",
   "6a7eefcdebd51956": "Les identifiants de l’environnement ne sont pas valides.",
   "0a923bdf389555ac": "Les identifiants de l’environnement n’accordent pas l’accès requis.",
-  "b554ce38015db36b": "L’environnement a rejeté la demande d’authentification.",
   "db50d2b507e02eee": "Le point de terminaison de l’environnement est introuvable.",
   "4ae4eca99dafb0dc": "Cet appareil attend une approbation sur l’hôte.",
   "c168c9fffdde7ad8": "L’environnement n’a pas pu autoriser la connexion.",
@@ -7810,13 +7830,13 @@
     ["host"],
     ", une autre machine. Ajoutez-la plutôt comme environnement distinct."
   ],
+  "515cd49a93147b17": "Cet appareil n’a pas pu signer la demande d’association.",
   "a00650204a67f954": "Seule une adresse trouvée par T3 Connect peut être associée directement.",
   "3706b4712aa54731": "Connectez-vous à cet environnement avant de l’associer directement.",
   "4d46008614db6682": "Connectez-vous à cet environnement via T3 Connect avant de l’associer directement.",
   "19ec7f443ee94399": "Mettez à jour T3 Code sur cet environnement pour l’associer directement.",
   "2f27f3ecb9bf8c15": ["L’environnement n’a pas pu émettre de code d’association : ", ["cause"]],
   "fdf05ae83a79abfe": "Cet environnement n’est plus enregistré.",
-  "515cd49a93147b17": "Cet appareil n’a pas pu signer la demande d’association.",
   "392aee0f679754d8": "Vous vous êtes déconnecté de T3 Connect pendant l’association.",
   "9e0bfb0117e752dd": "L’URL de l’environnement n’est pas valide.",
   "78b74c9039fcde9a": "Seuls les environnements bearer enregistrés peuvent être modifiés.",
@@ -10267,6 +10287,20 @@
       }
     ]
   ],
+  "c615f8a09a7905c4": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Environnement choisi pour le nouveau travail",
+        "declined": "Refus de choisir un environnement pour le nouveau travail",
+        "failed": "Impossible de choisir un environnement pour le nouveau travail",
+        "inProgress": "Choix d’un environnement pour le nouveau travail",
+        "other": "Choix d’un environnement pour le nouveau travail",
+        "stopped": "Arrêt du choix d’un environnement pour le nouveau travail"
+      }
+    ]
+  ],
   "30b0370337d33f46": [
     [
       "status",
@@ -10787,6 +10821,7 @@
   "289a225a6b746ff3": "Fermer un onglet d’aperçu",
   "71eba0368e8e3de1": "Lire les préférences de l’environnement",
   "4feb18d51be76d7b": "Lister les environnements associés",
+  "58496be423945964": "Choisir un environnement pour le nouveau travail",
   "5c45e4a749201072": "Demander l’association d’un environnement",
   "a8522353343a1b62": "Oublier un environnement associé",
   "4dd1e2dd1d52ded5": "Mettre à jour les préférences de l’environnement",

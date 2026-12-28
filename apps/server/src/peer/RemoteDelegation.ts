@@ -62,7 +62,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as HandoffGit from "./handoff/HandoffGit.ts";
-import { makeBundleUpload } from "./handoff/ThreadHandoff.ts";
+import { makeBundleTransport } from "./handoff/ThreadHandoff.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
@@ -185,7 +185,7 @@ export const validateCheckoutRequest = (
 
 const make = Effect.gen(function* () {
   const git = yield* HandoffGit.HandoffGit;
-  const upload = yield* makeBundleUpload;
+  const bundles = yield* makeBundleTransport;
   const fileSystem = yield* FileSystem.FileSystem;
   const followRetry = yield* FollowRetrySchedule;
   const assertAccountAllowed = yield* makeAccountCheck;
@@ -305,14 +305,9 @@ const make = Effect.gen(function* () {
     mode: DelegatedCheckoutSyncMode,
     request: Omit<DelegatedCheckoutLaunchInput, "checkout" | "sourceRepository">,
   ) {
-    const peer = yield* links
-      .resolve(environmentId)
-      .pipe(
-        Effect.mapError(
-          (error) =>
-            new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
-        ),
-      );
+    const notSent = (error: { readonly message: string }) =>
+      new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message });
+    const peer = yield* links.resolve(environmentId).pipe(Effect.mapError(notSent));
     if (peer.capabilities.remoteDelegatedCheckout !== true) {
       return yield* new OrchestratorMcpFailure({
         code: "invalid_request",
@@ -341,24 +336,30 @@ const make = Effect.gen(function* () {
     const outDir = yield* fileSystem
       .makeTempDirectoryScoped({ prefix: "t3-delegate-" })
       .pipe(Effect.mapError(unavailable));
+    const route = yield* bundles
+      .routeTo(environmentId, Effect.succeed(identity.canonicalKey))
+      .pipe(Effect.mapError(notSent));
     const packed = yield* git
-      .packDelegatedCheckout({ cwd, mode, outDir })
+      .packDelegatedCheckout({ cwd, mode, outDir, maxBundleBytes: route.maxBundleBytes })
       .pipe(
         Effect.mapError(
           (error) =>
             new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
         ),
       );
-    const bundleAttachmentId = yield* upload(scope, environmentId, {
-      bundlePath: packed.bundlePath,
-      bundleBytes: packed.checkout.bundleByteSize,
-      snapshot: packed.checkout.snapshotCommit,
-    }).pipe(
-      Effect.mapError(
-        (error) =>
-          new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
-      ),
-    );
+    const sent = yield* bundles
+      .send(
+        scope,
+        environmentId,
+        route,
+        HandoffGit.delegatedMirrorRef(request.delegatedFrom, packed.checkout.bundleSha256),
+        {
+          bundlePath: packed.bundlePath,
+          bundleBytes: packed.checkout.bundleByteSize,
+          snapshot: packed.checkout.snapshotCommit,
+        },
+      )
+      .pipe(Effect.mapError(notSent));
     return yield* forwarding
       .call(scope, ProjectToolkit.tools.t3_delegated_checkout_launch, environmentId, {
         ...request,
@@ -370,17 +371,21 @@ const make = Effect.gen(function* () {
         },
         checkout: {
           ...packed.checkout,
-          bundleAttachmentId,
+          ...("attachmentId" in sent
+            ? { bundleAttachmentId: sent.attachmentId }
+            : { mirrorBundle: sent.mirrorBundle }),
           ...(subdirectory ? { repositorySubdirectory: subdirectory } : {}),
         },
       })
       .pipe(
         Effect.onError(() =>
-          forwarding
-            .call(scope, AttachmentToolkit.tools.t3_attachment_discard, environmentId, {
-              attachmentId: bundleAttachmentId,
-            })
-            .pipe(Effect.ignore),
+          "attachmentId" in sent
+            ? forwarding
+                .call(scope, AttachmentToolkit.tools.t3_attachment_discard, environmentId, {
+                  attachmentId: sent.attachmentId,
+                })
+                .pipe(Effect.ignore)
+            : Effect.void,
         ),
       );
   }, Effect.scoped);
