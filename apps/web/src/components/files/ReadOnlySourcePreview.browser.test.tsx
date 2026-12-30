@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { render } from "../../../test/render";
@@ -222,5 +222,32 @@ describe("ReadOnlySourcePreview", () => {
     await vi.waitFor(() =>
       expect(document.querySelector("[data-file-selection-toolbar]")).toBeNull(),
     );
+
+    // Android can collapse the selection between a tap's pointerdown and its click.
+    const touch = (type: string, target: HTMLElement) =>
+      target.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          isPrimary: true,
+          pointerId: 7,
+          pointerType: "touch",
+        }),
+      );
+    touch("pointerdown", scroller);
+    document.getSelection()!.setBaseAndExtent(startNode, 0, startNode, 4);
+    touch("pointercancel", scroller);
+    const touchQuoteButton = page.getByRole("button", { name: "Quote selection in composer" });
+    await expect.element(touchQuoteButton).toBeVisible();
+    const pressed = touchQuoteButton.element() as HTMLElement;
+    touch("pointerdown", pressed);
+    document.getSelection()!.removeAllRanges();
+    touch("pointerup", pressed);
+    pressed.click();
+    expect(onQuoteSelection).toHaveBeenLastCalledWith({
+      startLine: 2,
+      endLine: 2,
+      contents: source,
+    });
   });
 });
