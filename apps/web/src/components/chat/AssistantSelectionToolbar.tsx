@@ -18,10 +18,12 @@ import { isEditableFocused } from "~/lib/editableFocus";
 import {
   isSelectionRectVisible,
   observeSelectionActions,
-  resolveSelectionToolbarMaxWidth,
-  resolveSelectionToolbarPosition,
+  placeSelectionToolbar,
+  type SelectionInputMode,
+  type TouchSelectionToolbarPlacement,
 } from "~/lib/selectionActions";
 import { useOwnerWindow } from "~/lib/ownerWindow";
+import { cn } from "~/lib/utils";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import { Button } from "../ui/button";
 import { usePortalContainer } from "../ui/portal-container";
@@ -30,6 +32,7 @@ import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread
 export function AssistantSelectionToolbar({
   viewport,
   threadRef,
+  bottomInset,
   onCite,
   getShortcutContext,
   onAskInSideChat,
@@ -37,6 +40,8 @@ export function AssistantSelectionToolbar({
 }: {
   viewport: HTMLElement | null;
   threadRef: ScopedThreadRef;
+  /** Height the composer covers at the bottom of `viewport`. */
+  bottomInset: number;
   onCite?: (citation: AssistantCitation, sourceAnchor: AssistantCitationSourceAnchor) => boolean;
   getShortcutContext?: ((target?: EventTarget | null) => ShortcutMatchContext) | undefined;
   /** Starts a side chat whose unsent draft cites the selection; false keeps the selection. */
@@ -49,13 +54,12 @@ export function AssistantSelectionToolbar({
 }) {
   const [selection, setSelection] = useState<{
     citation: AssistantCitation;
-    placement: Pick<
-      Parameters<typeof resolveSelectionToolbarPosition>[0],
-      "bounds" | "selection" | "anchorLeft"
-    >;
+    inputMode: SelectionInputMode;
+    placement: Parameters<typeof placeSelectionToolbar>[1]["placement"];
     sourceAnchor: AssistantCitationSourceAnchor;
   } | null>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
+  const previousTouchPlacementRef = useRef<TouchSelectionToolbarPlacement | null>(null);
   const citeButtonRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<ReturnType<typeof observeSelectionActions> | null>(null);
   const backgroundThread = use(BackgroundThreadContext);
@@ -105,26 +109,23 @@ export function AssistantSelectionToolbar({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the toolbar DOM node and places it beside the selection before paint; its size follows the actions shown
   useLayoutEffect(() => {
     const toolbar = toolbarRef.current;
-    if (!toolbar || !selection) return;
-    const viewport = { width: view.innerWidth, height: view.innerHeight };
-    // Set before measuring: a narrow timeline wraps the actions, which changes the height, and
-    // an earlier position near the right edge would wrap them sooner.
-    toolbar.style.left = "0px";
-    toolbar.style.maxWidth = `${resolveSelectionToolbarMaxWidth({ bounds: selection.placement.bounds, viewport })}px`;
-    const position = resolveSelectionToolbarPosition({
-      ...selection.placement,
-      size: { width: toolbar.offsetWidth, height: toolbar.offsetHeight },
-      viewport,
-    });
-    toolbar.style.left = `${position.x}px`;
-    toolbar.style.top = `${position.y}px`;
+    previousTouchPlacementRef.current =
+      toolbar && selection
+        ? placeSelectionToolbar(toolbar, {
+            view,
+            placement: selection.placement,
+            inputMode: selection.inputMode,
+            bottomInset,
+            previousPlacement: previousTouchPlacementRef.current,
+          })
+        : null;
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to document selectionchange and keydown to track text selections in the viewport
   useEffect(() => {
     if (!viewport) return;
     const clear = () => setSelection(null);
-    const update = () => {
+    const update = (inputMode: SelectionInputMode) => {
       const nativeSelection = view.getSelection();
       const captured = captureAssistantTextSelection(viewport, nativeSelection);
       const messageId = captured?.source.dataset.assistantCitationSource;
@@ -185,6 +186,7 @@ export function AssistantSelectionToolbar({
         return;
       }
       setSelection({
+        inputMode,
         sourceAnchor: { source: captured.source, range: captured.range, viewport },
         citation: {
           version: 1,
@@ -246,12 +248,17 @@ export function AssistantSelectionToolbar({
     dismiss();
   };
   if (!onCite && !onAskInSideChat && !readable) return null;
+  const touch = selection.inputMode === "touch";
+  const buttonSize = touch ? "touch" : "sm";
   return createPortal(
     <div
       ref={toolbarRef}
       role="toolbar"
       aria-label={gt`Selection actions`}
-      className="fixed z-50 flex flex-wrap gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+      className={cn(
+        "fixed z-50 flex rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg",
+        touch ? "touch-pan-x flex-nowrap gap-1 overflow-x-auto" : "flex-wrap gap-0.5",
+      )}
       onPointerDown={(event) => event.preventDefault()}
       onKeyDown={(event) => {
         event.stopPropagation();
@@ -265,7 +272,7 @@ export function AssistantSelectionToolbar({
         <Button
           ref={citeButtonRef}
           type="button"
-          size="sm"
+          size={buttonSize}
           variant="ghost"
           disabled={tooLong}
           data-assistant-cite-action={hiddenThread ? undefined : tooLong ? "disabled" : "enabled"}
@@ -279,18 +286,24 @@ export function AssistantSelectionToolbar({
         </Button>
       ) : null}
       {onAskInSideChat ? (
-        <Button type="button" size="sm" variant="ghost" disabled={tooLong} onClick={askInSideChat}>
+        <Button
+          type="button"
+          size={buttonSize}
+          variant="ghost"
+          disabled={tooLong}
+          onClick={askInSideChat}
+        >
           <MessagesSquareIcon aria-hidden="true" />
           {gt`Ask in side chat`}
         </Button>
       ) : null}
       {readable ? (
-        <Button type="button" size="sm" variant="ghost" onClick={read}>
+        <Button type="button" size={buttonSize} variant="ghost" onClick={read}>
           <Volume2Icon aria-hidden="true" />
           {gt`Read from here`}
         </Button>
       ) : null}
     </div>,
-    portalContainer ?? document.body,
+    portalContainer ?? view.document.body,
   );
 }
