@@ -1193,9 +1193,12 @@ export const make = Effect.gen(function* () {
         proofKeyThumbprint,
         ttl: RENEWABLE_ACCESS_TOKEN_TTL,
         renewalWindow: RENEWABLE_SESSION_WINDOW,
+        allowBearerUpgrade: ManagedLimits.allowsRemoteClients(managedPolicy),
         consumeProof,
       })
       .pipe(
+        // Renewal only updates an existing live row, so a prior revoke wins without an issue guard.
+        connectTrustLock.withPermits(1),
         Effect.mapError((cause) =>
           isServerAuthCredentialError(cause) || isServerAuthInternalError(cause)
             ? cause
@@ -1760,6 +1763,7 @@ export const make = Effect.gen(function* () {
     return current.value;
   });
 
+  const linksDisabled = managedPolicy.document?.limits?.linkedEnvironments === false;
   const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
     const token = parseBearerToken(request);
     if (token === null) return Effect.fail(new ServerAuthMissingCredentialError({}));
@@ -1781,6 +1785,8 @@ export const make = Effect.gen(function* () {
             peerLink: session.peerLink === true,
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;
+          // Every link route refuses the call next, so a check never keeps a switched-off link alive.
+          if (linksDisabled) return { ...client, linkExpiresAt: DateTime.toUtc(session.expiresAt) };
           return {
             ...client,
             linkExpiresAt: yield* renewPeerLinkSession(session.sessionId, session.expiresAt),

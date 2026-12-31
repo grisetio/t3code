@@ -363,6 +363,11 @@ type RelayHttpRequestError =
 export class ManagedRelayDpopSigner extends Context.Service<
   ManagedRelayDpopSigner,
   {
+    /**
+     * Whether the key outlives a restart. Left out where the platform cannot promise it: then no
+     * live bearer is bound to the key, since losing the key would lock the client out.
+     */
+    readonly isDurableSupported?: () => boolean;
     readonly thumbprint: Effect.Effect<string, ManagedRelayDpopKeyLoadError>;
     readonly createProof: (
       input: ManagedRelayDpopProofInput,

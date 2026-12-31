@@ -17,6 +17,12 @@ login nor a socket handshake authorizes an RPC. Check each method in
   long-lived credentials in URLs. Only send upgrade headers on verified direct routes when
   pending connections can be cancelled on network change. Start ticket fallback concurrently.
   Plain pairings renew in place. CLI and Connect sessions cannot self-renew.
+- A live pairing bearer with `access:write` can bind to a durable DPoP key at `/oauth/token` when
+  remote clients are allowed. It keeps its session ID and scopes, and the bearer and its unbound RPC
+  tickets stop working. CLI sessions are excluded even when they reuse the pairing subject: the
+  server records them as bots. After a lost response, the same key can repeat the exchange until the
+  bearer's own expiry. Only an active direct connection binds: probes share the bearer with sibling
+  routes. A key that may not survive a restart must never bind one.
 - Saving or using a secret reference requires `providers:manage` in addition to the method grant.
   Hide the picker without it. Plain typed answers need only the method grant.
 - Saving project scripts requires both `settings:write` and

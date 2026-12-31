@@ -1,9 +1,20 @@
 import { describe, expect, it } from "@effect/vitest";
 import { AuthAccessTokenType } from "@t3tools/contracts/auth";
+import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
 import * as Base64Url from "effect/encoding/Base64Url";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Socket from "effect/socket/Socket";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { BearerConnectionCredential } from "../src/connection/catalog.ts";
+import * as ConnectionDriver from "../src/connection/driver.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "../src/connection/model.ts";
+import * as RpcSession from "../src/rpc/session.ts";
 import { fakeClerkToken } from "../testkit/FakePlatform.ts";
 import type { StoryStep } from "../testkit/story/Runner.ts";
 import * as Story from "../testkit/story/Story.ts";
@@ -1086,4 +1097,173 @@ describe("Spec: Authorization, DPoP Renewal, and Relay Auth", () => {
       );
     },
   );
+
+  describe("binding a saved bearer to the device key", () => {
+    const box = Story.Host.define("env-saved-bearer", {
+      label: "Saved Bearer Box",
+      httpBaseUrl: "https://saved-bearer.example.test",
+      dpopEnabled: true,
+      capabilities: {
+        repositoryIdentity: true,
+        connectionProbe: true,
+        accessTokenRenewal: true,
+        bearerSessionUpgrade: true,
+      },
+    });
+    const savedId = `bearer:${box.environmentId}:${box.options.httpBaseUrl}`;
+    const expectSaved = (tag: "BearerConnectionCredential" | "DpopConnectionCredential") =>
+      Story.Onboarding.expectStorage(box, { credential: { tag } });
+
+    it.effect("binds once, also after a lost reply, and drops the bearer for good", () =>
+      Story.make({ name: "saved-bearer-bound", hosts: [box] })(
+        Auth.rememberCounts(box),
+        // The host may have bound the bearer already, so the next connect repeats the exchange.
+        Auth.setHostFault(box, { tokenExchange: { networkError: true, once: true } }),
+        Story.Client.registerBearer(box, { bearerToken: "old-secret" }),
+        Story.settle(12),
+        expectSaved("BearerConnectionCredential"),
+        Story.advance("30 seconds"),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        expectSaved("DpopConnectionCredential"),
+        Story.Client.reconnect(box),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+        Auth.expectCounts(box, { tokenExchangesDelta: 2 }),
+        Story.do("only the exchange ever carried the bearer", (state) => {
+          const requests = state.host(box).httpRequests;
+          for (const { pathname, body } of requests.filter((r) => r.pathname === "/oauth/token")) {
+            const form = new URLSearchParams(body ?? "");
+            expect([pathname, form.get("subject_token"), form.get("subject_token_type")]).toEqual([
+              "/oauth/token",
+              "old-secret",
+              AuthAccessTokenType,
+            ]);
+            expect(form.has("scope")).toBe(false);
+          }
+          expect(requests.filter((r) => r.headers.authorization?.includes("old-secret"))).toEqual(
+            [],
+          );
+        }),
+      ),
+    );
+
+    it.effect("stays on a bearer the host will not bind, asking once for each bearer", () =>
+      Story.make({ name: "saved-bearer-declined", hosts: [box] })(
+        Auth.rememberCounts(box),
+        Auth.setHostFault(box, { tokenExchange: { status: 401 } }),
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Story.Client.reconnect(box),
+        Story.Client.awaitConnected(box, { minGeneration: 2 }),
+        Auth.expectCounts(box, { tokenExchangesDelta: 1 }),
+        expectSaved("BearerConnectionCredential"),
+        Auth.setHostFault(box, { tokenExchange: null }),
+        Story.do("pair again", (state) => {
+          state.storage.credentials.set(
+            savedId,
+            new BearerConnectionCredential({ token: "paired-again" }),
+          );
+        }),
+        Story.Client.reconnect(box),
+        Story.Client.awaitConnected(box, { minGeneration: 3 }),
+        expectSaved("DpopConnectionCredential"),
+      ),
+    );
+
+    it.effect.each([
+      { name: "says its key is not durable", dpopKeyDurable: false, connectionId: savedId },
+      { name: "cannot promise a durable key", dpopKeyDurable: "unsaid", connectionId: savedId },
+      { name: "runs the server itself", dpopKeyDurable: true, connectionId: "desktop-local:wsl" },
+    ] as const)("keeps the bearer where the client $name", ({ dpopKeyDurable, connectionId }) =>
+      Story.make({ name: "saved-bearer-kept", dpopKeyDurable, hosts: [box] })(
+        Auth.rememberCounts(box),
+        Story.Client.registerBearer(box, { connectionId }),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Auth.expectCounts(box, { tokenExchangesDelta: 0 }),
+      ),
+    );
+
+    it.effect(
+      "connects on the bearer while the key cannot sign, and binds on a later connect",
+      () =>
+        Story.make({ name: "saved-bearer-unsigned", hosts: [box] })(
+          Auth.rememberCounts(box),
+          Story.do("lock the keychain", (state) => void (state.dpopSigner.fails = true)),
+          Story.Client.registerBearer(box),
+          Story.Client.awaitConnected(box, { minGeneration: 1 }),
+          Auth.expectCounts(box, { tokenExchangesDelta: 0 }),
+          Story.do("unlock the keychain", (state) => void (state.dpopSigner.fails = false)),
+          Story.Client.reconnect(box),
+          Story.Client.awaitConnected(box, { minGeneration: 2 }),
+          expectSaved("DpopConnectionCredential"),
+        ),
+    );
+
+    it.effect("a route check and a host update never bind the bearer", () =>
+      Story.make({ name: "saved-bearer-probed", hosts: [box], dpopKeyDurable: true })(
+        Auth.setHostFault(box, { tokenExchange: { status: 401 } }),
+        Story.Client.registerBearer(box),
+        Story.Client.awaitConnected(box, { minGeneration: 1 }),
+        Auth.setHostFault(box, { tokenExchange: null }),
+        Auth.rememberCounts(box),
+        Story.do("check the route and prepare an update with a bearer never declined", (state) =>
+          Effect.gen(function* () {
+            state.storage.credentials.set(
+              savedId,
+              new BearerConnectionCredential({ token: "new" }),
+            );
+            const entry = (yield* SubscriptionRef.get(state.registry().entries)).get(
+              box.environmentId,
+            )!;
+            const driver = yield* ConnectionDriver.ConnectionDriver.pipe(
+              Effect.provide(
+                ConnectionDriver.layer.pipe(
+                  Layer.provide(RpcSession.layer({})),
+                  Layer.provide(Socket.layerWebSocketConstructorGlobal),
+                ),
+              ),
+              Effect.provide(state.runtimeContext()),
+            );
+            expect(yield* driver.preflight(entry, entry)).toBe("ready");
+            yield* state.resolver().prepareForUpdate(entry);
+          }),
+        ),
+        Auth.expectCounts(box, { tokenExchangesDelta: 0, wsTicketFetchesDelta: 2 }),
+        expectSaved("BearerConnectionCredential"),
+      ),
+    );
+
+    it.effect.each(["removed", "paired again"] as const)(
+      "never replaces a credential %s while the exchange was under way",
+      (change) =>
+        Story.make({ name: "saved-bearer-raced", hosts: [box] })(
+          Story.do("change the saved credential mid-exchange", (state) =>
+            Effect.gen(function* () {
+              const { credentials } = state.storage;
+              const host = state.host(box);
+              const gate = yield* Deferred.make<void>();
+              const requests = yield* Queue.unbounded<number>();
+              host.setTokenExchangeBehavior({ gate, requests });
+              credentials.set(savedId, new BearerConnectionCredential({ token: "old" }));
+              const attempt = yield* state
+                .auth()
+                .authorizeSavedBearer({
+                  expectedEnvironmentId: box.environmentId,
+                  connectionId: savedId,
+                  httpBaseUrl: host.httpBaseUrl,
+                  wsBaseUrl: host.wsBaseUrl,
+                  bearerToken: "old",
+                })
+                .pipe(Effect.exit, Effect.forkScoped);
+              yield* Queue.take(requests);
+              if (change === "removed") credentials.delete(savedId);
+              else credentials.set(savedId, new BearerConnectionCredential({ token: "new" }));
+              const expected = credentials.get(savedId);
+              yield* Deferred.succeed(gate, undefined);
+              expect(Exit.isFailure(yield* Fiber.join(attempt))).toBe(true);
+              expect(credentials.get(savedId)).toBe(expected);
+            }),
+          ),
+        ),
+    );
+  });
 });

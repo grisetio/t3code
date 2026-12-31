@@ -93,6 +93,7 @@ export const layerSigner = <E, R>(options: {
       );
       const loadKey = Cache.get(keyCache, undefined);
       return ManagedRelayDpopSigner.of({
+        ...(options.keyStore === "expo-secure-store" ? { isDurableSupported: () => true } : {}),
         thumbprint: loadKey.pipe(
           Effect.map((loaded) => loaded.thumbprint),
           Effect.mapError(

@@ -47,15 +47,29 @@ export interface FakeDpopSigner {
   readonly proofs: Array<RecordedDpopProof>;
   /** How long the proof for a socket takes to sign. Other proofs are ready at once. */
   socketProofDelay: Duration.Input;
+  /** While set, it cannot sign, as with a locked keychain or no WebCrypto. */
+  fails: boolean;
   readonly layer: Layer.Layer<ManagedRelay.ManagedRelayDpopSigner>;
 }
 
-export const makeFakeDpopSigner = (thumbprint = "thumbprint-1"): FakeDpopSigner => {
+/** `durable` is what the signer says of its key, if it says anything. */
+export const makeFakeDpopSigner = (
+  thumbprint = "thumbprint-1",
+  durable: boolean | "unsaid" = true,
+): FakeDpopSigner => {
   const proofs: Array<RecordedDpopProof> = [];
   let counter = 0;
   const service = ManagedRelay.ManagedRelayDpopSigner.of({
     thumbprint: Effect.succeed(thumbprint),
+    ...(durable === "unsaid" ? {} : { isDurableSupported: () => durable }),
     createProof: Effect.fnUntraced(function* (input) {
+      if (signer.fails) {
+        return yield* new ManagedRelay.ManagedRelayDpopProofCreationError({
+          method: input.method,
+          url: input.url,
+          cause: "The fake key cannot sign.",
+        });
+      }
       const { pathname } = new URL(input.url);
       if (pathname === "/ws") yield* Effect.sleep(signer.socketProofDelay);
       const proof = `dpop-proof-${++counter}:${input.method}:${pathname}`;
@@ -72,6 +86,7 @@ export const makeFakeDpopSigner = (thumbprint = "thumbprint-1"): FakeDpopSigner 
     thumbprint,
     proofs,
     socketProofDelay: 0,
+    fails: false,
     layer: Layer.succeed(ManagedRelay.ManagedRelayDpopSigner, service),
   };
   return signer;

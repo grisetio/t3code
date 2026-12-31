@@ -91,6 +91,13 @@ export const ExtendAuthSessionInput = Schema.Struct({
 });
 export type ExtendAuthSessionInput = typeof ExtendAuthSessionInput.Type;
 
+const UpgradeBearerToDpopInput = Schema.Struct({
+  sessionId: AuthSessionId,
+  proofKeyThumbprint: Schema.String,
+  expiresAt: Schema.DateTimeUtcFromString,
+  now: Schema.DateTimeUtcFromString,
+});
+
 export const RevokeOtherAuthSessionsInput = Schema.Struct({
   currentSessionId: AuthSessionId,
   revokedAt: Schema.DateTimeUtcFromString,
@@ -133,6 +140,9 @@ export class AuthSessionRepository extends Context.Service<
     /** Moves a live session's expiry; false when it is revoked, expired, missing or past `onlyIfExpiresBy`. */
     readonly extend: (
       input: ExtendAuthSessionInput,
+    ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
+    readonly upgradeBearerToDpop: (
+      input: typeof UpgradeBearerToDpopInput.Type,
     ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
     readonly revokeAllExcept: (
       input: RevokeOtherAuthSessionsInput,
@@ -383,6 +393,27 @@ export const make = Effect.gen(function* () {
       `,
   });
 
+  const upgradeBearerRows = SqlSchema.findAll({
+    Request: UpgradeBearerToDpopInput,
+    Result: Schema.Struct({ sessionId: AuthSessionId }),
+    execute: ({ sessionId, proofKeyThumbprint, expiresAt, now }) =>
+      sql`
+        UPDATE auth_sessions
+        SET method = 'dpop-access-token',
+            proof_key_thumbprint = ${proofKeyThumbprint},
+            expires_at = ${expiresAt}
+        WHERE session_id = ${sessionId}
+          AND subject = 'one-time-token'
+          AND revoked_at IS NULL
+          AND expires_at > ${now}
+          AND (
+            (method = 'bearer-access-token' AND proof_key_thumbprint IS NULL)
+            OR (method = 'dpop-access-token' AND proof_key_thumbprint = ${proofKeyThumbprint})
+          )
+        RETURNING session_id AS "sessionId"
+      `,
+  });
+
   const proofKeyThumbprintRows = SqlSchema.findAll({
     Request: GetAuthSessionByIdInput,
     Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
@@ -543,6 +574,18 @@ export const make = Effect.gen(function* () {
       Effect.map((rows) => rows.length > 0),
     );
 
+  const upgradeBearerToDpop: AuthSessionRepository["Service"]["upgradeBearerToDpop"] = (input) =>
+    upgradeBearerRows(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "AuthSessionRepository.upgradeBearerToDpop:query",
+          "AuthSessionRepository.upgradeBearerToDpop:decodeRows",
+          { sessionId: input.sessionId },
+        ),
+      ),
+      Effect.map((rows) => rows.length > 0),
+    );
+
   const revokeAllExcept: AuthSessionRepository["Service"]["revokeAllExcept"] = (input) =>
     revokeOtherSessionRows(input).pipe(
       Effect.mapError(
@@ -600,6 +643,7 @@ export const make = Effect.gen(function* () {
     listActive,
     revoke,
     extend,
+    upgradeBearerToDpop,
     revokeAllExcept,
     setLastConnectedAt,
     getProofKeyThumbprint,

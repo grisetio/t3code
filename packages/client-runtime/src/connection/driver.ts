@@ -701,7 +701,7 @@ export const make = Effect.gen(function* () {
         ? Effect.succeed("silent" as const)
         : checkRoute(entry, route),
       resolver
-        .prepare(routeEntry(entry, route))
+        .prepare(routeEntry(entry, route), "preflight")
         .pipe(Effect.flatMap(ConnectionResolver.withTicket)),
     ).pipe(Effect.withSpan("ConnectionDriver.preflight"));
 

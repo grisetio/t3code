@@ -494,4 +494,36 @@ describe("Spec: Onboarding, Pairing, SSH, and Direct Pairing", () => {
       );
     },
   );
+
+  it.effect.each([
+    { key: "is durable", dpopKeyDurable: true, pairsWithBearer: false },
+    // A browser over plain HTTP has no WebCrypto, and pairs with a bearer instead.
+    { key: "may be lost", dpopKeyDurable: "unsaid", pairsWithBearer: true },
+    { key: "is not durable", dpopKeyDurable: false, pairsWithBearer: true },
+  ] as const)(
+    "where the device key $key and cannot sign, pairs with a bearer: $pairsWithBearer",
+    ({ dpopKeyDurable, pairsWithBearer }) => {
+      const box = Story.Host.define("env-pair-unsigned", {
+        label: "Unsigned Box",
+        httpBaseUrl: "https://unsigned.example.test",
+        dpopEnabled: true,
+        capabilities: { repositoryIdentity: true, connectionProbe: true, accessTokenRenewal: true },
+      });
+      return Story.make({ name: "pairing-without-signature", dpopKeyDurable, hosts: [box] })(
+        Story.do("lock the keychain", (state) => void (state.dpopSigner.fails = true)),
+        pairsWithBearer
+          ? Story.Client.pair(box, { pairingCode: "one-time-code" })
+          : Onboarding.expectPairBlocked(box, {
+              pairingCode: "one-time-code",
+              reason: "configuration",
+              // The code is still unspent, so trying again works.
+              expectZeroTokenExchanges: true,
+            }),
+        Story.do("unlock the keychain", (state) => void (state.dpopSigner.fails = false)),
+        pairsWithBearer
+          ? Onboarding.expectStorage(box, { credential: { tag: "BearerConnectionCredential" } })
+          : Story.Client.pair(box, { pairingCode: "one-time-code" }),
+      );
+    },
+  );
 });

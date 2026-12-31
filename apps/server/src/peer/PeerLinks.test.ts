@@ -4,6 +4,7 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type * as Undici from "undici";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -874,4 +875,77 @@ it.effect(
         ).toMatchObject({ urls: [b.url] });
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const linkPairing = (b: ServedPeer) =>
+  b.auth
+    .issuePairingCredential({ access: "auto", purpose: "peer-link" })
+    .pipe(Effect.map((pairing) => pairing.credential));
+
+it.effect("a daily check of an idle link renews it past its first 30 days, until revoked", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      yield* a.links.link({ url: b.url, pairingCode: yield* linkPairing(b), access: "auto" });
+
+      yield* TestClock.adjust(Duration.days(20));
+      const renewedTo = DateTime.add(yield* DateTime.now, { days: 30 }).epochMilliseconds;
+      const [checked] = yield* a.links.listFresh;
+      expect(checked).toMatchObject({ status: "reachable", lastError: null });
+      expect(checked?.expiresAt.epochMilliseconds).toBe(renewedTo);
+      const stored = a.links.get(box.environmentId).pipe(Effect.map(Option.getOrThrow));
+      expect((yield* stored).expiresAt.epochMilliseconds).toBe(renewedTo);
+
+      // Past the end the link was first given, it still works.
+      yield* TestClock.adjust(Duration.days(20));
+      expect((yield* probe(a)).caller).toBe("T3 Code · Laptop");
+      const { expiresAt } = yield* stored;
+
+      // Checking a link the peer revoked says so and never revives it.
+      const [session] = yield* linkedSessions(b);
+      yield* b.auth.revokeSession(session!.sessionId);
+      yield* TestClock.adjust(Duration.days(20));
+      const [refused] = yield* a.links.listFresh;
+      expect(refused).toMatchObject({ lastError: PeerLinks.LINK_REJECTED_MESSAGE });
+      expect(yield* stored).toMatchObject({
+        expiresAt,
+        lastError: PeerLinks.LINK_REJECTED_MESSAGE,
+      });
+      expect(yield* linkedSessions(b)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a late answer about a replaced link never lands on the link that replaced it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const held = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const b = yield* serveB(box);
+      const lan = `http://192.168.1.20:${new URL(b.url).port}`;
+      const a = yield* makeA(
+        laptop,
+        undefined,
+        layerRouteHostToLoopback("192.168.1.20", (path) =>
+          path === "/mcp"
+            ? Deferred.succeed(held, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void,
+        ),
+      );
+      yield* a.links.link({ url: lan, pairingCode: yield* linkPairing(b), access: "auto" });
+
+      const checking = yield* a.links.listFresh.pipe(Effect.forkScoped);
+      yield* Deferred.await(held);
+      // Linking again ends the session the held check is about, so its answer is a refusal.
+      const replacement = yield* a.links.link({
+        url: lan,
+        pairingCode: yield* linkPairing(b),
+        access: "auto",
+      });
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(checking))[0]?.lastError).toBe(PeerLinks.LINK_REJECTED_MESSAGE);
+      expect(yield* a.links.get(box.environmentId)).toEqual(Option.some(replacement));
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

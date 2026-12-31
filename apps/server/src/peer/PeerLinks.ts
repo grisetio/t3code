@@ -35,8 +35,10 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as NodeNet from "node:net";
@@ -45,6 +47,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
 
@@ -68,6 +71,16 @@ const LIST_PROBE_TIMEOUT = Duration.seconds(3);
  * It must still outlast a network drop of up to 0.4 s, or a live peer lists as unreachable.
  */
 const LIST_PROBE_RETRY_DELAY = Duration.millis(500);
+const SESSION_CHECK_TIMEOUT = Duration.seconds(5);
+/** How often listing asks a peer about the link's session again. */
+const SESSION_CHECK_INTERVAL = Duration.minutes(1);
+/** A session check: every version answers it under `/mcp` admission, and it runs nothing there. */
+const MCP_PING = HttpBody.text(
+  JSON.stringify({ jsonrpc: "2.0", id: 0, method: "ping" }),
+  "application/json",
+);
+export const LINK_REJECTED_MESSAGE =
+  "The linked environment no longer accepts this link. It may have been revoked there; link it again.";
 
 /** Node's TLS verification code in a failed request's cause chain, if any. */
 const certificateErrorCode = (error: unknown) => {
@@ -118,7 +131,13 @@ export class PeerLinks extends Context.Service<
     readonly linkUnlessLinked: (
       input: PeerLinkCreateInput,
     ) => Effect.Effect<{ readonly link: PeerLink; readonly alreadyLinked: boolean }, PeerLinkError>;
+    /** Each link's status now. A reachable peer renews the link's session afterwards. */
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
+    /**
+     * Like `list`, but waits for each reachable peer to renew the link's session or refuse it,
+     * so a one-shot check keeps an idle link alive and shows one revoked there.
+     */
+    readonly listFresh: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
@@ -133,15 +152,21 @@ export class PeerLinks extends Context.Service<
     readonly resolve: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
-    /** Records the outcome of a call, so listing shows whether the peer answered last time. */
+    /**
+     * Records the outcome of a call, so listing shows whether the peer answered last time. With
+     * `secretName`, only while the link still holds that token, so a late answer about a replaced
+     * link never lands on its replacement.
+     */
     readonly recordOutcome: (
       environmentId: EnvironmentId,
       outcome: { readonly error: string | null },
+      secretName?: string,
     ) => Effect.Effect<void>;
     /** Records a later end the peer gives the link's session: using a link renews it there. */
     readonly recordExpiry: (
       environmentId: EnvironmentId,
       expiresAt: DateTime.Utc,
+      secretName?: string,
     ) => Effect.Effect<void>;
   }
 >()("t3/peer/PeerLinks") {}
@@ -307,6 +332,7 @@ const make = Effect.gen(function* () {
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const isOwnLoopback = yield* LoopbackHost;
+  const scope = yield* Effect.scope;
   const disabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
 
   /** A fresh name for one link's token; the row records it. */
@@ -389,6 +415,105 @@ const make = Effect.gen(function* () {
       lastError: row.last_error,
     } satisfies PeerLink;
   }, Effect.catch(failStorage));
+
+  const sameToken = (secretName: string | undefined) =>
+    secretName === undefined ? sql`` : sql`AND secret_name = ${secretName}`;
+
+  const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (
+    environmentId,
+    outcome,
+    secretName,
+  ) =>
+    DateTime.now.pipe(
+      Effect.flatMap((now) =>
+        outcome.error === null
+          ? sql`
+              UPDATE peer_environment_links
+              SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
+              WHERE environment_id = ${environmentId} ${sameToken(secretName)}
+            `
+          : sql`
+              UPDATE peer_environment_links SET last_error = ${outcome.error}
+              WHERE environment_id = ${environmentId} ${sameToken(secretName)}
+            `,
+      ),
+      Effect.asVoid,
+      Effect.ignoreCause({ log: true }),
+    );
+
+  const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (
+    environmentId,
+    expiresAt,
+    secretName,
+  ) =>
+    sql`
+      UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
+      WHERE environment_id = ${environmentId} AND expires_at < ${DateTime.formatIso(expiresAt)}
+        ${sameToken(secretName)}
+    `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
+
+  /**
+   * Asks the peer at `url` whether it still accepts the link, which renews the link's session
+   * there, and saves its answer. No answer, or one that is not about the session, saves nothing.
+   * Writes land only while the link still holds the token under `secretName`.
+   */
+  const checkSession = Effect.fn("PeerLinks.checkSession")(function* (
+    link: PeerLink,
+    url: string,
+    secretName: string,
+  ) {
+    const stored = yield* secrets.get(secretName).pipe(Effect.orElseSucceed(() => Option.none()));
+    if (Option.isNone(stored)) return link;
+    const answered = yield* peerHttpClient
+      .execute(
+        HttpClientRequest.post(`${url}/mcp`).pipe(
+          HttpClientRequest.setHeaders({
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${new TextDecoder().decode(stored.value)}`,
+          }),
+          HttpClientRequest.setBody(MCP_PING),
+        ),
+      )
+      .pipe(
+        Effect.tap((response) => Effect.ignore(response.text)),
+        Effect.timeout(SESSION_CHECK_TIMEOUT),
+        // No cause is logged: it could carry the request.
+        Effect.option,
+      );
+    if (Option.isNone(answered)) return link;
+    const { status, headers } = answered.value;
+    if (status === 401) {
+      yield* recordOutcome(link.environmentId, { error: LINK_REJECTED_MESSAGE }, secretName);
+      return { ...link, lastError: LINK_REJECTED_MESSAGE } satisfies PeerLink;
+    }
+    const renewed = Option.flatMap(
+      Option.fromNullishOr(headers[McpInvocationContext.LINK_EXPIRES_AT_HEADER]),
+      DateTime.make,
+    );
+    if (Option.isNone(renewed)) return link;
+    yield* recordExpiry(link.environmentId, renewed.value, secretName);
+    yield* recordOutcome(link.environmentId, { error: null }, secretName);
+    return {
+      ...link,
+      expiresAt: DateTime.max(link.expiresAt, renewed.value),
+      lastReachedAt: yield* DateTime.now,
+      lastError: null,
+    } satisfies PeerLink;
+  });
+
+  const sessionCheckedAt = new Map<EnvironmentId, number>();
+  /** Whether a listing should check this link's session again. */
+  const sessionCheckDue = (environmentId: EnvironmentId) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.map((now) => {
+        const last = sessionCheckedAt.get(environmentId);
+        if (last !== undefined && now - last < Duration.toMillis(SESSION_CHECK_INTERVAL)) {
+          return false;
+        }
+        sessionCheckedAt.set(environmentId, now);
+        return true;
+      }),
+    );
 
   const readRows = sql<PeerLinkRow>`
     SELECT * FROM peer_environment_links ORDER BY label, environment_id
@@ -777,7 +902,9 @@ const make = Effect.gen(function* () {
 
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
     link: PeerLink,
+    secretName: string,
     now: DateTime.Utc,
+    fresh: boolean,
   ): Effect.fn.Return<PeerLinkSummary> {
     if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
     // A race over no addresses never settles.
@@ -786,27 +913,40 @@ const make = Effect.gen(function* () {
       link.urls.map((url) =>
         answersAs(url, link.environmentId, LIST_PROBE_RETRY_DELAY).pipe(
           Effect.flatMap(Effect.fromOption),
+          Effect.map((peer) => ({ url, peer })),
         ),
       ),
     ).pipe(Effect.timeoutOption(LIST_PROBE_TIMEOUT), Effect.orElseSucceed(Option.none));
     if (Option.isNone(answered)) return { ...link, status: "unreachable" };
-    return { ...(yield* withLabel(link, answered.value.label)), status: "reachable" };
+    const { url, peer } = answered.value;
+    const due = yield* sessionCheckDue(link.environmentId);
+    const check = checkSession(link, url, secretName);
+    if (due && !fresh) yield* Effect.forkIn(check, scope);
+    return {
+      ...(yield* withLabel(fresh ? yield* check : link, peer.label)),
+      status: "reachable",
+    };
   });
 
-  const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
-    const links = yield* Effect.forEach(yield* readRows, toLink);
+  const listWith = Effect.fn("PeerLinks.list")(function* (fresh: boolean) {
+    const rows = yield* readRows;
+    const links = yield* Effect.forEach(rows, toLink);
     const now = yield* DateTime.now;
     if (disabled !== undefined) {
-      return links.map((link) => ({
+      return links.map((link): PeerLinkSummary => ({
         ...link,
         status: DateTime.isLessThanOrEqualTo(link.expiresAt, now) ? "expired" : "unreachable",
         lastError: disabled,
       }));
     }
-    return yield* Effect.forEach(links, (link) => statusOf(link, now), {
-      concurrency: "unbounded",
-    });
+    return yield* Effect.forEach(
+      links,
+      (link, index) => statusOf(link, rows[index]!.secret_name, now, fresh),
+      { concurrency: "unbounded" },
+    );
   });
+  const list: PeerLinks["Service"]["list"] = listWith(false);
+  const listFresh: PeerLinks["Service"]["listFresh"] = listWith(true);
 
   const names: PeerLinks["Service"]["names"] = Effect.gen(function* () {
     const links = yield* Effect.forEach(yield* readRows, toLink);
@@ -965,35 +1105,12 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const recordOutcome: PeerLinks["Service"]["recordOutcome"] = (environmentId, outcome) =>
-    DateTime.now.pipe(
-      Effect.flatMap((now) =>
-        outcome.error === null
-          ? sql`
-              UPDATE peer_environment_links
-              SET last_reached_at = ${DateTime.formatIso(now)}, last_error = NULL
-              WHERE environment_id = ${environmentId}
-            `
-          : sql`
-              UPDATE peer_environment_links SET last_error = ${outcome.error}
-              WHERE environment_id = ${environmentId}
-            `,
-      ),
-      Effect.asVoid,
-      Effect.ignoreCause({ log: true }),
-    );
-
-  const recordExpiry: PeerLinks["Service"]["recordExpiry"] = (environmentId, expiresAt) =>
-    sql`
-      UPDATE peer_environment_links SET expires_at = ${DateTime.formatIso(expiresAt)}
-      WHERE environment_id = ${environmentId} AND expires_at < ${DateTime.formatIso(expiresAt)}
-    `.pipe(Effect.asVoid, Effect.ignoreCause({ log: true }));
-
   return PeerLinks.of({
     disabled,
     link,
     linkUnlessLinked,
     list,
+    listFresh,
     names,
     get,
     unlink,

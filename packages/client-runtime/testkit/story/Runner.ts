@@ -93,6 +93,8 @@ export interface ClientStoryOptions {
   readonly initialCloudAccount?: { readonly accountId: string; readonly clerkToken?: string };
   readonly withDpopSigner?: boolean;
   readonly dpopThumbprint?: string;
+  /** Whether the signer says its key outlives a restart. It does unless given. */
+  readonly dpopKeyDurable?: boolean | "unsaid";
   readonly hosts?: ReadonlyArray<HostRef>;
   /** Seed persisted storage before the client boots (e.g. saved targets, credentials, caches). */
   readonly seedStorage?: (storage: InMemoryStorage) => void;
@@ -232,7 +234,10 @@ const runStory = Effect.fn("ClientStory.run")(function* (
   });
 
   const relay = yield* makeFakeRelay(TEST_RELAY_URL);
-  const dpopSigner = makeFakeDpopSigner(options.dpopThumbprint ?? "thumbprint-1");
+  const dpopSigner = makeFakeDpopSigner(
+    options.dpopThumbprint ?? "thumbprint-1",
+    options.dpopKeyDurable,
+  );
 
   const hosts = new Map<EnvironmentId, FakeHost>();
   const hostByOrigin = new Map<string, FakeHost>();

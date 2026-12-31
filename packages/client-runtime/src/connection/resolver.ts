@@ -53,8 +53,10 @@ import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 export class ConnectionResolver extends Context.Service<
   ConnectionResolver,
   {
+    /** Only a `connect` may bind a saved bearer to this device's key: a probe leaves it as it is. */
     readonly prepare: (
       entry: ConnectionCatalogEntry,
+      purpose?: "connect" | "preflight",
     ) => Effect.Effect<PreparedSocket, ConnectionAttemptError>;
     /**
      * Authorizes a socket without the orchestration protocol gate, for hosts
@@ -123,6 +125,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
+    connecting: boolean,
   ) {
     const target = entry.target;
     const profile = yield* Effect.fromOption(entry.profile, () =>
@@ -149,7 +152,8 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       });
       return authorized;
     }
-    const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
+    const connectionId = credentialConnectionId(target.connectionId);
+    const credential = yield* credentials.get(connectionId).pipe(
       Effect.flatMap(
         Option.match({
           onNone: () => Effect.fail(credentialMissingError(target.connectionId)),
@@ -157,17 +161,22 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         }),
       ),
     );
-    return credential._tag === "DpopConnectionCredential"
-      ? yield* remote.authorizeDirectDpop({
-          expectedEnvironmentId: target.environmentId,
-          connectionId: credentialConnectionId(target.connectionId),
-          httpBaseUrl: profile.httpBaseUrl,
-          wsBaseUrl: profile.wsBaseUrl,
-        })
+    const address = {
+      expectedEnvironmentId: target.environmentId,
+      connectionId,
+      httpBaseUrl: profile.httpBaseUrl,
+      wsBaseUrl: profile.wsBaseUrl,
+    };
+    if (credential._tag === "DpopConnectionCredential") {
+      return yield* remote.authorizeDirectDpop(address);
+    }
+    // This app's own local servers replace their bearer on each start.
+    const ownServer =
+      connectionId.startsWith("local:") || connectionId.startsWith("desktop-local:");
+    return connecting && !ownServer
+      ? yield* remote.authorizeSavedBearer({ ...address, bearerToken: credential.token })
       : yield* remote.authorizeBearer({
-          expectedEnvironmentId: target.environmentId,
-          httpBaseUrl: profile.httpBaseUrl,
-          wsBaseUrl: profile.wsBaseUrl,
+          ...address,
           bearerToken: credential.token,
           connectionMethod: "direct",
         });
@@ -266,6 +275,7 @@ export const make = Effect.gen(function* () {
 
   const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
     entry: ConnectionCatalogEntry,
+    purpose: "connect" | "preflight" | "update",
   ): Effect.fn.Return<
     HeadersOrTicketOr<Omit<PreparedConnection, "target">>,
     ConnectionAttemptError
@@ -280,7 +290,7 @@ export const make = Effect.gen(function* () {
         case "PrimaryConnectionTarget":
           return primary(target);
         case "BearerConnectionTarget":
-          return bearer({ ...entry, target });
+          return bearer({ ...entry, target }, purpose === "connect");
         case "RelayConnectionTarget":
           return relay(target);
         case "SshConnectionTarget":
@@ -331,8 +341,9 @@ export const make = Effect.gen(function* () {
 
   const prepare = Effect.fn("clientRuntime.connection.broker.prepare")(function* (
     entry: ConnectionCatalogEntry,
+    purpose: "connect" | "preflight" = "connect",
   ) {
-    const authorized = yield* authorize(entry);
+    const authorized = yield* authorize(entry, purpose);
     const finish = (socket: Omit<PreparedConnection, "target">) =>
       completeForOrchestration(entry.target, socket);
     return "withTicket" in authorized
@@ -347,7 +358,7 @@ export const make = Effect.gen(function* () {
     prepare,
     // The updater opens one socket and has no second attempt for a refused upgrade.
     prepareForUpdate: Effect.fnUntraced(function* (entry) {
-      const authorized = yield* authorize(entry);
+      const authorized = yield* authorize(entry, "update");
       return yield* complete(
         entry.target,
         "withTicket" in authorized ? yield* authorized.withTicket : authorized,
