@@ -39,6 +39,7 @@ import * as LaunchNotices from "../mcp/LaunchNotices.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import * as McpToolExposure from "../mcp/McpToolExposure.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as MilestoneHub from "../milestones/MilestoneHub.ts";
 import {
@@ -362,6 +363,26 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           ["request_secret", { "anthropic/alwaysLoad": true }],
           ["send_to_user", { "anthropic/alwaysLoad": true }],
         ]);
+      }),
+  );
+
+  // A deferring client sees only names and descriptions, so a tool it cannot search for is lost.
+  it.effect.each(["usage", "quota", "surplus", "pace", "provider limits", "t3_provider_usage"])(
+    "tool_search for %s finds t3_provider_usage among every advertised tool",
+    (query) =>
+      Effect.gen(function* () {
+        const mcp = yield* McpServer.McpServer;
+        const exposure = McpToolExposure.make(
+          () =>
+            mcp.tools.map(({ tool }) => ({
+              name: tool.name,
+              description: tool.description ?? "",
+              inputSchema: tool.inputSchema,
+            })),
+          () => Effect.void,
+        );
+        const found = yield* exposure.search("session", query);
+        expect(found.tools.map((tool) => tool.name)).toContain("t3_provider_usage");
       }),
   );
 

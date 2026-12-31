@@ -59,6 +59,7 @@ import {
 } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { ServerProviderUsageWindow } from "./providerUsageLimits.ts";
 import { EnvironmentTags, ExecutionEnvironmentPlatform, HostCapabilities } from "./environment.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
@@ -1275,6 +1276,93 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   }),
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
+
+export const OrchestratorMcpProviderUsageInput = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  refresh: Schema.optional(
+    Schema.Boolean.annotate({
+      description: "Refresh live usage limits instead of reading cached snapshots.",
+    }),
+  ),
+});
+export type OrchestratorMcpProviderUsageInput = typeof OrchestratorMcpProviderUsageInput.Type;
+
+/** Spending against the clock: `under` leaves quota unused at reset, `ahead` runs out before it. */
+export const OrchestratorMcpProviderUsagePace = Schema.Literals(["under", "on", "ahead"]);
+export type OrchestratorMcpProviderUsagePace = typeof OrchestratorMcpProviderUsagePace.Type;
+
+export const OrchestratorMcpProviderUsageStatus = Schema.Literals([
+  "ok",
+  "unavailable",
+  "unmetered",
+]);
+export type OrchestratorMcpProviderUsageStatus = typeof OrchestratorMcpProviderUsageStatus.Type;
+
+export const OrchestratorMcpProviderUsageBand = Schema.Literals([
+  "surplus",
+  "normal",
+  "tight",
+  "exhausted",
+  "unmetered",
+  "unknown",
+]);
+export type OrchestratorMcpProviderUsageBand = typeof OrchestratorMcpProviderUsageBand.Type;
+
+export const OrchestratorMcpProviderUsageWindow = Schema.Struct({
+  id: Schema.String,
+  kind: ServerProviderUsageWindow.fields.kind,
+  label: Schema.optional(Schema.String),
+  /** The entry in `pools` this window belongs to. */
+  pool: Schema.optional(Schema.String),
+  /** Limits only some models, so it does not count toward the provider's band. */
+  scoped: Schema.optional(Schema.Literal(true)),
+  usedPercent: Schema.Number,
+  remainingPercent: Schema.Number,
+  elapsedPercent: Schema.NullOr(Schema.Number),
+  paceRemainingPercent: Schema.NullOr(Schema.Number),
+  pace: Schema.NullOr(OrchestratorMcpProviderUsagePace),
+  resetsAt: Schema.NullOr(IsoDateTime),
+  /** 0 once the window has reset, when its percentages describe the period before. */
+  resetsInMs: Schema.NullOr(Schema.Number),
+  overageAllowed: Schema.optional(Schema.Literal(true)),
+});
+export type OrchestratorMcpProviderUsageWindow = typeof OrchestratorMcpProviderUsageWindow.Type;
+
+/** An allowance that some of a provider's models draw on apart from the rest. */
+export const OrchestratorMcpProviderUsagePool = Schema.Struct({
+  id: Schema.String,
+  exhausted: Schema.Boolean,
+  surplus: Schema.Boolean,
+  band: Schema.Literals(["surplus", "normal", "tight", "exhausted", "unknown"]),
+  windowIds: Schema.Array(Schema.String),
+});
+export type OrchestratorMcpProviderUsagePool = typeof OrchestratorMcpProviderUsagePool.Type;
+
+export const OrchestratorMcpProviderUsageEntry = Schema.Struct({
+  providerInstanceId: ProviderInstanceId,
+  driverKind: ProviderDriverKind,
+  displayName: Schema.NullOr(Schema.String),
+  /** False only for a private endpoint with no known metered account behind it. */
+  metered: Schema.Boolean,
+  status: OrchestratorMcpProviderUsageStatus,
+  /** A code for why `status` is `unavailable`. Never the provider's own message. */
+  reason: Schema.optional(Schema.String),
+  checkedAt: Schema.NullOr(IsoDateTime),
+  exhausted: Schema.Boolean,
+  surplus: Schema.Boolean,
+  band: OrchestratorMcpProviderUsageBand,
+  /** Present only when the provider has two or more pools. */
+  pools: Schema.optional(Schema.Array(OrchestratorMcpProviderUsagePool)),
+  windows: Schema.Array(OrchestratorMcpProviderUsageWindow),
+});
+export type OrchestratorMcpProviderUsageEntry = typeof OrchestratorMcpProviderUsageEntry.Type;
+
+export const OrchestratorMcpProviderUsageResult = Schema.Struct({
+  environmentId: EnvironmentId,
+  capturedAt: IsoDateTime,
+  providers: Schema.Array(OrchestratorMcpProviderUsageEntry),
+});
+export type OrchestratorMcpProviderUsageResult = typeof OrchestratorMcpProviderUsageResult.Type;
 
 export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,

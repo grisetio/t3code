@@ -44,6 +44,8 @@ import {
   type OrchestratorMcpRequestSecretResult,
   type OrchestratorMcpDeleteScheduledTaskResult,
   type OrchestratorMcpListScheduledTasksResult,
+  type OrchestratorMcpProviderUsageInput,
+  type OrchestratorMcpProviderUsageResult,
   type OrchestratorMcpScheduledTask,
   type OrchestratorMcpScheduleTaskInput,
   type OrchestratorMcpScheduleTaskResult,
@@ -111,6 +113,7 @@ import { resolveModelFavoriteSlug } from "@t3tools/shared/serverSettings";
 import { bareThreadLinkHref, formatThreadLink } from "@t3tools/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
 import { fileChangeOperation } from "@t3tools/shared/toolActivity";
+import { summarizeProviderUsage } from "@t3tools/shared/usageLimits";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -142,6 +145,7 @@ import {
   monitorUpdateRunIds,
 } from "@t3tools/provider-core/server/subagentProjection";
 import { DeviceApprovalInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
+import { usageProbeTime } from "@t3tools/provider-core/server/usageLimits";
 import {
   DispatchModeLimit,
   type DispatchModeRefusal,
@@ -211,6 +215,7 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import { openQuestionsText } from "../peer/remoteQuestion.ts";
 import * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -223,6 +228,8 @@ const TASK_WAKE_EVENTS = [
 ] as const;
 const SECRET_REQUEST_POLL_INTERVAL_MS = 500;
 const SECRET_REQUEST_STEER_DELIVERY_WAIT_MS = 500;
+/** A slow probe must not hold the call; the cached reading answers instead. */
+const USAGE_REFRESH_TIMEOUT = "15 seconds";
 const MAX_LISTED_TASKS = 10;
 const DEFAULT_THREAD_LIST_LIMIT = 10;
 const DEFAULT_THREAD_READ_LIMIT = 10;
@@ -254,6 +261,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
   ) => Effect.Effect<OrchestratorMcpCapabilitiesResult, OrchestratorMcpFailure>;
+  readonly providerUsage: (
+    scope: McpInvocationScope,
+    input?: OrchestratorMcpProviderUsageInput,
+  ) => Effect.Effect<OrchestratorMcpProviderUsageResult, OrchestratorMcpFailure>;
   readonly delegateTask: (
     scope: McpInvocationScope,
     input: OrchestratorMcpDelegateTaskInput,
@@ -1924,6 +1935,8 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  // Optional so hosts that read no hubs or quota URLs build without it.
+  const usageLimitSources = yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources);
   const assertAccountAllowed = yield* makeAccountCheck;
   const sql = yield* SqlClient.SqlClient;
   const deviceApproval = yield* DeviceApprovalInstructions;
@@ -2025,6 +2038,24 @@ const make = Effect.gen(function* () {
       },
     } as const;
   });
+
+  /** Snapshots list instances any project enables; a thread may use only its own project's. */
+  const loadCallerInstances = (
+    parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
+  ) =>
+    serverSettings.getSettings.pipe(
+      Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+      Effect.map((settings) => ({
+        settings,
+        enabledForCaller: (provider: ServerProvider) =>
+          parent === undefined ||
+          resolveProjectProviderInstanceEnabled(
+            settings,
+            parent.thread.projectId,
+            provider.instanceId,
+          ),
+      })),
+    );
 
   const loadThreadCaller = Effect.fn("OrchestratorMcpService.loadThreadCaller")(function* (
     scope: McpInvocationScope,
@@ -3544,16 +3575,7 @@ const make = Effect.gen(function* () {
       const { parent, limits } = yield* loadCaller(scope, []);
       const cwd = parent === undefined ? undefined : yield* parentWorkspaceCwd(parent);
       const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
-      );
-      const enabledForCaller = (provider: ServerProvider) =>
-        parent === undefined ||
-        resolveProjectProviderInstanceEnabled(
-          settings,
-          parent.thread.projectId,
-          provider.instanceId,
-        );
+      const { settings, enabledForCaller } = yield* loadCallerInstances(parent);
       const providerInstances = yield* Effect.serviceOption(
         ProviderInstanceRegistry.ProviderInstanceRegistry,
       );
@@ -3662,7 +3684,7 @@ const make = Effect.gen(function* () {
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
         providers: providers.map((provider) => {
-          // Snapshots list instances any project enables; delegate_task checks the caller's project.
+          // delegate_task checks the caller's project too.
           const constraints = providerConstraints(
             enabledForCaller(provider) ? provider : { ...provider, enabled: false },
             orchestrationCapableInstanceIds.has(provider.instanceId),
@@ -3734,6 +3756,46 @@ const make = Effect.gen(function* () {
           scheduledTasks: true,
           maxBatchThreads: 20,
         },
+      };
+    }),
+    providerUsage: Effect.fn("OrchestratorMcpService.providerUsage")(function* (scope, input = {}) {
+      const { parent } = yield* loadCaller(scope, []);
+      const { enabledForCaller } = yield* loadCallerInstances(parent);
+      if (input.refresh === true) {
+        // Not `fresh`: an agent joins a running probe and keeps cooldowns, unlike a user's refresh.
+        yield* Effect.forEach(
+          [
+            providerRegistry.refreshUsageLimits(),
+            Option.isSome(usageLimitSources) ? usageLimitSources.value.refresh : Effect.void,
+          ],
+          Effect.ignoreCause({ log: true }),
+          { concurrency: "unbounded", discard: true },
+        ).pipe(Effect.timeoutOption(USAGE_REFRESH_TIMEOUT));
+      }
+      const providers = yield* loadProviders;
+      const sources = Option.isSome(usageLimitSources)
+        ? yield* usageLimitSources.value.current
+        : [];
+      const capturedAt = yield* DateTime.now;
+      const now = DateTime.toEpochMillis(capturedAt);
+      return {
+        environmentId: scope.environmentId,
+        capturedAt: DateTime.formatIso(capturedAt),
+        providers: providers
+          .filter(
+            (provider) =>
+              provider.enabled &&
+              provider.installed &&
+              isProviderAvailable(provider) &&
+              enabledForCaller(provider),
+          )
+          .map((provider) =>
+            summarizeProviderUsage(provider, {
+              now,
+              sources,
+              probeCheckedAt: usageProbeTime(provider),
+            }),
+          ),
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {

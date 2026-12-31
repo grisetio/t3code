@@ -396,6 +396,8 @@
   "527bcefa90d24de5": [["count", "plural", { "one": ["Tried to use device controls ", ["count"], " time"], "other": ["Tried to use device controls ", ["count"], " times"] }]],
   "44ffe89f0d8b4186": [["count", "plural", { "one": ["Checked orchestration capabilities ", ["count"], " time"], "other": ["Checked orchestration capabilities ", ["count"], " times"] }]],
   "6bf6b4a1004d24fa": [["count", "plural", { "one": ["Tried to check orchestration capabilities ", ["count"], " time"], "other": ["Tried to check orchestration capabilities ", ["count"], " times"] }]],
+  "0406193b5e70cf95": [["count", "plural", { "one": ["Checked provider usage limits ", ["count"], " time"], "other": ["Checked provider usage limits ", ["count"], " times"] }]],
+  "c3487e6d03465b4b": [["count", "plural", { "one": ["Tried to check provider usage limits ", ["count"], " time"], "other": ["Tried to check provider usage limits ", ["count"], " times"] }]],
   "53f35f1717b3e5fa": [["count", "plural", { "one": ["Read ", ["count"], " thread"], "other": ["Read ", ["count"], " threads"] }]],
   "ad6fe1d968fa5d25": [["count", "plural", { "one": ["Tried to read ", ["count"], " thread"], "other": ["Tried to read ", ["count"], " threads"] }]],
   "5266106ddeaa19ff": [["count", "plural", { "one": ["Read threads ", ["count"], " time"], "other": ["Read threads ", ["count"], " times"] }]],
@@ -1385,6 +1387,9 @@
       }
     ]
   ],
+  "6eaa3b88613b2f6f": [
+    ["status", "select", { "completed": "Read provider usage limits", "declined": "Declined to read provider usage limits", "failed": "Failed to read provider usage limits", "inProgress": "Reading provider usage limits", "other": "Reading provider usage limits", "stopped": "Stopped reading provider usage limits" }]
+  ],
   "7c5a779c141d3cb2": [["status", "select", { "completed": "Delegated a child task", "declined": "Declined to delegate a child task", "failed": "Failed to delegate a child task", "inProgress": "Delegating a child task", "other": "Delegating a child task", "stopped": "Stopped delegating a child task" }]],
   "8d48efe1a1e555b7": [
     ["status", "select", { "completed": "Got delegated task status", "declined": "Declined to get delegated task status", "failed": "Failed to get delegated task status", "inProgress": "Getting delegated task status", "other": "Getting delegated task status", "stopped": "Stopped getting delegated task status" }]
@@ -1913,6 +1918,7 @@
   "05c2fd21900a554a": "Unlink an issue",
   "659c3e2a86becef7": "Check linked issues",
   "355f11d151598dc4": "Get orchestration capabilities",
+  "71f6da9c95b33d2a": "Read provider usage limits",
   "11cedd35683a1ec6": "Delegate a child task",
   "0c5899baa4bdea45": "Get delegated task status",
   "0d9ec0d04adbe50c": "Cancel a delegated task",

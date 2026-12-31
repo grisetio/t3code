@@ -46,8 +46,11 @@ import {
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
+import type { UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -102,6 +105,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -2730,6 +2734,209 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         );
       }),
   );
+
+  describe("provider usage", () => {
+    // Relative to the test clock's start: moving it to a real date would run every timer since.
+    const at = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+    const HOUR = 60 * 60_000;
+    /** A week 70% over; `used` percent of its allowance is gone. */
+    const weekly = (used: number) => ({
+      id: "secondary",
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent: used,
+      windowDurationMins: 7 * 24 * 60,
+      resetsAt: at(0.3 * 7 * 24 * HOUR),
+    });
+    const codexWith = (used: number, checkedAt = at(0)): ServerProvider => ({
+      ...providerSnapshot({
+        instanceId: codexInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+      }),
+      usageLimits: { checkedAt, windows: [weekly(used)] },
+    });
+    const client: McpInvocationScope = {
+      ...scope,
+      thread: undefined,
+      client: { sessionId: "session:reader", label: "Reader", access: "read-only" },
+    };
+    const wrapThreads: NonNullable<McpServiceOverrides["wrapThreads"]> = (real) =>
+      ThreadManagementService.ThreadManagementService.of({
+        ...real,
+        getThreadRecords: () => Effect.succeed(parentProjection([])),
+      });
+    /** Usage sources held in memory. `refresh` stands in for the network read. */
+    const layerUsageSources = (
+      read: () => readonly UsageLimitSourceSnapshot[],
+      refresh: Effect.Effect<void>,
+    ) =>
+      Layer.succeed(
+        UsageLimitSources.UsageLimitSources,
+        UsageLimitSources.UsageLimitSources.of({
+          current: Effect.sync(read),
+          refresh,
+          streamChanges: Stream.fromEffect(Effect.sync(read)),
+          consumeResetCredit: () => Effect.succeed({ outcome: "noCredit" }),
+        }),
+      );
+
+    it.effect("reads cached limits of the instances the caller may use, without a probe", () => {
+      const offInProject = ProviderInstanceId.make("codex-alt");
+      const codex = codexWith(20);
+      const refreshes: Array<unknown> = [];
+      const provided = [
+        codex,
+        { ...codex, instanceId: offInProject },
+        { ...codex, instanceId: ProviderInstanceId.make("off"), enabled: false },
+        { ...codex, instanceId: ProviderInstanceId.make("missing"), installed: false },
+        {
+          ...codex,
+          instanceId: ProviderInstanceId.make("unknown-driver"),
+          availability: "unavailable" as const,
+        },
+      ];
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const usage = yield* service.providerUsage(scope);
+        assert.equal(usage.environmentId, scope.environmentId);
+        assert.equal(usage.capturedAt, DateTime.formatIso(yield* DateTime.now));
+        assert.deepEqual(
+          usage.providers.map((entry) => [entry.providerInstanceId, entry.band]),
+          [[codexInstanceId, "surplus"]],
+        );
+        // A client outside any project sees what the environment enables.
+        const outside = yield* service.providerUsage(client, { refresh: false });
+        assert.deepEqual(
+          outside.providers.map((entry) => entry.providerInstanceId),
+          [codexInstanceId, offInProject],
+        );
+        assert.deepEqual(refreshes, []);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            settings: {
+              providerInstances: {
+                [offInProject]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+              },
+              projectSettingsOverrides: {
+                [projectId]: { providerInstances: { [offInProject]: { enabled: false } } },
+              },
+            },
+            wrapProviderRegistry: (real) =>
+              ProviderRegistry.ProviderRegistry.of({
+                ...real,
+                getProviders: Effect.succeed(provided),
+                refreshUsageLimits: (...args) => Effect.sync(() => void refreshes.push(args)),
+              }),
+            wrapThreads,
+          }),
+        ),
+      );
+    });
+
+    it.effect("dates a reading by its probe, not by the token tick that touched it", () => {
+      const probed = codexWith(20, at(-6 * HOUR));
+      const ticked: ServerProvider = {
+        ...probed,
+        usageLimits: applyUsageLimitsUpdate({
+          previous: probed.usageLimits,
+          update: { windows: [weekly(21)] },
+          checkedAt: at(-1_000),
+        })!,
+      };
+      assert.equal(ticked.usageLimits?.checkedAt, at(-1_000));
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const [entry] = (yield* service.providerUsage(client)).providers;
+        assert.equal(entry?.checkedAt, at(-6 * HOUR));
+        assert.equal(entry?.band, "unknown");
+      }).pipe(Effect.provide(layerOrchestratorMcp({ providers: [ticked] })));
+    });
+
+    it.effect("a refresh joins running probes and returns what they read", () => {
+      const endpoint = "http://127.0.0.1:8317";
+      const behindHub: ServerProvider = {
+        ...codexWith(0),
+        instanceId: ProviderInstanceId.make("codex-hub"),
+        auth: { status: "authenticated", endpoint },
+        usageLimits: undefined,
+      };
+      const hub = (used: number): UsageLimitSourceSnapshot => ({
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy",
+        label: "Hub",
+        origin: endpoint,
+        checkedAt: at(0),
+        accounts: [
+          { id: "a", driver: codexWith(0).driver, usageLimits: codexWith(used).usageLimits! },
+        ],
+      });
+      const refreshes: Array<unknown> = [];
+      let providers = [codexWith(20), behindHub];
+      let sources = [hub(20)];
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const bands = (input?: { readonly refresh: boolean }) =>
+          service
+            .providerUsage(client, input)
+            .pipe(Effect.map((usage) => usage.providers.map((entry) => entry.band)));
+        assert.deepEqual(yield* bands(), ["surplus", "surplus"]);
+        assert.deepEqual(yield* bands({ refresh: true }), ["tight", "exhausted"]);
+        // `fresh` would skip the cooldowns and consent that only a user's refresh may.
+        assert.deepEqual(refreshes, [[]]);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            wrapProviderRegistry: (real) =>
+              ProviderRegistry.ProviderRegistry.of({
+                ...real,
+                getProviders: Effect.sync(() => providers),
+                refreshUsageLimits: (...args) =>
+                  Effect.sync(() => {
+                    refreshes.push(args);
+                    providers = [codexWith(90), behindHub];
+                  }),
+              }),
+          }).pipe(
+            Layer.provide(
+              layerUsageSources(
+                () => sources,
+                Effect.sync(() => {
+                  sources = [hub(100)];
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+    });
+
+    it.effect("a refresh that hangs or fails still answers with the cached limits", () =>
+      Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const reading = yield* service
+          .providerUsage(client, { refresh: true })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* TestClock.adjust("15 seconds");
+        const usage = yield* Fiber.join(reading);
+        assert.deepEqual(
+          usage.providers.map((entry) => entry.band),
+          ["surplus"],
+        );
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            providers: [codexWith(20)],
+            wrapProviderRegistry: (real) =>
+              ProviderRegistry.ProviderRegistry.of({
+                ...real,
+                refreshUsageLimits: () => Effect.never,
+              }),
+          }).pipe(Layer.provide(layerUsageSources(() => [], Effect.die("hub read failed")))),
+        ),
+      ),
+    );
+  });
 
   it.effect("re-probes a signed-out provider before reporting it unable to run a child task", () =>
     Effect.gen(function* () {

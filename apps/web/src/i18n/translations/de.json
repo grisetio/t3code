@@ -396,6 +396,8 @@
   "527bcefa90d24de5": [["count", "plural", { "one": ["Versucht, die Gerätesteuerung ", ["count"], "-mal zu verwenden"], "other": ["Versucht, die Gerätesteuerung ", ["count"], "-mal zu verwenden"] }]],
   "44ffe89f0d8b4186": [["count", "plural", { "one": ["Orchestrierungsfunktionen ", ["count"], "-mal geprüft"], "other": ["Orchestrierungsfunktionen ", ["count"], "-mal geprüft"] }]],
   "6bf6b4a1004d24fa": [["count", "plural", { "one": ["Versucht, Orchestrierungsfunktionen ", ["count"], "-mal zu prüfen"], "other": ["Versucht, Orchestrierungsfunktionen ", ["count"], "-mal zu prüfen"] }]],
+  "0406193b5e70cf95": [["count", "plural", { "one": ["Nutzungslimits der Anbieter ", ["count"], "-mal geprüft"], "other": ["Nutzungslimits der Anbieter ", ["count"], "-mal geprüft"] }]],
+  "c3487e6d03465b4b": [["count", "plural", { "one": ["Versucht, Nutzungslimits der Anbieter ", ["count"], "-mal zu prüfen"], "other": ["Versucht, Nutzungslimits der Anbieter ", ["count"], "-mal zu prüfen"] }]],
   "53f35f1717b3e5fa": [["count", "plural", { "one": [["count"], " Thread gelesen"], "other": [["count"], " Threads gelesen"] }]],
   "ad6fe1d968fa5d25": [["count", "plural", { "one": ["Versucht, ", ["count"], " Thread zu lesen"], "other": ["Versucht, ", ["count"], " Threads zu lesen"] }]],
   "5266106ddeaa19ff": [["count", "plural", { "one": ["Threads ", ["count"], "-mal gelesen"], "other": ["Threads ", ["count"], "-mal gelesen"] }]],
@@ -1537,6 +1539,20 @@
       }
     ]
   ],
+  "6eaa3b88613b2f6f": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Nutzungslimits der Anbieter gelesen",
+        "declined": "Lesen der Nutzungslimits der Anbieter abgelehnt",
+        "failed": "Nutzungslimits der Anbieter konnten nicht gelesen werden",
+        "inProgress": "Nutzungslimits der Anbieter werden gelesen",
+        "other": "Nutzungslimits der Anbieter werden gelesen",
+        "stopped": "Lesen der Nutzungslimits der Anbieter abgebrochen"
+      }
+    ]
+  ],
   "7c5a779c141d3cb2": [
     ["status", "select", { "completed": "Unteraufgabe delegiert", "declined": "Delegieren einer Unteraufgabe abgelehnt", "failed": "Unteraufgabe konnte nicht delegiert werden", "inProgress": "Unteraufgabe wird delegiert", "other": "Unteraufgabe wird delegiert", "stopped": "Delegieren einer Unteraufgabe abgebrochen" }]
   ],
@@ -2501,6 +2517,7 @@
   "05c2fd21900a554a": "Verknüpfung eines Issues aufheben",
   "659c3e2a86becef7": "Verknüpfte Issues prüfen",
   "355f11d151598dc4": "Orchestrierungsfunktionen abrufen",
+  "71f6da9c95b33d2a": "Nutzungslimits der Anbieter lesen",
   "11cedd35683a1ec6": "Unteraufgabe delegieren",
   "0c5899baa4bdea45": "Status einer delegierten Aufgabe abrufen",
   "0d9ec0d04adbe50c": "Delegierte Aufgabe abbrechen",

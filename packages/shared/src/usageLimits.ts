@@ -1,6 +1,11 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type {
+  OrchestratorMcpProviderUsageEntry,
+  OrchestratorMcpProviderUsagePool,
+  OrchestratorMcpProviderUsageWindow,
+} from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   UsageLimitsReport,
@@ -23,7 +28,7 @@ import {
 
 import * as DateTime from "effect/DateTime";
 
-import { isMachineLocalUrlHost } from "./hostClassification.ts";
+import { isMachineLocalUrlHost, isPrivateNetworkHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
@@ -1340,4 +1345,335 @@ export function collectProviderUsageLimits(
     }
   }
   return { createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)), accounts, notices };
+}
+
+/** Points below even pace from which a window has quota to spare. */
+const SURPLUS_UNDER_PACE_MIN_GAP_PERCENT = 15;
+/** Usage from which a window is tight at any pace. */
+const TIGHT_USED_PERCENT = 80;
+/** Usage from which a window spending ahead of pace is already tight. */
+const TIGHT_AHEAD_USED_PERCENT = 50;
+/** A whole session window can be spent after a reading this old, so it no longer proves a surplus. */
+const MAX_SURPLUS_PROBE_AGE_MS = 5 * 60 * MINUTE;
+
+type ProviderUsageUnavailableReason =
+  | "unauthenticated"
+  | "provider_error"
+  | "usage_access_required"
+  | "usage_access_denied"
+  | "probe_failed"
+  | "unsupported"
+  | "no_snapshot"
+  | "hub_ambiguous";
+
+type UsageReading = Pick<OrchestratorMcpProviderUsageEntry, "metered" | "status" | "checkedAt"> & {
+  readonly reason?: ProviderUsageUnavailableReason;
+  readonly windows: readonly ServerProviderUsageWindow[];
+};
+
+/**
+ * The allowances a driver meters apart. A window belongs to the pool whose prefix starts its id, and
+ * `model` stands for the pool's models when `exhaustedUsageWindow` is asked whether they are blocked.
+ */
+const USAGE_POOLS: Record<
+  string,
+  ReadonlyArray<{ readonly id: string; readonly windowPrefix: string; readonly model: string }>
+> = {
+  antigravity: [
+    { id: "gemini", windowPrefix: "gemini-", model: "gemini-" },
+    { id: "3p", windowPrefix: "3p-", model: "claude-" },
+  ],
+  cursor: [
+    { id: "auto", windowPrefix: "autoPercentUsed", model: "auto" },
+    { id: "api", windowPrefix: "apiPercentUsed", model: "api" },
+  ],
+};
+
+function isPrivateEndpoint(endpoint: string | undefined): boolean {
+  if (endpoint === undefined) return false;
+  try {
+    const { hostname } = new URL(endpoint);
+    return hostname !== "" && isPrivateNetworkHost(hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Finds the windows that meter an instance, or why there are none. */
+function readProviderUsage(
+  provider: ServerProvider,
+  sources: UsageLimitSourceSnapshots,
+  probeCheckedAt: string | undefined,
+): UsageReading {
+  const limits = provider.usageLimits;
+  const nativeWindows = limits && limitsNotice(limits) === null ? limits.windows : null;
+  const quotas = sources.flatMap((source) =>
+    source.kind === "http"
+      ? (source.quotaAccounts ?? [])
+          .filter((account) => account.providerInstanceId === provider.instanceId)
+          .map(({ windows }) => ({ windows, checkedAt: source.checkedAt }))
+      : [],
+  );
+  const hubs = instanceHubs(provider, sources);
+  // A local server spends no subscription, but a hub at a private address does. Paid API billing
+  // also reports no windows, so only the address can tell free compute from an unread account.
+  const metered =
+    nativeWindows !== null ||
+    quotas.length > 0 ||
+    hubs.length > 0 ||
+    !isPrivateEndpoint(provider.auth.endpoint);
+  const checkedAt = probeCheckedAt ?? limits?.checkedAt ?? null;
+  const unavailable = (
+    reason: ProviderUsageUnavailableReason,
+    reading: Partial<Pick<UsageReading, "checkedAt" | "windows">> = {},
+  ): UsageReading => ({
+    metered,
+    status: "unavailable",
+    reason,
+    checkedAt,
+    windows: [],
+    ...reading,
+  });
+
+  const unavailableFromLimits = (
+    sourceLimits: ServerProviderUsageLimits | undefined,
+    overrideCheckedAt?: string,
+  ): UsageReading => {
+    const stamp = overrideCheckedAt === undefined ? {} : { checkedAt: overrideCheckedAt };
+    if (sourceLimits?.needsUsageAccess) {
+      return unavailable(
+        sourceLimits.usageAccessDenied ? "usage_access_denied" : "usage_access_required",
+        stamp,
+      );
+    }
+    if (sourceLimits?.unavailable?.reason === "probeFailed") {
+      return unavailable("probe_failed", { ...stamp, windows: sourceLimits.windows });
+    }
+    return unavailable(
+      sourceLimits?.unavailable?.reason === "unsupported" ? "unsupported" : "no_snapshot",
+      stamp,
+    );
+  };
+
+  // A signed-out provider usually reports an error status too; the sign-in is what to fix.
+  if (provider.auth.status === "unauthenticated") return unavailable("unauthenticated");
+  if (provider.status === "error" || provider.status === "disabled") {
+    return unavailable("provider_error");
+  }
+  if (!metered) return { metered, status: "unmetered", checkedAt, windows: [] };
+  if (nativeWindows) return { metered, status: "ok", checkedAt, windows: nativeWindows };
+  const quota = quotas.find(({ windows }) => windows.length > 0);
+  if (quota) return { metered, status: "ok", ...quota };
+  if (hubs[0]) {
+    const routable = hubs
+      .flatMap((hub) => hub.accounts)
+      .filter(hubRoutes(hubs, provider.driver, null));
+    // The hub picks an account per request, so any second routable account makes the reading ambiguous.
+    if (routable.length === 1) {
+      const { usageLimits } = routable[0]!;
+      return limitsNotice(usageLimits) === null
+        ? {
+            metered,
+            status: "ok",
+            checkedAt: usageLimits.checkedAt,
+            windows: usageLimits.windows,
+          }
+        : unavailableFromLimits(usageLimits, usageLimits.checkedAt);
+    }
+    const failed = hubs.find((hub) => hub.error !== undefined);
+    return failed
+      ? unavailable("probe_failed", { checkedAt: failed.checkedAt })
+      : unavailable("hub_ambiguous", { checkedAt: hubs[0].checkedAt });
+  }
+  return unavailableFromLimits(limits);
+}
+
+/** Whether a window limits only some of the provider's models or backends. */
+const isScopedWindow = (driver: ServerProvider["driver"], window: ServerProviderUsageWindow) =>
+  window.modelIds !== undefined ||
+  window.providerIds !== undefined ||
+  (driver === "claudeAgent" && window.id.startsWith(SCOPED_WINDOW_PREFIX)) ||
+  (driver === "opencode" && window.id.startsWith("go_"));
+
+/** Drops Cursor's total where `displayLimitWindows` hides it: beside both pools or a copy of auto. */
+function withoutRedundantCursorTotal(
+  driver: ServerProvider["driver"],
+  windows: readonly ServerProviderUsageWindow[],
+) {
+  if (driver !== "cursor") return windows;
+  const byId = (id: string) => windows.find((window) => window.id === id);
+  const total = byId("totalPercentUsed");
+  const auto = byId("autoPercentUsed");
+  const redundant =
+    auto !== undefined &&
+    (byId("apiPercentUsed") !== undefined ||
+      (auto.kind === total?.kind &&
+        auto.usedPercent === total.usedPercent &&
+        auto.resetsAt === total.resetsAt));
+  return redundant ? windows.filter((window) => window !== total) : windows;
+}
+
+/** Judges raw percentages: a rounded one could cross a threshold its window has not reached. */
+function judgeUsageWindows(
+  windows: readonly ServerProviderUsageWindow[],
+  context: { readonly exhausted: boolean; readonly stale: boolean; readonly now: number },
+): Omit<OrchestratorMcpProviderUsagePool, "id" | "windowIds"> & { readonly ahead: boolean } {
+  const { exhausted, stale, now } = context;
+  // A window past its reset has refilled by an amount nobody has read yet.
+  const active = windows.filter((window) => (resetMillis(window) ?? Infinity) > now);
+  const isAhead = (window: ServerProviderUsageWindow) => paceOf(window, now) === "ahead";
+  const ahead = active.some(isAhead);
+  const verdict = { exhausted, surplus: false, ahead };
+  if (exhausted) return { ...verdict, band: "exhausted" };
+  if (active.length === 0) return { ...verdict, band: "unknown" };
+  if (
+    active.some(
+      (window) =>
+        window.usedPercent >= TIGHT_USED_PERCENT ||
+        (window.usedPercent >= TIGHT_AHEAD_USED_PERCENT && isAhead(window)),
+    )
+  ) {
+    return { ...verdict, band: "tight" };
+  }
+  const spare =
+    !ahead &&
+    active.some((window) => {
+      const elapsed = elapsedShare(window, now);
+      return (
+        elapsed !== null && elapsed * 100 - window.usedPercent >= SURPLUS_UNDER_PACE_MIN_GAP_PERCENT
+      );
+    });
+  if (!spare) return { ...verdict, band: "normal" };
+  return stale ? { ...verdict, band: "unknown" } : { ...verdict, surplus: true, band: "surplus" };
+}
+
+function usageWindowTelemetry(
+  driver: ServerProvider["driver"],
+  window: ServerProviderUsageWindow,
+  pool: string | undefined,
+  now: number,
+): OrchestratorMcpProviderUsageWindow {
+  const used = Math.max(0, Math.min(100, window.usedPercent));
+  // Whole tenths keep the two shares adding up to 100, and only a spent window reads as 100.
+  const tenths = used < 100 ? Math.min(999, Math.round(used * 10)) : 1000;
+  const paceRemaining = paceRemainingPercent(window, now);
+  const resetsAt = resetMillis(window);
+  return {
+    id: window.id,
+    kind: window.kind,
+    label: window.label,
+    ...(pool === undefined ? {} : { pool }),
+    ...(isScopedWindow(driver, window) ? { scoped: true as const } : {}),
+    usedPercent: tenths / 10,
+    remainingPercent: (1000 - tenths) / 10,
+    elapsedPercent: paceRemaining === null ? null : 100 - paceRemaining,
+    paceRemainingPercent: paceRemaining,
+    pace: paceOf(window, now),
+    resetsAt: resetsAt === null ? null : (window.resetsAt ?? null),
+    resetsInMs: resetsAt === null ? null : Math.max(0, resetsAt - now),
+    ...(window.overageAllowed === true ? { overageAllowed: true as const } : {}),
+  };
+}
+
+/**
+ * One instance's quota as agents see it when they choose where to run work. `surplus` is a claim
+ * that unused quota would expire, so anything unread, stale or past its reset withholds it.
+ * `probeCheckedAt` is when the limits were last probed, which a token tick's `checkedAt` hides.
+ */
+export function summarizeProviderUsage(
+  provider: ServerProvider,
+  options: {
+    readonly now: number;
+    readonly sources?: UsageLimitSourceSnapshots | undefined;
+    readonly probeCheckedAt?: string | undefined;
+  },
+): OrchestratorMcpProviderUsageEntry {
+  const { now, sources = [], probeCheckedAt } = options;
+  const { driver } = provider;
+  const reading = readProviderUsage(provider, sources, probeCheckedAt);
+  const planned = planUsageWindows(driver, sortUsageWindows(driver, reading.windows));
+  const shown = withoutRedundantCursorTotal(driver, planned);
+  const identity = {
+    providerInstanceId: provider.instanceId,
+    driverKind: driver,
+    displayName: provider.displayName ?? null,
+    metered: reading.metered,
+    status: reading.status,
+    ...(reading.reason === undefined ? {} : { reason: reading.reason }),
+    checkedAt: reading.checkedAt,
+  };
+  if (reading.status !== "ok") {
+    return {
+      ...identity,
+      exhausted: false,
+      surplus: false,
+      band: reading.status === "unmetered" ? "unmetered" : "unknown",
+      windows: shown.map((window) => usageWindowTelemetry(driver, window, undefined, now)),
+    };
+  }
+
+  const wide = planned.filter((window) => !isScopedWindow(driver, window));
+  const checkedAt = Date.parse(reading.checkedAt ?? "");
+  const stale = now - checkedAt >= MAX_SURPLUS_PROBE_AGE_MS;
+  // Reads the total that `shown` may drop, because Cursor's account-wide limit is that window.
+  const metering: ServerProvider = {
+    ...provider,
+    usageLimits: {
+      checkedAt: reading.checkedAt ?? provider.checkedAt,
+      windows: wide,
+    },
+  };
+  const blocked = (model: string | null) =>
+    exhaustedUsageWindow(metering, now, model) !== undefined;
+  const exhausted = blocked(null);
+  const rolling =
+    driver === "claudeAgent" && wide.some(({ id }) => id === "five_hour" || id === "seven_day");
+  const governing = shown.filter(
+    (window) => wide.includes(window) && !(rolling && window.id === "monthly_spend"),
+  );
+  const candidates = USAGE_POOLS[driver] ?? [];
+  const inPool = (window: ServerProviderUsageWindow) =>
+    candidates.find(({ windowPrefix }) => window.id.startsWith(windowPrefix))?.id;
+  const separate =
+    candidates.length > 0 &&
+    candidates.every(({ id }) => governing.some((window) => inPool(window) === id));
+  const windows = shown.map((window) =>
+    usageWindowTelemetry(driver, window, separate ? inPool(window) : undefined, now),
+  );
+  if (!separate) {
+    const { ahead: _, ...verdict } = judgeUsageWindows(governing, { exhausted, stale, now });
+    return { ...identity, ...verdict, windows };
+  }
+
+  const judged = candidates.map(({ id, model }) => {
+    // A window outside every pool limits all of them.
+    const members = governing.filter((window) => (inPool(window) ?? id) === id);
+    const { ahead, ...verdict } = judgeUsageWindows(members, {
+      exhausted: blocked(model),
+      stale,
+      now,
+    });
+    return { ahead, pool: { id, ...verdict, windowIds: members.map((window) => window.id) } };
+  });
+  const pools = judged.map(({ pool }) => pool);
+  const constrained = pools.some(({ band }) => band === "exhausted" || band === "tight");
+  // Work sent to the provider can land in any pool, so one pool's surplus is not the provider's.
+  const surplus =
+    !constrained && !judged.some(({ ahead }) => ahead) && pools.some((pool) => pool.surplus);
+  return {
+    ...identity,
+    exhausted,
+    surplus,
+    band: exhausted
+      ? "exhausted"
+      : constrained
+        ? "tight"
+        : surplus
+          ? "surplus"
+          : pools.every(({ band }) => band === "unknown")
+            ? "unknown"
+            : "normal",
+    pools,
+    windows,
+  };
 }
