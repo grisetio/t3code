@@ -110,6 +110,7 @@ import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
+import * as HostCapabilities from "../environment/HostCapabilities.ts";
 
 const layerOfflineHttpClient = Layer.succeed(
   HttpClient.HttpClient,
@@ -208,6 +209,7 @@ const layerIdentityAndStores = Layer.mergeAll(
   DocumentText.layer,
   EnvironmentThemeService.layer,
   HomeWidgets.layer,
+  HostCapabilities.layerTest({}),
   HostResources.layer,
   ProjectStore.layer,
   ProjectionStoreV2.layer,

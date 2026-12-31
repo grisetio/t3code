@@ -108,6 +108,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem, wasCutOwingOutput } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
 
 /** The run without lost work of runs the wait is not for, which is only recorded on it. */
 function withOwnLostWork(
@@ -500,7 +502,10 @@ export const ThreadManagementError = Schema.Union([
 ]);
 export type ThreadManagementError = typeof ThreadManagementError.Type;
 
-type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
+type ThreadManagementFailure =
+  | ThreadManagementError
+  | Orchestrator.OrchestratorV2Error
+  | DelegatedCheckoutService.CheckoutSealedError;
 
 export interface ThreadManagementServiceShape {
   readonly searchThreadStream: (
@@ -801,6 +806,7 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const checkouts = yield* DelegatedCheckoutService.makeAdmission;
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -1011,19 +1017,47 @@ const make = Effect.gen(function* () {
     }
   };
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
-    const result = ensureCommandTranscripts(command).pipe(
+  const dispatch: ThreadManagementServiceShape["dispatch"] = Effect.fn(
+    "ThreadManagementService.dispatch",
+  )(function* (command) {
+    const run = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
     );
-    if (!observe || command.type !== "thread.visit" || !command.opened) return result;
-    return result.pipe(
-      Effect.map((response) => {
-        if (!response.replayed) observe("open", command.threadId);
-        return response;
-      }),
+    const threadId =
+      command.type === "delegated_task.request"
+        ? command.parentThreadId
+        : command.type === "message.dispatch" ||
+            command.type === "prepared-run.retry" ||
+            command.type === "queued-run.start" ||
+            command.type === "prepared-run.release" ||
+            command.type === "checkpoint.rollback" ||
+            (command.type === "thread.metadata.update" && command.continuation !== undefined)
+          ? command.threadId
+          : undefined;
+    if (threadId === undefined) {
+      const response = yield* run;
+      if (command.type === "thread.visit" && command.opened && !response.replayed)
+        observe?.("open", command.threadId);
+      return response;
+    }
+    const row = yield* checkouts.lookup(threadId);
+    if (!row) return yield* run;
+    return yield* withWorkspaceLease(
+      row.worktree_path,
+      checkouts.assertWritable(threadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new Orchestrator.OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause,
+            }),
+        ),
+        Effect.andThen(run),
+      ),
     );
-  };
+  });
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (
     input,
@@ -1145,7 +1179,9 @@ const make = Effect.gen(function* () {
 
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer, a receipt replay without a target turn and a compaction need no workspace.
+    const ephemeral = yield* checkouts.assertWritable(input.threadId, target.thread.worktreePath);
     if (
+      !ephemeral &&
       !replaysWithoutTarget &&
       dispatchMode.type !== "steer_active" &&
       !isCompactionCommandMessage({

@@ -685,8 +685,10 @@ export class EnvironmentAuth extends Context.Service<
     readonly issueStartupPairingUrl: (
       baseUrl: string,
     ) => Effect.Effect<string, ServerAuthInternalError>;
+    /** With `renew: false`, a passive read leaves a peer link's session expiry as it is. */
     readonly authenticateMcpClient: (
       request: HttpServerRequest.HttpServerRequest,
+      options?: { readonly renew?: boolean },
     ) => Effect.Effect<McpClientSession, ServerAuthCredentialError | ServerAuthInternalError>;
     /** Ends the MCP client session `token` belongs to. False when it is no live MCP client token. */
     readonly revokeMcpClientToken: (
@@ -1764,7 +1766,10 @@ export const make = Effect.gen(function* () {
   });
 
   const linksDisabled = managedPolicy.document?.limits?.linkedEnvironments === false;
-  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
+  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (
+    request,
+    options,
+  ) => {
     const token = parseBearerToken(request);
     if (token === null) return Effect.fail(new ServerAuthMissingCredentialError({}));
     return sessions.verify(token).pipe(
@@ -1786,7 +1791,9 @@ export const make = Effect.gen(function* () {
           } satisfies McpClientSession;
           if (session.peerLink !== true || session.expiresAt === undefined) return client;
           // Every link route refuses the call next, so a check never keeps a switched-off link alive.
-          if (linksDisabled) return { ...client, linkExpiresAt: DateTime.toUtc(session.expiresAt) };
+          if (linksDisabled || options?.renew === false) {
+            return { ...client, linkExpiresAt: DateTime.toUtc(session.expiresAt) };
+          }
           return {
             ...client,
             linkExpiresAt: yield* renewPeerLinkSession(session.sessionId, session.expiresAt),

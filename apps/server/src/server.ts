@@ -298,6 +298,8 @@ import * as NetService from "@t3tools/shared/Net";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { manageTailscaleServe } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
+import * as DelegatedCheckoutService from "./peer/DelegatedCheckoutService.ts";
+import * as HostCapabilities from "./environment/HostCapabilities.ts";
 
 // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
 const HTTP_ROUTER_CONFIG = {
@@ -1034,6 +1036,8 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   ),
   Layer.provideMerge(layerExternalLauncher),
   Layer.provideMerge(RemoteOpenTargets.layer.pipe(Layer.provide(ProcessRunner.layer))),
+  // Detection warms up in the background, so startup and the first snapshot never wait on it.
+  Layer.provideMerge(HostCapabilities.layer.pipe(Layer.provide(ProcessRunner.layer))),
   Layer.provideMerge(
     DirectEndpoints.layer.pipe(
       Layer.provide(layerServerEnvironment),
@@ -1111,6 +1115,10 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
+  // Reconciles and cleans up ephemeral delegated checkouts after provider recovery.
+  Layer.effectDiscard(
+    DelegatedCheckoutService.DelegatedCheckoutService.use((service) => service.start()),
+  ),
   // Runs moves that waited for a turn to end, and settles any a restart cut short.
   Layer.effectDiscard(
     ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_())),
@@ -1121,12 +1129,14 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),
-  // delegate_task to a linked environment, from /mcp and the follower above, and what
-  // t3_thread_launch owes its caller when the launch ends.
+  // delegate_task to a linked environment, from /mcp and the follower above, what
+  // t3_thread_launch owes its caller when the launch ends, and the checkouts linked
+  // environments send here.
   Layer.provide(
-    Layer.merge(
+    Layer.mergeAll(
       RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
       LaunchNotices.layer,
+      DelegatedCheckoutService.layer,
     ),
   ),
   // Links agents ask for: shown in a thread from /mcp, answered over WebSocket.

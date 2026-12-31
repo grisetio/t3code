@@ -1,6 +1,10 @@
 import { McpServerName } from "@t3tools/contracts/agentTools";
 import { ProjectId, SecretRef, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
-import { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import {
+  ExecutionEnvironmentDescriptor,
+  EnvironmentTags,
+  HostCapabilities,
+} from "@t3tools/contracts/environment";
 import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -24,6 +28,7 @@ import * as Project from "../../../project/ProjectService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as HostCapabilitiesService from "../../../environment/HostCapabilities.ts";
 
 const PreferenceFields = {
   environmentName: ServerSettings.fields.environmentName,
@@ -45,6 +50,7 @@ const shared = {
     McpInvocationContext.McpInvocationContext,
     ThreadManagementService.ThreadManagementService,
     ServerEnvironment.ServerEnvironment,
+    HostCapabilitiesService.HostCapabilities,
     Settings.ServerSettingsService,
     ThreadCommandExecutor.ThreadCommandExecutor,
     HostResources.HostResources,
@@ -80,6 +86,10 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
     preferences: Schema.Struct(PreferenceFields),
     /** Absent from older servers. */
     machine: Schema.optionalKey(Machine),
+    /** What this server detects it can run. Absent from older servers. */
+    hostCapabilities: Schema.optionalKey(HostCapabilities),
+    /** The user's labels for this environment; absent when it has none. */
+    tags: Schema.optionalKey(EnvironmentTags),
   }),
 })
   .annotate(Tool.Readonly, true)

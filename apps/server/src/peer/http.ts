@@ -13,16 +13,26 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as PeerClientPairing from "./PeerClientPairing.ts";
 
-// The response is a credential.
+// A response holds a credential or says what this machine is; neither belongs in a cache.
 const noStore = HttpEffect.appendPreResponseHandler((_request, response) =>
   Effect.succeed(
     HttpServerResponse.setHeaders(response, { "cache-control": "no-store", pragma: "no-cache" }),
   ),
 );
 
+const refused = (error: PeerClientPairing.PeerClientPairingRefused) =>
+  Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message }));
+
+const unauthorized = () =>
+  Effect.fail(
+    new EnvironmentHttpUnauthorizedError({
+      message: "Only a linked environment's session is accepted here.",
+    }),
+  );
+
 /**
- * A link session is accepted on `/mcp` and here, nowhere else. This is a route and not an MCP
- * tool so that no agent's tool list can hold it: thread credentials never authenticate here.
+ * A link session is accepted on `/mcp` and here, nowhere else. These are routes and not MCP
+ * tools so that no agent's tool list can hold them: thread credentials never authenticate here.
  */
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
@@ -30,52 +40,72 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const issuer = yield* PeerClientPairing.PeerClientPairingIssuer;
-    return handlers.handle(
-      "clientPairing",
-      Effect.fn("environment.peerLink.clientPairing")(function* (args) {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        yield* noStore;
-        // A browser never holds a link's token; refuse one before reading credentials, as `/mcp` does.
-        if (request.headers.origin !== undefined) {
-          return yield* new EnvironmentHttpForbiddenError({
-            message: "This route does not accept browser requests.",
-          });
-        }
-        return yield* auth.authenticateMcpClient(request).pipe(
-          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
-            Effect.fail(
-              new EnvironmentHttpInternalServerError({
-                message: "The session could not be checked.",
-              }),
-            ),
+
+    /** The calling link's session. A passive read leaves its expiry where it was. */
+    const linkCaller = Effect.fnUntraced(function* (options?: { readonly renew?: boolean }) {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      yield* noStore;
+      // A browser never holds a link's token; refuse one before reading credentials, as `/mcp` does.
+      if (request.headers.origin !== undefined) {
+        return yield* new EnvironmentHttpForbiddenError({
+          message: "This route does not accept browser requests.",
+        });
+      }
+      return yield* auth.authenticateMcpClient(request, options).pipe(
+        Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
+          Effect.fail(
+            new EnvironmentHttpInternalServerError({
+              message: "The session could not be checked.",
+            }),
           ),
-          Effect.flatMap((caller) => issuer.issue(caller, args.payload)),
-          Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
-            Effect.fail(
-              new EnvironmentHttpUnauthorizedError({
-                message: "Only a linked environment's session is accepted here.",
-              }),
-            ),
-          ),
-          Effect.catchTags({
-            PeerClientPairingRefused: (error) =>
-              Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
-          }),
-          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (cause) =>
-            Effect.logError("Could not mint a client pairing for a linked environment.", {
-              cause,
-            }).pipe(
-              Effect.andThen(
-                Effect.fail(
-                  new EnvironmentHttpInternalServerError({
-                    message: "The pairing could not be created.",
-                  }),
+        ),
+        Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, unauthorized),
+      );
+    });
+
+    return handlers
+      .handle(
+        "clientPairing",
+        Effect.fn("environment.peerLink.clientPairing")(function* (args) {
+          const caller = yield* linkCaller();
+          return yield* issuer.issue(caller, args.payload).pipe(
+            Effect.catchTags({ PeerClientPairingRefused: refused }),
+            // A link revoked while its pairing was being minted.
+            Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, unauthorized),
+            Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (cause) =>
+              Effect.logError("Could not mint a client pairing for a linked environment.", {
+                cause,
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new EnvironmentHttpInternalServerError({
+                      message: "The pairing could not be created.",
+                    }),
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-      }),
-    );
+          );
+        }),
+      )
+      .handle(
+        "metadata",
+        Effect.fn("environment.peerLink.metadata")(function* () {
+          // Any use of a link reads this; its own calls and a listing's session check renew it.
+          const caller = yield* linkCaller({ renew: false });
+          return yield* issuer
+            .metadata(caller)
+            .pipe(Effect.catchTags({ PeerClientPairingRefused: refused }));
+        }),
+      )
+      .handle(
+        "reciprocal",
+        Effect.fn("environment.peerLink.reciprocal")(function* (args) {
+          const caller = yield* linkCaller();
+          return yield* issuer
+            .reciprocate(caller, args.payload)
+            .pipe(Effect.catchTags({ PeerClientPairingRefused: refused }));
+        }),
+      );
   }),
 );

@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
@@ -603,6 +604,29 @@ it.live("a plain worktree checkout skips project setup scripts for links below f
         },
       });
       assert.equal((yield* preparationSettled(limited.threadId)).runs[0]?.status, "starting");
+      assert.equal(fixture.setupCalls.length, 0);
+
+      // A checkout a linked environment sent runs no project scripts, even with full access.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO delegated_ephemeral_checkouts
+        (id, caller_session_id, launch_key, project_id, repo_root, worktree_path, thread_id, mode, status, created_at, updated_at)
+        VALUES ('checkout', 'laptop', 'request', ${projectId}, ${repo}, '/worktrees/delegated', 'mcp:delegated:shipped', 'head', 'launching', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`;
+      const shipped = yield* launches.launch({
+        ...launchInput({
+          command: "launch:shipped",
+          thread: "mcp:delegated:shipped",
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main", branch: "feature/shipped" },
+        }),
+        createdBy: "agent",
+        creationSource: "mcp",
+        linkOrigin: {
+          sessionId: "mcp-session:linked",
+          label: "Linked laptop",
+          access: "full-access",
+        },
+      });
+      yield* preparationSettled(shipped.threadId);
       assert.equal(fixture.setupCalls.length, 0);
 
       const full = yield* launches.launch({

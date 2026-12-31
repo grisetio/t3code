@@ -1179,6 +1179,26 @@ it.effect("a client that is not a linked environment cannot clone a repository f
         runtimeModeCeiling: "full-access",
         launched: [],
       });
+      const checkout = yield* call("t3_delegated_checkout_launch", {
+        title: "Remote",
+        prompt: "Test",
+        clientRequestId: "request",
+        sourceRepository: { canonicalKey: "github.com/octocat/t3code" },
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("elsewhere"),
+          threadId: ThreadId.make("parent"),
+          title: "Parent",
+        },
+        checkout: {
+          mode: "head",
+          headCommit: "a".repeat(40),
+          snapshotCommit: "a".repeat(40),
+          bundleAttachmentId: "pending",
+          bundleByteSize: 1,
+          bundleSha256: "b".repeat(64),
+        },
+      });
+      expect(checkout.at(-1)?.result).toMatchObject({ code: "capability_denied" });
       const result = yield* call("t3_project_clone_for_move", {
         mode: "ensure",
         handoffId: "handoff-1",

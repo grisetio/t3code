@@ -53,6 +53,7 @@ import * as HostPowerMonitor from "../src/background/HostPowerMonitor.ts";
 import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
 import * as ServerConfigModule from "../src/config.ts";
 import * as DirectEndpoints from "../src/environment/DirectEndpoints.ts";
+import * as HostCapabilities from "../src/environment/HostCapabilities.ts";
 import * as RemoteOpenTargets from "../src/environment/RemoteOpenTargets.ts";
 import * as ServerEnvironment from "../src/environment/ServerEnvironment.ts";
 import * as EnvironmentTheme from "../src/environmentTheme.ts";
@@ -296,6 +297,7 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
         }),
       ),
     ).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty)),
+    HostCapabilities.layerTest({}),
     Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
       getEnvironmentId: Effect.succeed(input.benchEnvId),
     }),

@@ -210,6 +210,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import { openQuestionsText } from "../peer/remoteQuestion.ts";
+import * as DelegatedCheckoutService from "../peer/DelegatedCheckoutService.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -328,6 +329,8 @@ function failure(code: OrchestratorMcpFailure["code"], message: string): Orchest
 }
 
 export function threadManagementFailure(error: unknown): OrchestratorMcpFailure {
+  if (DelegatedCheckoutService.isCheckoutSealedError(error))
+    return failure("thread_not_sendable", error.message);
   if (!isThreadManagementError(error)) return failure("orchestration_error", errorMessage(error));
   switch (error._tag) {
     case "ThreadManagementThreadNotFoundError":
@@ -3739,6 +3742,7 @@ const make = Effect.gen(function* () {
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
+      yield* RemoteDelegation.validateCheckoutRequest(input, environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");

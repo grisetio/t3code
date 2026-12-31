@@ -23,6 +23,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
 import { EnvironmentToolkit } from "./tools.ts";
+import * as HostCapabilities from "../../../environment/HostCapabilities.ts";
 
 function cutInstructions(text: string, limit: number) {
   const kept = graphemePrefixByCodePoints(text, limit);
@@ -311,6 +312,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
     Effect.gen(function* () {
       const { descriptor, settings } = yield* access;
       const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
+      const hostCapabilities = yield* HostCapabilities.HostCapabilities;
       return {
         environmentId: descriptor.environmentId,
         label: descriptor.label,
@@ -318,6 +320,8 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         platform: descriptor.platform,
         preferences: preferences(current),
         machine: yield* machine,
+        hostCapabilities: yield* hostCapabilities.get,
+        ...(current.environmentTags.length === 0 ? {} : { tags: current.environmentTags }),
       };
     }),
   ),

@@ -5,7 +5,10 @@ import {
   MCP_PEER_LINK_SOFTWARE_ID,
 } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
+import type {
+  ExecutionEnvironmentCapabilities,
+  ExecutionEnvironmentDescriptor,
+} from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import { managedCapabilityDenial } from "@t3tools/contracts/managedPolicy";
 import {
@@ -50,10 +53,16 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
+import {
+  EnvironmentTags,
+  ExecutionEnvironmentPlatform,
+  HostCapabilities,
+} from "@t3tools/contracts/environment";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
   .add(EnvironmentHttpApi.groups.mcpOAuth)
+  .add(EnvironmentHttpApi.groups.peerLink)
   .annotateMerge(EnvironmentHttpApi.annotations);
 
 /** The redirect registered for a link. Nothing ever listens there: the code comes back in the response. */
@@ -81,6 +90,10 @@ const MCP_PING = HttpBody.text(
 );
 export const LINK_REJECTED_MESSAGE =
   "The linked environment no longer accepts this link. It may have been revoked there; link it again.";
+/** How long a peer may take to say what its machine is; a slow answer keeps the last one. */
+const METADATA_TIMEOUT = Duration.seconds(5);
+/** How often listing or using a link asks the peer about its machine again. */
+const METADATA_REFRESH_INTERVAL = Duration.minutes(1);
 
 /** Node's TLS verification code in a failed request's cause chain, if any. */
 const certificateErrorCode = (error: unknown) => {
@@ -125,8 +138,8 @@ export class PeerLinks extends Context.Service<
     readonly disabled?: string | undefined;
     readonly link: (input: PeerLinkCreateInput) => Effect.Effect<PeerLink, PeerLinkError>;
     /**
-     * Links like `link`, except that a machine whose link has not expired is
-     * left as it is, with its pairing code unused.
+     * Links like `link` with `ifUnlinked`: a machine whose link has not expired, even one a
+     * concurrent link just made, is left as it is.
      */
     readonly linkUnlessLinked: (
       input: PeerLinkCreateInput,
@@ -182,7 +195,55 @@ interface PeerLinkRow {
   readonly last_reached_at: string | null;
   readonly last_error: string | null;
   readonly fenced: number;
+  readonly metadata_json: string | null;
 }
+
+/** What a peer last said of its machine. */
+type PeerMetadata = Pick<PeerLink, "platform" | "hostCapabilities" | "tags">;
+
+const decodeMetadataObject = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
+);
+const decodePlatform = Schema.decodeUnknownOption(ExecutionEnvironmentPlatform);
+const decodeHostCapabilities = Schema.decodeUnknownOption(HostCapabilities);
+const decodeTags = Schema.decodeUnknownOption(EnvironmentTags);
+
+const encodeMetadata = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      platform: Schema.optionalKey(ExecutionEnvironmentPlatform),
+      hostCapabilities: Schema.optionalKey(HostCapabilities),
+      tags: Schema.optionalKey(EnvironmentTags),
+    }),
+  ),
+);
+
+/** In a fixed key order, so equal metadata always serializes the same. */
+const peerMetadata = (from: {
+  readonly [Key in keyof PeerMetadata]?: PeerMetadata[Key] | undefined;
+}): PeerMetadata => ({
+  ...(from.platform === undefined ? {} : { platform: from.platform }),
+  ...(from.hostCapabilities === undefined ? {} : { hostCapabilities: from.hostCapabilities }),
+  ...(from.tags === undefined ? {} : { tags: from.tags }),
+});
+
+/** A row another version wrote, or a damaged one, keeps the fields that still read. */
+const metadataOf = Effect.fnUntraced(function* (row: PeerLinkRow): Effect.fn.Return<PeerMetadata> {
+  if (row.metadata_json === null) return {};
+  const parsed = decodeMetadataObject(row.metadata_json);
+  if (Option.isNone(parsed)) {
+    yield* Effect.logDebug("Ignoring a linked environment's unreadable metadata", {
+      environmentId: row.environment_id,
+    });
+    return {};
+  }
+  const { platform, hostCapabilities, tags } = parsed.value;
+  return peerMetadata({
+    platform: Option.getOrUndefined(decodePlatform(platform)),
+    hostCapabilities: Option.getOrUndefined(decodeHostCapabilities(hostCapabilities)),
+    tags: Option.getOrUndefined(decodeTags(tags)),
+  });
+});
 
 const decodeUrls = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeUrls = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
@@ -413,6 +474,7 @@ const make = Effect.gen(function* () {
       expiresAt: DateTime.makeUnsafe(row.fenced === 1 ? row.expires_at : row.linked_at),
       lastReachedAt: row.last_reached_at === null ? null : DateTime.makeUnsafe(row.last_reached_at),
       lastError: row.last_error,
+      ...(yield* metadataOf(row)),
     } satisfies PeerLink;
   }, Effect.catch(failStorage));
 
@@ -501,18 +563,98 @@ const make = Effect.gen(function* () {
     } satisfies PeerLink;
   });
 
-  const sessionCheckedAt = new Map<EnvironmentId, number>();
+  /** Whether a peer was last asked at least `interval` ago, so a busy link asks it once per interval. */
+  const askedEvery = (interval: Duration.Duration) => {
+    const askedAt = new Map<EnvironmentId, number>();
+    return (environmentId: EnvironmentId) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.map((now) => {
+          const last = askedAt.get(environmentId);
+          if (last !== undefined && now - last < Duration.toMillis(interval)) return false;
+          askedAt.set(environmentId, now);
+          return true;
+        }),
+      );
+  };
   /** Whether a listing should check this link's session again. */
-  const sessionCheckDue = (environmentId: EnvironmentId) =>
-    Clock.currentTimeMillis.pipe(
-      Effect.map((now) => {
-        const last = sessionCheckedAt.get(environmentId);
-        if (last !== undefined && now - last < Duration.toMillis(SESSION_CHECK_INTERVAL)) {
-          return false;
-        }
-        sessionCheckedAt.set(environmentId, now);
-        return true;
-      }),
+  const sessionCheckDue = askedEvery(SESSION_CHECK_INTERVAL);
+  const metadataDue = askedEvery(METADATA_REFRESH_INTERVAL);
+
+  /** What the peer at `url` says of its machine to the link's session; none on any failure. */
+  const fetchMetadata = (url: string, token: string, environmentId: EnvironmentId) =>
+    clientFor(url).pipe(
+      Effect.flatMap((client) =>
+        client.peerLink.metadata({ headers: { authorization: `Bearer ${token}` } }),
+      ),
+      Effect.timeout(METADATA_TIMEOUT),
+      Effect.map((metadata) =>
+        metadata.environmentId === environmentId ? Option.some(metadata) : Option.none(),
+      ),
+      // No cause is logged: it could carry the response.
+      Effect.orElseSucceed(() => Option.none()),
+    );
+
+  /**
+   * Takes the platform the peer's descriptor gave and, from a peer that serves it, the rest of
+   * what it says of its machine, then saves what changed. A failed read keeps the saved values.
+   */
+  const refreshMetadata = Effect.fn("PeerLinks.refreshMetadata")(function* (
+    link: PeerLink,
+    url: string,
+    peer: ExecutionEnvironmentDescriptor,
+    token: Effect.Effect<Option.Option<string>>,
+  ) {
+    const served =
+      peer.capabilities.hostCapabilities === true || peer.capabilities.environmentTags === true;
+    const fetched = served
+      ? yield* token.pipe(
+          Effect.flatMap(
+            Option.match({
+              onNone: () => Effect.succeedNone,
+              onSome: (bearer) => fetchMetadata(url, bearer, link.environmentId),
+            }),
+          ),
+        )
+      : Option.none();
+    const reported: PeerMetadata = Option.isSome(fetched) ? fetched.value : served ? link : {};
+    const next = peerMetadata({
+      platform: peer.platform,
+      hostCapabilities: reported.hostCapabilities,
+      tags: reported.tags,
+    });
+    const { platform: _platform, hostCapabilities: _hostCapabilities, tags: _tags, ...rest } = link;
+    const encoded = yield* encodeMetadata(next).pipe(Effect.option);
+    const saved = yield* encodeMetadata(peerMetadata(link)).pipe(Effect.option);
+    if (Option.isSome(encoded) && !Option.contains(saved, encoded.value)) {
+      yield* sql`
+        UPDATE peer_environment_links SET metadata_json = ${encoded.value}
+        WHERE environment_id = ${link.environmentId}
+      `.pipe(Effect.ignoreCause({ log: true }));
+    }
+    return { ...rest, ...next } satisfies PeerLink;
+  });
+
+  /** Refreshes a link's metadata once it is due, without holding up the caller. */
+  const refreshMetadataLater = (
+    link: PeerLink,
+    url: string,
+    peer: ExecutionEnvironmentDescriptor,
+    token: Effect.Effect<Option.Option<string>>,
+  ) =>
+    metadataDue(link.environmentId).pipe(
+      Effect.flatMap((due) =>
+        due
+          ? refreshMetadata(link, url, peer, token).pipe(Effect.ignore, Effect.forkIn(scope))
+          : Effect.void,
+      ),
+      Effect.asVoid,
+    );
+
+  /** A link's token by its secret's name, none when it cannot be read. */
+  const tokenOf = (secretName: string) =>
+    secrets.get(secretName).pipe(
+      Effect.map(Option.map((bytes) => new TextDecoder().decode(bytes))),
+      Effect.orElseSucceed(() => Option.none<string>()),
     );
 
   const readRows = sql<PeerLinkRow>`
@@ -737,13 +879,11 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const linkWith = Effect.fn("PeerLinks.link")(function* (
-    input: PeerLinkCreateInput,
-    keepLinked: boolean,
-  ) {
+  const linkWith = Effect.fn("PeerLinks.link")(function* (input: PeerLinkCreateInput) {
     if (disabled !== undefined) {
       return yield* new PeerLinkError({ reason: "disabled", message: disabled });
     }
+    const keepLinked = input.ifUnlinked === true;
     const urls = [input.url, ...(input.alternateUrls ?? [])];
     // The user picked a machine: link through the addresses that answer as
     // it, so one that now answers as another never receives the pairing code.
@@ -761,6 +901,7 @@ const make = Effect.gen(function* () {
       stored !== undefined && DateTime.isGreaterThan(stored.expiresAt, yield* DateTime.now)
         ? stored
         : undefined;
+    // Spares the pairing code; the write below still keeps a link made while this one signs in.
     if (keepLinked && current !== undefined) return { link: current, alreadyLinked: true };
     // Never downgrade a stored encrypted link (active or expired) to plain http,
     // even when picked by environmentId: the user must forget it first.
@@ -801,6 +942,7 @@ const make = Effect.gen(function* () {
     }
     const issued = yield* signIn(primary, input, `${LINK_CLIENT_NAME_PREFIX}${self.label}`);
     const now = yield* DateTime.now;
+    const nowIso = DateTime.formatIso(now);
     const linked: PeerLink = {
       environmentId: peer.environmentId,
       label: peer.label,
@@ -818,20 +960,28 @@ const make = Effect.gen(function* () {
       .set(secretName, new TextEncoder().encode(issued.access_token))
       .pipe(Effect.catch(failStorage));
     // A token no row names could never be removed.
-    const previous = yield* Effect.gen(function* () {
+    const { previous, kept } = yield* Effect.gen(function* () {
       const urlsJson = yield* encodeUrls(origins).pipe(Effect.catch(failStorage));
-      const { previous, landed } = yield* sql
+      const { previous, landed, kept } = yield* sql
         .withTransaction(
           Effect.gen(function* () {
             const previous = yield* readRow(peer.environmentId);
+            // `ifUnlinked` keeps a link another caller made during this sign-in.
+            const kept =
+              keepLinked &&
+              Option.isSome(previous) &&
+              previous.value.fenced === 1 &&
+              previous.value.expires_at > nowIso;
             // Another link can land during the sign-in, and plain http must not replace it unchecked.
-            const landed = sendsInClear(primary)
-              ? Option.filter(
-                  previous,
-                  ({ secret_name }) => Option.isNone(row) || secret_name !== row.value.secret_name,
-                )
-              : Option.none();
-            if (Option.isNone(landed)) {
+            const landed =
+              !kept && sendsInClear(primary)
+                ? Option.filter(
+                    previous,
+                    ({ secret_name }) =>
+                      Option.isNone(row) || secret_name !== row.value.secret_name,
+                  )
+                : Option.none();
+            if (!kept && Option.isNone(landed)) {
               yield* sql`
                 INSERT INTO peer_environment_links (
                   environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
@@ -839,7 +989,7 @@ const make = Effect.gen(function* () {
                 ) VALUES (
                   ${linked.environmentId}, ${secretName}, ${linked.label}, ${urlsJson}, ${linked.access},
                   ${DateTime.formatIso(linked.linkedAt)}, ${DateTime.formatIso(linked.expiresAt)},
-                  ${DateTime.formatIso(now)}, NULL, 1
+                  ${nowIso}, NULL, 1
                 )
                 ON CONFLICT (environment_id) DO UPDATE SET
                   secret_name = excluded.secret_name,
@@ -853,7 +1003,7 @@ const make = Effect.gen(function* () {
                   last_error = NULL
               `;
             }
-            return { previous, landed };
+            return { previous, landed, kept };
           }),
         )
         .pipe(Effect.catchTags({ SqlError: failStorage }));
@@ -865,8 +1015,18 @@ const make = Effect.gen(function* () {
           message: `${peer.label} was linked again while this link was being made, so plain http (${primary}) did not replace it.`,
         });
       }
-      return previous;
+      return { previous, kept };
     }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
+    if (kept && Option.isSome(previous)) {
+      // Another link to this machine won the race: keep its row and token, and end this one's.
+      yield* secrets.remove(secretName).pipe(Effect.ignore);
+      yield* revokeAtPeer(
+        peer.environmentId,
+        yield* encodeUrls([primary]).pipe(Effect.catch(failStorage)),
+        issued.access_token,
+      );
+      return { link: yield* toLink(previous.value), alreadyLinked: true };
+    }
     // Linking again replaces the old token and ends its session there, through the address that
     // just signed in: the old ones may be offline or plain http, and new alternates are unproven.
     // A racing link may leave its own behind; it is unused either way.
@@ -883,13 +1043,22 @@ const make = Effect.gen(function* () {
         );
       }
     }
-    return { link: linked, alreadyLinked: false };
+    // Linking is slow anyway, so the link comes back with what its peer says of its machine.
+    const known = Option.isSome(previous) ? yield* metadataOf(previous.value) : {};
+    yield* metadataDue(peer.environmentId);
+    const described = yield* refreshMetadata(
+      { ...linked, ...known },
+      primary,
+      peer,
+      Effect.succeedSome(issued.access_token),
+    );
+    return { link: described, alreadyLinked: false };
   });
 
   const link: PeerLinks["Service"]["link"] = (input) =>
-    linkWith(input, false).pipe(Effect.map((result) => result.link));
+    linkWith(input).pipe(Effect.map((result) => result.link));
   const linkUnlessLinked: PeerLinks["Service"]["linkUnlessLinked"] = (input) =>
-    linkWith(input, true);
+    linkWith({ ...input, ifUnlinked: true });
 
   /** A peer's label follows its machine name, so the link takes the one its own address answers with. */
   const withLabel = (link: PeerLink, label: string) =>
@@ -900,6 +1069,7 @@ const make = Effect.gen(function* () {
           WHERE environment_id = ${link.environmentId}
         `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
 
+  /** Answers with what is stored, then refreshes it; `fresh` waits for the peer's answers first. */
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
     link: PeerLink,
     secretName: string,
@@ -921,9 +1091,18 @@ const make = Effect.gen(function* () {
     const { url, peer } = answered.value;
     const due = yield* sessionCheckDue(link.environmentId);
     const check = checkSession(link, url, secretName);
-    if (due && !fresh) yield* Effect.forkIn(check, scope);
+    if (!fresh) {
+      if (due) yield* Effect.forkIn(check, scope);
+      yield* refreshMetadataLater(link, url, peer, tokenOf(secretName));
+      return { ...(yield* withLabel(link, peer.label)), status: "reachable" };
+    }
+    yield* metadataDue(link.environmentId);
+    const [{ expiresAt, lastReachedAt, lastError }, described] = yield* Effect.all(
+      [check, refreshMetadata(link, url, peer, tokenOf(secretName))],
+      { concurrency: 2 },
+    );
     return {
-      ...(yield* withLabel(fresh ? yield* check : link, peer.label)),
+      ...(yield* withLabel({ ...described, expiresAt, lastReachedAt, lastError }, peer.label)),
       status: "reachable",
     };
   });
@@ -1096,10 +1275,12 @@ const make = Effect.gen(function* () {
           message: `${link.label} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.`,
         });
       }
+      const token = new TextDecoder().decode(stored.value);
+      yield* refreshMetadataLater(link, url, peer, Effect.succeedSome(token));
       return {
         link: yield* withLabel(link, peer.label),
         url,
-        token: new TextDecoder().decode(stored.value),
+        token,
         capabilities: peer.capabilities,
       };
     },

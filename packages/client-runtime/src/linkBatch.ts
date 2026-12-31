@@ -1,4 +1,4 @@
-import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { AuthMcpClientAccess, AuthEnvironmentScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type PeerLinkCreateInput,
@@ -11,6 +11,7 @@ import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 import type { LinkableMachine } from "./linkRequest.ts";
+import { AuthAccessWriteScope, mcpClientScopes } from "@t3tools/contracts/auth";
 
 /** Pairings a batch opens at once, so a fleet is not signed in to all at the same moment. */
 const LINK_BATCH_CONCURRENCY = 4;
@@ -115,7 +116,7 @@ export const linkBackOffer = (input: {
   readonly source: {
     readonly environmentId: EnvironmentId;
     readonly connected: boolean;
-    /** The client's session there may create pairing codes: `access:write`. */
+    /** The client's session there may create pairing codes at the link back's access: {@link canMintLinkAccess}. */
     readonly writable: boolean;
     readonly urls: ReadonlyArray<string>;
   };
@@ -138,6 +139,15 @@ export const linkBackOffer = (input: {
   if (target.links === null) return { kind: "hidden" };
   return { kind: "offered" };
 };
+
+/**
+ * Whether a session may mint a pairing code for a link at `access`: it needs `access:write` and
+ * every scope that access grants, since the code hands that access out.
+ */
+export const canMintLinkAccess = (
+  holds: (scope: AuthEnvironmentScope) => boolean,
+  access: AuthMcpClientAccess,
+): boolean => holds(AuthAccessWriteScope) && mcpClientScopes(access).every(holds);
 
 export const linkBackBlockLabel = (
   blocked: LinkBackBlock,
@@ -226,6 +236,8 @@ export async function linkWithMintedCode(input: {
   readonly access: AuthMcpClientAccess;
   readonly mint: MintPairingCode;
   readonly link: (input: PeerLinkCreateInput) => Promise<Result.Result<unknown, unknown>>;
+  /** Keep an active link that is already there instead of replacing its working token. */
+  readonly ifUnlinked?: boolean;
 }): Promise<LinkAttemptOutcome> {
   const { machine } = input;
   const [url, ...alternateUrls] = machine.urls;
@@ -240,6 +252,7 @@ export async function linkWithMintedCode(input: {
       expectedLabel: machine.label,
       pairingCode: minted.success,
       access: input.access,
+      ...(input.ifUnlinked === true ? { ifUnlinked: true } : {}),
     });
     return Result.isSuccess(linked) ? { kind: "linked" } : linkFailure(linked.failure);
   } catch {
@@ -265,6 +278,13 @@ export async function runLinkBatch(input: {
   readonly back?: {
     readonly source: BatchMachine;
     readonly targets: ReadonlySet<EnvironmentId>;
+    /** The link back's access; the batch's own when absent. */
+    readonly access?: AuthMcpClientAccess;
+    /**
+     * Keep a link back that appeared since the offer. Servers that advertise
+     * `peerReciprocalLink` honor it; older ones drop the key and replace the link.
+     */
+    readonly ifUnlinked?: boolean;
     readonly link: (
       environmentId: EnvironmentId,
       input: PeerLinkCreateInput,
@@ -283,9 +303,10 @@ export async function runLinkBatch(input: {
       kind: "linked",
       back: await linkWithMintedCode({
         machine: back.source,
-        access,
+        access: back.access ?? access,
         mint,
         link: (create) => back.link(machine.environmentId, create),
+        ...(back.ifUnlinked === true ? { ifUnlinked: true } : {}),
       }),
     };
   };

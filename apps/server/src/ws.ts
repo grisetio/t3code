@@ -325,6 +325,7 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
+import * as HostCapabilities from "./environment/HostCapabilities.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
@@ -438,6 +439,7 @@ const withLateConfigDiscovery = <E, R>(
   launcher: EditorDiscovery,
   remoteOpenTargets: Pick<RemoteOpenTargets.RemoteOpenTargets["Service"], "resolveTargets">,
   directEndpoints: Stream.Stream<ReadonlyArray<ServerDirectEndpoint>>,
+  hostCapabilities: Pick<HostCapabilities.HostCapabilities["Service"], "get">,
   environmentLabel: Effect.Effect<string>,
   scratchRoot: Effect.Effect<Option.Option<string>>,
   refusedUpdatesChanges: Stream.Stream<ReadonlyArray<ServerUpdateRefusal>>,
@@ -497,6 +499,12 @@ const withLateConfigDiscovery = <E, R>(
     Stream.map((endpoints) => ({ type: "directEndpointsResolved" as const, endpoints })),
   );
 
+  // The snapshot has whatever detection had found by then; deliver the first or a refreshed answer.
+  const lateHostCapabilities = Stream.fromEffect(hostCapabilities.get).pipe(
+    Stream.filter((capabilities) => !sameJsonValue(capabilities, config.hostCapabilities)),
+    Stream.map((capabilities) => ({ type: "hostCapabilitiesResolved" as const, capabilities })),
+  );
+
   // A Git check that timed out during the snapshot left scratch off; deliver it once Git answers.
   const lateScratchRoot =
     config.scratchWorkspaceRoot === undefined
@@ -515,7 +523,10 @@ const withLateConfigDiscovery = <E, R>(
     Stream.merge(labelledUpdates, refusedUpdates),
     Stream.merge(
       lateEditorConfig,
-      Stream.merge(lateRemoteOpenTargets, Stream.merge(lateDirectEndpoints, lateScratchRoot)),
+      Stream.merge(
+        lateRemoteOpenTargets,
+        Stream.merge(lateDirectEndpoints, Stream.merge(lateHostCapabilities, lateScratchRoot)),
+      ),
     ),
   ).pipe(
     Stream.mapAccum(
@@ -567,6 +578,22 @@ const withLateConfigDiscovery = <E, R>(
                       version: 1,
                       type: "discoveryUpdated",
                       payload: { directEndpoints: event.endpoints },
+                    }
+                  : { version: 1, type: "snapshot", config: next },
+              ],
+            ];
+          }
+          case "hostCapabilitiesResolved": {
+            if (sameJsonValue(current.hostCapabilities, event.capabilities)) return [current, []];
+            const next = { ...current, hostCapabilities: event.capabilities };
+            return [
+              next,
+              [
+                discoveryDeltas
+                  ? {
+                      version: 1,
+                      type: "discoveryUpdated",
+                      payload: { hostCapabilities: event.capabilities },
                     }
                   : { version: 1, type: "snapshot", config: next },
               ],
@@ -2314,6 +2341,7 @@ export const layerServerConfigWsRpc = (options: {
       const externalLauncher = yield* ExternalLauncher.ExternalLauncher;
       const remoteOpenTargets = yield* RemoteOpenTargets.RemoteOpenTargets;
       const directEndpoints = yield* DirectEndpoints.DirectEndpoints;
+      const hostCapabilities = yield* HostCapabilities.HostCapabilities;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
       const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
@@ -2375,6 +2403,7 @@ export const layerServerConfigWsRpc = (options: {
           scratchWorkspaceRoot,
           lastEventLoopStall,
           refusedUpdates,
+          detectedHostCapabilities,
         } = yield* Effect.all(
           {
             keybindingsConfig: loadOptions.omitKeybindings
@@ -2393,6 +2422,8 @@ export const layerServerConfigWsRpc = (options: {
             scratchWorkspaceRoot: managedFolders.scratchRoot,
             lastEventLoopStall: eventLoopMonitor.latestNoticeableStall,
             refusedUpdates: SubscriptionRef.get(refusedUpdatesRef),
+            // Never waits: detection that has not finished arrives as a discovery update.
+            detectedHostCapabilities: hostCapabilities.peek,
           },
           { concurrency: "unbounded" },
         );
@@ -2484,6 +2515,9 @@ export const layerServerConfigWsRpc = (options: {
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
           ...(refusedUpdates.length === 0 ? {} : { refusedUpdates }),
+          ...(Option.isSome(detectedHostCapabilities)
+            ? { hostCapabilities: detectedHostCapabilities.value }
+            : {}),
           shellResumeCompletionMarker: true,
           shellThreadFamilies: true,
           threadLinkMetadata: true,
@@ -2896,6 +2930,7 @@ export const layerServerConfigWsRpc = (options: {
                 },
                 { resolveTargets: () => remoteOpenTargets.resolveSettledTargets() },
                 directDiscovery.updates,
+                hostCapabilities,
                 serverEnvironment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label)),
                 managedFolders.settledScratchRoot,
                 // Only a server that stages updates in the background can refuse one.
@@ -4422,6 +4457,7 @@ const layerWsRpc = (
             peerClientPairing.request(input, currentSession),
           [WS_METHODS.peerLinksPairLink]: (input) =>
             peerClientPairing.requestForLink(input, currentSession),
+          [WS_METHODS.peerLinksLinkBack]: (input) => peerClientPairing.linkBack(input),
           [WS_METHODS.peerLinksAnswerRequest]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(peerLinkRequests.answer(input)),

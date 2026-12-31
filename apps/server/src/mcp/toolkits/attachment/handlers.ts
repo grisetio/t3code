@@ -27,6 +27,7 @@ import {
   unavailable,
 } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "./tools.ts";
+import * as DelegatedCheckoutService from "../../../peer/DelegatedCheckoutService.ts";
 
 const attachmentSendIds = Effect.fn("mcp.attachmentSendIds")(function* (
   scope: McpInvocationContext.McpInvocationScope,
@@ -177,7 +178,8 @@ export const layer = McpToolAccess.toLayer(
                       message: error.message,
                     });
                   default:
-                    return isThreadManagementError(error)
+                    return isThreadManagementError(error) ||
+                      DelegatedCheckoutService.isCheckoutSealedError(error)
                       ? threadManagementFailure(error)
                       : dispatchFailure(error);
                 }

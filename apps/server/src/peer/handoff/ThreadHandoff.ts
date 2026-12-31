@@ -306,6 +306,84 @@ const onAnotherPort = (
   );
 };
 
+/** What both a move and a delegated checkout upload with. */
+export const makeBundleUpload = Effect.gen(function* () {
+  const forwarding = yield* PeerForwarding.PeerForwarding;
+  const links = yield* PeerLinks.PeerLinks;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const httpClient = yield* HttpClient.HttpClient;
+  /** Uploads the bundle there through its signed upload route. */
+  return Effect.fn("ThreadHandoff.upload")(function* (
+    scope: McpInvocationContext.McpThreadInvocationScope,
+    environmentId: EnvironmentId,
+    packed: Pick<HandoffGit.HandoffPackage, "bundlePath" | "bundleBytes"> & {
+      readonly snapshot?: string;
+    },
+    beforeSend?: (attachmentId: string) => Effect.Effect<void, ThreadHandoffError>,
+  ) {
+    const mimeType =
+      packed.snapshot === undefined ? "application/x-tar" : "application/x-git-bundle";
+    const prepared = yield* forwarding
+      .call(scope, AttachmentToolkit.tools.t3_attachment_prepare_upload, environmentId, {
+        upload: {
+          type: "file",
+          name:
+            packed.snapshot === undefined
+              ? "scratch.tar"
+              : `${packed.snapshot.slice(0, 12)}.bundle`,
+          mimeType,
+          sizeBytes: packed.bundleBytes,
+        },
+      })
+      .pipe(Effect.mapError(fromRemote));
+    const resolved = yield* links
+      .resolve(environmentId)
+      .pipe(
+        Effect.mapError(
+          (error) => new ThreadHandoffError({ reason: "failed", message: error.message }),
+        ),
+      );
+    const bytes = yield* fileSystem.readFile(packed.bundlePath).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ThreadHandoffError({
+            reason: "failed",
+            message: "The bundle could not be read.",
+            cause,
+          }),
+      ),
+    );
+    if (beforeSend) yield* beforeSend(prepared.attachmentId);
+    const response = yield* httpClient
+      .execute(
+        HttpClientRequest.post(`${resolved.url}${prepared.relativeUrl}`).pipe(
+          HttpClientRequest.setBody(HttpBody.uint8Array(bytes, mimeType)),
+        ),
+      )
+      .pipe(
+        Effect.mapError(
+          () =>
+            // oxlint-disable-next-line t3code/require-error-cause -- the request error names the signed upload URL
+            new ThreadHandoffError({
+              reason: "failed",
+              message: "The linked environment stopped answering mid-upload.",
+            }),
+        ),
+      );
+    if (response.status !== 204) {
+      // The route answers a refusal with its reason as text.
+      const detail = (yield* response.text.pipe(Effect.orElseSucceed(() => ""))).trim();
+      return yield* new ThreadHandoffError({
+        reason: "failed",
+        message: `The linked environment refused the upload (HTTP ${response.status})${
+          detail === "" ? "." : `: ${detail.slice(0, 300)}`
+        }`,
+      });
+    }
+    return prepared.attachmentId;
+  });
+});
+
 type MoveDestination = Pick<OrchestrationV2ThreadHandoff, "environmentId" | "label">;
 
 const make = Effect.gen(function* () {
@@ -322,7 +400,7 @@ const make = Effect.gen(function* () {
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const git = yield* HandoffGit.HandoffGit;
   const taskFolders = yield* TaskFolders.TaskFolders;
-  const httpClient = yield* HttpClient.HttpClient;
+  const upload = yield* makeBundleUpload;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
@@ -941,77 +1019,6 @@ const make = Effect.gen(function* () {
           }),
       ),
     );
-
-  /** Uploads the bundle there through its signed upload route. */
-  const upload = Effect.fn("ThreadHandoff.upload")(function* (
-    scope: McpInvocationContext.McpThreadInvocationScope,
-    environmentId: EnvironmentId,
-    packed: Pick<HandoffGit.HandoffPackage, "bundlePath" | "bundleBytes"> & {
-      readonly snapshot?: string;
-    },
-    beforeSend?: (attachmentId: string) => Effect.Effect<void, ThreadHandoffError>,
-  ) {
-    const mimeType =
-      packed.snapshot === undefined ? "application/x-tar" : "application/x-git-bundle";
-    const prepared = yield* forwarding
-      .call(scope, AttachmentToolkit.tools.t3_attachment_prepare_upload, environmentId, {
-        upload: {
-          type: "file",
-          name:
-            packed.snapshot === undefined
-              ? "scratch.tar"
-              : `${packed.snapshot.slice(0, 12)}.bundle`,
-          mimeType,
-          sizeBytes: packed.bundleBytes,
-        },
-      })
-      .pipe(Effect.mapError(fromRemote));
-    const resolved = yield* links
-      .resolve(environmentId)
-      .pipe(
-        Effect.mapError(
-          (error) => new ThreadHandoffError({ reason: "failed", message: error.message }),
-        ),
-      );
-    const bytes = yield* fileSystem.readFile(packed.bundlePath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ThreadHandoffError({
-            reason: "failed",
-            message: "The bundle could not be read.",
-            cause,
-          }),
-      ),
-    );
-    if (beforeSend) yield* beforeSend(prepared.attachmentId);
-    const response = yield* httpClient
-      .execute(
-        HttpClientRequest.post(`${resolved.url}${prepared.relativeUrl}`).pipe(
-          HttpClientRequest.setBody(HttpBody.uint8Array(bytes, mimeType)),
-        ),
-      )
-      .pipe(
-        Effect.mapError(
-          () =>
-            // oxlint-disable-next-line t3code/require-error-cause -- the request error names the signed upload URL
-            new ThreadHandoffError({
-              reason: "failed",
-              message: "The linked environment stopped answering mid-upload.",
-            }),
-        ),
-      );
-    if (response.status !== 204) {
-      // The route answers a refusal with its reason as text.
-      const detail = (yield* response.text.pipe(Effect.orElseSucceed(() => ""))).trim();
-      return yield* new ThreadHandoffError({
-        reason: "failed",
-        message: `The linked environment refused the upload (HTTP ${response.status})${
-          detail === "" ? "." : `: ${detail.slice(0, 300)}`
-        }`,
-      });
-    }
-    return prepared.attachmentId;
-  });
 
   type Departing = Extract<OrchestrationV2ThreadHandoff, { state: "departing" }>;
   // Subagent snapshot commits belong to a particular upload. Repacking can change their ids.

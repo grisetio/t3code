@@ -36,6 +36,8 @@ import {
   EnvironmentName,
   ThreadEnvMode,
   WorktreeSubmodules,
+  EnvironmentTags,
+  normalizeEnvironmentTags,
 } from "./environment.ts";
 import { KeybindingShortcut } from "./keybindings.ts";
 import {
@@ -1544,6 +1546,16 @@ export type CodexMcpToolApproval = typeof CodexMcpToolApproval.Type;
 export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string {
   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
 }
+/** A hand-edited settings file keeps its valid tags instead of failing to load. */
+const StoredEnvironmentTags = Schema.Array(Schema.String).pipe(
+  Schema.decodeTo(
+    EnvironmentTags,
+    SchemaTransformation.transform({
+      decode: normalizeEnvironmentTags,
+      encode: (tags) => tags,
+    }),
+  ),
+);
 
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
@@ -1746,6 +1758,7 @@ export const ServerSettings = Schema.Struct({
   ),
   /** Empty uses the machine's name. */
   environmentName: EnvironmentName.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  environmentTags: StoredEnvironmentTags.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   /** Null inherits t3.json, then local; omit it on the wire for older clients requiring a literal. */
   defaultThreadEnvMode: OmittedWhenNull(ThreadEnvMode),
   newWorktreesStartFromOrigin: Schema.Boolean.pipe(
@@ -2497,6 +2510,8 @@ export const ServerSettingsPatch = Schema.Struct({
   defaultSidebarRowLayoutSetAt: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   environmentIcon: Schema.optionalKey(Schema.NullOr(EnvironmentMachineKind)),
   environmentName: Schema.optionalKey(EnvironmentName),
+  /** Replaces the whole list. */
+  environmentTags: Schema.optionalKey(EnvironmentTags),
   defaultThreadEnvMode: Schema.optionalKey(Schema.NullOr(ThreadEnvMode)),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: Schema.optionalKey(Schema.NullOr(WorktreeSubmodules)),

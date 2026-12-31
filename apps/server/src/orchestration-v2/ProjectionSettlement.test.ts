@@ -34,6 +34,7 @@ import {
 } from "../../testkit/PullRequestFixtures.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
@@ -586,6 +587,65 @@ it.effect("a shared branch lookup settles only threads that linked the PR before
       assert.deepEqual(settled, [owner, missingTime, stack]);
     }).pipe(Effect.provide(dependencies));
   }),
+);
+
+it.effect("a delegated checkout's thread settles without running the project's settle script", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const settledAt = DateTime.formatIso(old);
+    const settle = Effect.fnUntraced(function* (name: string) {
+      const worktreePath = `${root}/${name}`;
+      yield* fs.makeDirectory(worktreePath);
+      const threadId = yield* createThread(name, {
+        worktreePath,
+        settledOverride: "settled",
+        settledAt: old,
+      });
+      yield* sql`INSERT INTO pending_settle_scripts (thread_id, settled_at)
+        VALUES (${threadId}, ${settledAt})`;
+      return { threadId, worktreePath };
+    });
+    const shipped = yield* settle("delegated-shipped");
+    const own = yield* settle("own-worktree");
+    yield* sql`INSERT INTO delegated_ephemeral_checkouts
+      (id, caller_session_id, launch_key, project_id, repo_root, worktree_path, thread_id, mode,
+       status, created_at, updated_at)
+      VALUES ('checkout', 'laptop', 'request', 'project:settlement', '/repo',
+        ${shipped.worktreePath}, ${shipped.threadId}, 'head', 'active', ${settledAt}, ${settledAt})`;
+
+    const ran: Array<ThreadId> = [];
+    const ownRan = yield* Deferred.make<void>();
+    yield* Effect.gen(function* () {
+      const service = yield* ThreadSettlementService.make;
+      yield* service.start();
+      // Scripts take one slot in turn, and the shipped checkout's was queued first.
+      yield* Deferred.await(ownRan);
+      assert.deepEqual(ran, [own.threadId]);
+      assert.isFalse(
+        yield* (yield* PendingSettleScripts.PendingSettleScripts).isPersisted(shipped.threadId),
+      );
+    }).pipe(
+      Effect.provideService(
+        ProjectSetupScriptRunner.ProjectSetupScriptRunner,
+        ProjectSetupScriptRunner.ProjectSetupScriptRunner.of({
+          runForThread: ({ threadId }) =>
+            Effect.sync(() => ran.push(ThreadId.make(threadId))).pipe(
+              Effect.andThen(Deferred.succeed(ownRan, undefined)),
+              Effect.as({ status: "no-script" } as const),
+            ),
+        }),
+      ),
+      Effect.provide(
+        Layer.mergeAll(
+          PendingSettleScripts.layer,
+          pullRequestServiceTestLayer(),
+          gitManagerTestLayer(),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(makeMcpTestBaseLayer())),
 );
 
 it.effect("sql: lists only active threads with pull request links, oldest first", () =>

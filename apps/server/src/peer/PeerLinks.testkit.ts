@@ -2,7 +2,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import type {
+  ExecutionEnvironmentDescriptor,
+  HostCapabilities as HostCapabilitiesValue,
+} from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -10,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import type * as HttpClient from "effect/http/HttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -22,7 +26,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AuthHttp from "../auth/http.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as McpOAuthHttp from "../auth/mcpOAuthHttp.ts";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -36,6 +40,8 @@ import * as PeerLinks from "./PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
+import * as HostCapabilities from "../environment/HostCapabilities.ts";
 
 class PeerTestApi extends HttpApi.make("environment")
   .add(EnvironmentHttpApi.groups.metadata)
@@ -59,12 +65,30 @@ export const descriptorOf = (
   },
 });
 
+/** What every served peer says its machine can do. */
+export const peerHostCapabilities: HostCapabilitiesValue = {
+  guiSession: false,
+  gpu: ["cuda"],
+  deviceApproval: "uninstalled",
+  runtimes: ["docker", "systemd"],
+};
+
+/** An environment on no tailnet and not on T3 Connect, so only given addresses reach it. */
+export const layerNoOwnAddresses = Layer.succeed(
+  DirectEndpoints.DirectEndpoints,
+  DirectEndpoints.DirectEndpoints.of({
+    subscribeChanges: Effect.succeed(Stream.empty),
+    resolve: () => Effect.succeed([]),
+    resolveAvailable: () => Effect.succeed([]),
+  }),
+);
+
 /** An environment's own sessions and pairing links, on a database and secret store of its own. */
 export const layerEnvironmentAuth = (prefix: string) =>
   EnvironmentAuth.layer.pipe(
     Layer.provideMerge(ManagedPolicy.layerTest()),
     Layer.provideMerge(ServerSettings.layerTest()),
-    Layer.provide(Sqlite.layerMemory),
+    Layer.provideMerge(Sqlite.layerMemory),
     Layer.provideMerge(ServerSecretStore.layer),
     Layer.provideMerge(ServerEnvironment.layerIdentity),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix })),
@@ -96,6 +120,18 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       getDescriptor: Ref.get(descriptor),
     });
     const authContext = yield* Layer.build(layerEnvironmentAuth("t3-peer-link-peer-"));
+    // Its own links, so it can link back to an environment that links to it.
+    const linksContext = yield* Layer.build(
+      PeerClientPairing.layer.pipe(
+        Layer.provideMerge(PeerLinks.layer),
+        Layer.provide(layerNoOwnAddresses),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.provide(Layer.succeed(PeerLinks.LoopbackHost, (host) => host === "localhost")),
+        Layer.provide(layerEnvironment),
+        Layer.provide(Layer.succeedContext(authContext)),
+        Layer.fresh,
+      ),
+    );
     const layerRecordBearers = HttpRouter.middleware(
       (httpEffect) =>
         Effect.gen(function* () {
@@ -123,7 +159,13 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
             Layer.provide(McpOAuth.layer),
           ),
         ),
-        Layer.provide(PeerHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
+        Layer.provide(
+          PeerHttp.layer.pipe(
+            Layer.provide(PeerClientPairing.layerIssuer),
+            Layer.provide(HostCapabilities.layerTest(peerHostCapabilities)),
+            Layer.provide(Layer.succeedContext(linksContext)),
+          ),
+        ),
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
@@ -153,7 +195,13 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     return {
       url,
       auth,
+      /** Its own links to other environments. */
+      links: Context.get(linksContext, PeerLinks.PeerLinks),
+      /** What it asks of the environments it links to, such as a link back. */
+      pairing: Context.get(linksContext, PeerClientPairing.PeerClientPairing),
       settings: Context.get(authContext, ServerSettings.ServerSettingsService),
+      /** Its database, for what its services do not list, such as link pairing codes. */
+      sql: Context.get(authContext, SqlClient.SqlClient),
       descriptor,
       bearers,
       /** How often its descriptor was asked for, as a probe of whether it answers. */

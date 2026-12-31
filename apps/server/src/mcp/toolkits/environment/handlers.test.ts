@@ -31,6 +31,7 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { idleThreadProjection, liveThreadShell } from "../../McpToolAccess.testkit.ts";
 import * as EnvironmentHandlers from "./handlers.ts";
 import { EnvironmentToolkit } from "./tools.ts";
+import * as HostCapabilities from "../../../environment/HostCapabilities.ts";
 
 const environmentId = EnvironmentId.make("environment:preferences");
 const threadId = ThreadId.make("thread:preferences");
@@ -156,6 +157,12 @@ const layerEnvironment = (
           capabilities: new Set(["orchestration" as const]),
           issuedAt: 0,
         }),
+        HostCapabilities.layerTest({
+          guiSession: true,
+          gpu: ["apple-silicon", "metal"],
+          deviceApproval: "enrolled",
+          runtimes: ["nix"],
+        }),
         HostResources.layer.pipe(
           Layer.provide(NativeTelemetryClient.layerTest()),
           Layer.provide(layerSignIn),
@@ -164,6 +171,27 @@ const layerEnvironment = (
     ),
   );
 };
+
+// Reading the machine samples its processors twice, a moment apart.
+it.live("t3_environment_read says what the host can run and how the user tags it", () =>
+  Effect.gen(function* () {
+    const toolkit = yield* EnvironmentToolkit;
+    const result = yield* toolkit
+      .handle("t3_environment_read", {})
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(result.at(-1)?.result).toMatchObject({
+      environmentId,
+      platform: { os: "linux", arch: "x64" },
+      hostCapabilities: {
+        guiSession: true,
+        gpu: ["apple-silicon", "metal"],
+        deviceApproval: "enrolled",
+        runtimes: ["nix"],
+      },
+      tags: ["gpu", "home-lab"],
+    });
+  }).pipe(Effect.provide(layerEnvironment({ settings: { environmentTags: ["gpu", "home-lab"] } }))),
+);
 
 it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it back", () => {
   const ref = SecretRef.make("secret-ref:linear");

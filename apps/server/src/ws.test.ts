@@ -132,6 +132,7 @@ import {
 } from "../../../packages/client-runtime/src/state/threadStream.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
+import * as HostCapabilities from "./environment/HostCapabilities.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -262,6 +263,8 @@ it("sameProvidersIgnoringCheckedAt ignores volatile check stamps but catches rea
     ),
   );
 });
+/** Detection that has already finished, so snapshots carry it and no update follows. */
+const testHostCapabilities = { deviceApproval: "unavailable", runtimes: [] } as const;
 const TEST_DEFAULT_ISO = "2026-10-27T00:00:00.000Z";
 const TEST_DEFAULT_DATE = DateTime.makeUnsafe(TEST_DEFAULT_ISO);
 
@@ -470,6 +473,7 @@ const makeLayerConfigSources = () => {
         consumeResetCredit: () => Effect.succeed({ outcome: "noCredit" as const }),
       }),
     ),
+    HostCapabilities.layerTest(testHostCapabilities),
     Layer.succeed(
       RemoteOpenTargets.RemoteOpenTargets,
       RemoteOpenTargets.RemoteOpenTargets.of({
@@ -1848,6 +1852,7 @@ it.effect.each([
           resolveFileManagerRevealKind: () => Effect.succeed("file-explorer"),
           resolveSettledFileManagerRevealKind: () => Effect.succeed("file-explorer"),
         }),
+        HostCapabilities.layerTest(testHostCapabilities),
         Layer.succeed(
           RemoteOpenTargets.RemoteOpenTargets,
           RemoteOpenTargets.RemoteOpenTargets.of({
@@ -2094,6 +2099,7 @@ it.effect(
           resolveFileManagerRevealKind: () => Effect.succeed("file-explorer"),
           resolveSettledFileManagerRevealKind: () => Effect.succeed("file-explorer"),
         }),
+        HostCapabilities.layerTest(testHostCapabilities),
         Layer.succeed(
           RemoteOpenTargets.RemoteOpenTargets,
           RemoteOpenTargets.RemoteOpenTargets.of({

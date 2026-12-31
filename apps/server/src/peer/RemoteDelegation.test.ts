@@ -58,7 +58,9 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ServerHttp from "../http.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -74,11 +76,14 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { git, makeForge } from "../project/HandoffProjectProvisioning.testkit.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as DelegatedCheckoutService from "./DelegatedCheckoutService.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -258,6 +263,8 @@ const boxProjects: ReadonlyArray<Project> = [
 interface BoxOptions {
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly workspaceRoot?: string;
+  /** The box takes checkouts sent with a task, into its one project at `workspaceRoot`. */
+  readonly delegatedCheckouts?: boolean;
 }
 
 const serveBox = (thread: BoxThread, options?: BoxOptions) =>
@@ -280,9 +287,11 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
   const projects =
     workspaceRoot === undefined
       ? boxProjects
-      : boxProjects.map((project) =>
-          project.id === boxProject ? { ...project, workspaceRoot } : project,
-        );
+      : options?.delegatedCheckouts === true
+        ? [{ ...boxProjects.at(-1)!, workspaceRoot }]
+        : boxProjects.map((project) =>
+            project.id === boxProject ? { ...project, workspaceRoot } : project,
+          );
   const runId = boxRunId;
   const interrupts = new Set<string>();
   const shellOf = (threadId: ThreadId) =>
@@ -689,7 +698,8 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
       Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
       Layer.provideMerge(EventSink.layer.pipe(Layer.provide(layerStores))),
       Layer.provideMerge(layerStores),
-      Layer.provideMerge(layerBoxSecrets),
+      // Not merged out: uploads are stored and read with the served peer's own.
+      Layer.provide(layerBoxSecrets),
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
   })();
@@ -808,7 +818,11 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
     McpHttpServer.layerOrchestratorToolkit,
     McpHttpServer.layerThreadToolkit,
     McpHttpServer.layerProjectRegistration,
+    options?.delegatedCheckouts === true ? McpHttpServer.layerAttachmentToolkit : Layer.empty,
   ).pipe(
+    Layer.provide(
+      options?.delegatedCheckouts === true ? DelegatedCheckoutService.layer : Layer.empty,
+    ),
     Layer.provide(DocumentText.layer),
     Layer.provide(layerBoxThreads),
     Layer.provide(layerBoxLaunches),
@@ -828,6 +842,7 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
         Effect.map(ProjectService.ProjectService, (real) =>
           ProjectService.ProjectService.of({
             ...real,
+            listShells: () => Effect.succeed(projects),
             getById: (id) =>
               Effect.succeed(Option.fromNullishOr(projects.find((project) => project.id === id))),
             // More than a page, so finding the project with this repository pages.
@@ -899,6 +914,8 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  /** A real clone the parent works in, whose own remote names its repository. */
+  repo?: string,
 ) =>
   Effect.gen(function* () {
     const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
@@ -929,7 +946,7 @@ const makeLaptop = (
     const laptopProject: Project = {
       id: ProjectId.make("project:laptop"),
       title: "app",
-      workspaceRoot: "/home/me/app",
+      workspaceRoot: repo ?? "/home/me/app",
       // A cold enrichment cache: the project itself reports no identity yet.
       repositoryIdentity: null,
       defaultModelSelection: null,
@@ -984,8 +1001,10 @@ const makeLaptop = (
               Effect.map(RepositoryIdentityResolver.RepositoryIdentityResolver, (real) =>
                 RepositoryIdentityResolver.RepositoryIdentityResolver.of({
                   ...real,
-                  resolve: (cwd) =>
-                    Effect.succeed(cwd === "/home/me/app" ? laptopRepoIdentity : null),
+                  resolve: (cwd, options) =>
+                    repo !== undefined
+                      ? real.resolve(cwd, options)
+                      : Effect.succeed(cwd === "/home/me/app" ? laptopRepoIdentity : null),
                 }),
               ),
             ),
@@ -1496,6 +1515,82 @@ it.effect("a sensitive parent cannot delegate or send to an account on a linked 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.live.each(["head", "working-tree"] as const)(
+  "ships %s over the linked MCP and upload routes",
+  (mode) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const forge = yield* makeForge;
+      const root = `${forge.root}/box`;
+      yield* git(forge.root, ["clone", "--quiet", forge.origin, root]);
+      yield* git(root, ["remote", "set-url", "origin", forge.remoteUrl]);
+      yield* fs.writeFileString(`${forge.laptopRepo}/app.ts`, "unpublished");
+      yield* git(forge.laptopRepo, ["commit", "--quiet", "-am", "local"]);
+      yield* fs.writeFileString(`${forge.laptopRepo}/app.ts`, "dirty");
+      yield* fs.writeFileString(`${forge.laptopRepo}/new`, "untracked");
+      const thread = yield* makeBoxThread;
+      // One signer for the tool that signs an upload URL and the route that checks it.
+      const uploads = yield* Layer.merge(AssetSigner.layer, DocumentText.layer).pipe(
+        Layer.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-checkout-upload-" }),
+            ),
+          ),
+        ),
+        Layer.build,
+      );
+      const b = yield* servePeer(
+        descriptorOf("environment-box", "Box", {
+          remoteDelegatedCheckout: true,
+          runScopedThreadWait: true,
+        }),
+        boxToolkitLayer(thread, { workspaceRoot: root, delegatedCheckouts: true }),
+        ServerHttp.layerAttachmentUploadRoute,
+      ).pipe(Effect.provide(Layer.succeedContext(uploads)));
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const a = yield* makeLaptop(database, offers, undefined, Effect.void, forge.laptopRepo);
+      yield* linkTo(a.links, b, "auto");
+      yield* seedParent(a);
+      const result = yield* a.call("delegate_task", {
+        task: "Run on the box.",
+        target: { environmentId: box.environmentId },
+        isolation: "worktree",
+        syncCheckout: mode,
+        clientRequestId: "remote-test",
+      });
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      expect(result.structuredContent).toMatchObject({
+        remoteChild: {
+          threadId: yield* Ref.get(thread.launched),
+          environmentId: box.environmentId,
+        },
+      });
+      const strategy = (yield* Ref.get(thread.launchedWith))?.workspaceStrategy;
+      if (strategy?.type !== "existing_worktree") {
+        return expect(strategy).toMatchObject({ type: "existing_worktree" });
+      }
+      const dir = strategy.worktreePath;
+      expect(yield* fs.readFileString(`${dir}/app.ts`)).toBe(
+        mode === "head" ? "unpublished" : "dirty",
+      );
+      expect(yield* fs.exists(`${dir}/new`)).toBe(mode === "working-tree");
+      expect(yield* fs.readFileString(`${root}/app.ts`)).toContain("version = 1");
+      expect((yield* git(dir, ["branch", "--show-current"])).trim()).toBe("");
+      expect(yield* Ref.get(thread.delegatedFrom)).toMatchObject({ threadId: parentThreadId });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.merge(NodeHttpServer.layerTest, VcsProcess.layer).pipe(
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
 it.effect("a task named only by environment inherits the parent's model, within the link", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1512,6 +1607,19 @@ it.effect("a task named only by environment inherits the parent's model, within 
         access: "auto-accept-edits",
         parentModelSelection,
       });
+      for (const [options, hint] of [
+        [{ syncCheckout: "head" }, "isolation"],
+        [{ syncCheckout: "working-tree", isolation: "worktree" }, "does not support syncCheckout"],
+      ] as const) {
+        const refused = yield* a.call("delegate_task", {
+          task: "Run remotely",
+          target: { environmentId: box.environmentId },
+          ...options,
+        });
+        expect(refused.isError).toBe(true);
+        expect(JSON.stringify(refused.content)).toContain(hint);
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }
 
       const result = yield* a.call("delegate_task", {
         task: "Run the suite on the box.",
