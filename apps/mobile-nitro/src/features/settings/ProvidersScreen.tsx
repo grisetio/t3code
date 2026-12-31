@@ -1,3 +1,6 @@
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
+import { hasEmptyAntigravityCatalog } from "@t3tools/client-runtime/state/modelSelectionAvailability";
 import { useAtomValue } from "@effect/atom-react";
 import {
   CHATGPT_ACCOUNT_HINT,
@@ -53,15 +56,15 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
 import { type ReactNode, useRef, useState } from "react";
-import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
+import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
 import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { openUrl, t3Platform } from "../../platform/native.ts";
 
-import type { SettingsRoutes } from "../../routes.ts";
+import type { DetailRoutes, SettingsRoutes } from "../../routes.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { serverEnvironment } from "../../state/server.ts";
+import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { RowButton } from "../../ui/Button.tsx";
 import { GroupedSection } from "../../ui/Grouped.tsx";
@@ -74,7 +77,11 @@ import { startAddProvider } from "./addProviderEditor.ts";
 import { ActionRow, FieldRow, Note, SettingsPage, TextBlock } from "./controls.tsx";
 import { EllipsisMenu, type EllipsisMenuItem } from "./EllipsisMenu.tsx";
 import { EnvironmentMatrix, MatrixListRow } from "./EnvironmentMatrix.tsx";
-import { SettingsFilterBar, useSettingsScopeFilter } from "./EnvironmentPicker.tsx";
+import {
+  SettingsFilterBar,
+  settingsTargetsAtom,
+  useSettingsScopeFilter,
+} from "./EnvironmentPicker.tsx";
 import { ProblemRow, showReason } from "./ProblemRow.tsx";
 import type { ProviderSignInKeyRow } from "./ProviderFields.tsx";
 import { ProvidersAdvancedSection } from "./ProvidersAdvancedSection.tsx";
@@ -82,6 +89,40 @@ import { useProviderAccounts } from "./providers.ts";
 import { TextGeneratorsSection } from "./TextGeneratorScreens.tsx";
 import { UpdateAllProviders } from "./UpdateAllProviders.tsx";
 import { UsageSourcesSection } from "./UsageSourceScreens.tsx";
+
+/** Open only the account used by this thread, even when Settings has a project selected. */
+export function ThreadProvidersScreen() {
+  const m = useMessages();
+  const { environmentId, instanceId } = useRoute().params as DetailRoutes["ThreadProviders"];
+  const environment = useAtomValue(settingsTargetsAtom).find(
+    (entry) => entry.environmentId === environmentId,
+  );
+  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const provider = useAtomValue(serverEnvironment.providersValueAtom(environmentId))?.find(
+    (entry) =>
+      entry.instanceId === instanceId &&
+      isManagedDriverAllowed(environment?.serverConfig.managedPolicy, entry.driver),
+  );
+  return (
+    <SettingsPage>
+      {!environment ? (
+        <Note>{m(msg("Connect this environment to manage its providers."))}</Note>
+      ) : !canManage ? (
+        <Note>{m(msg("This connection cannot manage provider accounts."))}</Note>
+      ) : !provider ? (
+        <Note>{m(msg("This provider is no longer available on this machine."))}</Note>
+      ) : (
+        <ProviderAccount
+          environmentId={environmentId}
+          environmentLabel={environment.label}
+          title={environment.label}
+          provider={provider}
+          always
+        />
+      )}
+    </SettingsPage>
+  );
+}
 
 /** apps/mobile's Settings → Providers: every account once, with its state on each environment. */
 export function ProvidersScreen() {
@@ -239,6 +280,8 @@ export function ProviderAccount(props: {
   const m = useMessages();
   const instanceId = provider.instanceId;
   const target = { environmentId, input: { instanceId } };
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
+  const emptyCatalog = hasEmptyAntigravityCatalog(provider);
   const authResult = useAtomValue(serverEnvironment.providerAuthState(target));
   const state = AsyncResult.getOrElse(authResult, () => null);
   const authError =
@@ -301,7 +344,7 @@ export function ProviderAccount(props: {
   const canSignIn =
     !active &&
     !needsExternalSetup &&
-    provider.setup?.canAuthenticate !== false &&
+    (provider.setup?.canAuthenticate ?? provider.driver === "acpRegistry") &&
     provider.enabled &&
     provider.installed;
   const signOutOfAgent = canSignOutOfAcpAgent(provider);
@@ -334,7 +377,7 @@ export function ProviderAccount(props: {
       setError(
         failure instanceof Error
           ? (errorDisplayMessage(failure, m) ?? failure.message)
-          : m(msg("Could not update provider sign-in.")),
+          : m(msg("Could not update the provider.")),
       );
     }
     return false;
@@ -398,7 +441,9 @@ export function ProviderAccount(props: {
         ? m(msg("Signed out."))
         : install !== null && install.kind !== "offer" && !signedIn
           ? install.status
-          : providerAccountStatus(provider, state, { discovering }, m);
+          : emptyCatalog
+            ? m(msg("Signed in. No models available."))
+            : providerAccountStatus(provider, state, { discovering }, m);
   const methods = signInChoices(state?.methods ?? []);
   const footer =
     showCallback && !callbackIsCode
@@ -655,6 +700,23 @@ export function ProviderAccount(props: {
           )
         }
       />
+      {emptyCatalog && !active ? (
+        <ActionRow
+          key="refresh-models"
+          icon="arrow.clockwise"
+          title={m(msg("Refresh models"))}
+          disabled={!canRefresh}
+          busy={pending}
+          onPress={() =>
+            void run(() =>
+              runAtomCommand(appAtomRegistry, serverEnvironment.refreshProviders, {
+                environmentId,
+                input: { instanceId, refreshModels: true },
+              }),
+            )
+          }
+        />
+      ) : null}
       {failure === null ? null : (
         <ProblemRow
           key="problem"

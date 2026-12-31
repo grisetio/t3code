@@ -411,7 +411,7 @@ const SETTINGS_SCREENS = {
   }),
   SettingsProviderAccounts: createNativeStackScreen({
     screen: SettingsProviderAccountsRouteScreen,
-    linking: "settings/provider-accounts",
+    linking: "settings/provider-accounts/:environmentId?",
     options: settingsPage(),
   }),
   SettingsProviderEnvironments: createNativeStackScreen({

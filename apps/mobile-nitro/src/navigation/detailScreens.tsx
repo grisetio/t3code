@@ -47,6 +47,7 @@ import { McpAppScreen } from "../features/thread/McpApp.tsx";
 import { ThreadAgentsScreen } from "../features/thread/ThreadAgentsScreen.tsx";
 import { ThreadBackgroundWorkScreen } from "../features/thread/ThreadBackgroundWorkScreen.tsx";
 import { NativeChildWorkSheet } from "../features/thread/NativeChildWorkSheet.tsx";
+import { ThreadProvidersScreen } from "../features/settings/ProvidersScreen.tsx";
 import { ThreadGuestShareScreen } from "../features/thread/ThreadGuestShareScreen.tsx";
 import { ThreadHandoffSheet } from "../features/thread/ThreadHandoffSheet.tsx";
 import { ThreadPullRequestsScreen } from "../features/thread/ThreadPullRequestsScreen.tsx";
@@ -304,6 +305,11 @@ export function detailScreens(m: MessageResolver) {
         name="ThreadPullRequests"
         component={ThreadPullRequestsScreen}
         options={{ title: m(msg("Linked pull requests")) }}
+      />
+      <DetailStack.Screen
+        name="ThreadProviders"
+        component={ThreadProvidersScreen}
+        options={{ title: m(msg("Providers")) }}
       />
       <DetailStack.Screen
         name="ThreadGuestShare"

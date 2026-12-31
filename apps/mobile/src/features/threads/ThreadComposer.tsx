@@ -13,7 +13,11 @@ import { saveMobilePreferences } from "../../state/preferences";
 import { useAtomValue } from "@effect/atom-react";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import {
+  classifyModelSelectionAvailability,
+  modelSelectionRecovery,
+} from "@t3tools/client-runtime/state/modelSelectionAvailability";
+import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2PromptSuggestion } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -86,7 +90,8 @@ import type { ComposerDocumentAttachment } from "../../lib/composerContext";
 import { useProject, useProjects, useVisibleThreadShells } from "../../state/entities";
 import { useMentionableEnvironments } from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
-import { useEnvironmentScopeDenied } from "../../state/session";
+import type { SettingsProviderAccountsParams } from "../settings/settings-navigation";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -119,12 +124,7 @@ import {
   type ComposerMediaSource,
 } from "../../lib/composerImages";
 import { composerAttachmentUploadKey } from "../../lib/composerAttachmentUploadQueue";
-import {
-  buildModelOptions,
-  findSelectedModel,
-  isModelSelectionUnavailable,
-  serverConfigForCwd,
-} from "../../lib/modelOptions";
+import { buildModelOptions, findSelectedModel, serverConfigForCwd } from "../../lib/modelOptions";
 import { useComposerTextRole } from "../settings/appearance/useScaledTextRole";
 import type { RemoteClientConnectionState } from "../../lib/connection";
 import { Menu } from "../../components/ui/Menu";
@@ -387,13 +387,23 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     });
   const currentModelSelection = props.selectedThread.modelSelection;
   const workspaceConfig = serverConfigForCwd(props.serverConfig, props.projectCwd);
+  const canManageProviders = useEnvironmentScope(props.environmentId, AuthProvidersManageScope);
+  const canRefreshProviders = useAtomValue(
+    serverEnvironment.refreshProviders.permissionAtom(props.environmentId),
+  );
   const modelUnavailable =
-    props.connectionState === "connected" &&
-    isModelSelectionUnavailable(
-      workspaceConfig,
-      currentModelSelection,
-      props.selectedThread.projectId,
-    );
+    props.connectionState === "connected"
+      ? classifyModelSelectionAvailability(
+          workspaceConfig,
+          currentModelSelection,
+          props.selectedThread.projectId,
+        )
+      : null;
+  const recovery = modelSelectionRecovery(
+    modelUnavailable,
+    { canManageProviders, canRefreshProviders },
+    messages,
+  );
   const selectedProviderStatus =
     workspaceConfig?.providers.find((p) => p.instanceId === currentModelSelection.instanceId) ??
     null;
@@ -731,7 +741,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     props.interactionLocked !== true &&
     queuedEdit?.saving !== true &&
     sendBlockedReason === null &&
-    !modelUnavailable;
+    modelUnavailable === null;
   const canSend = canSendAfterDictation && hasContent && !isSubmissionLocked;
   const canTapSend = isRecordingDictation
     ? canSendAfterDictation && pendingNativeImageCount === 0 && !voiceInput.sendPending
@@ -1088,11 +1098,20 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
             {dictationError}
           </ComposerPopoverAnchor>
         ) : null}
-        {modelUnavailable ? (
+        {recovery ? (
           <Button
-            label={gt`Model unavailable. Open model settings.`}
+            label={recovery.label}
             tone="text"
-            onPress={openSettings}
+            onPress={() => {
+              if (recovery.instanceId === null) return openSettings();
+              Keyboard.dismiss();
+              navigation.dispatch(
+                StackActions.push("SettingsProviderAccounts", {
+                  environmentId: props.environmentId,
+                  instanceId: recovery.instanceId,
+                } satisfies SettingsProviderAccountsParams),
+              );
+            }}
           />
         ) : null}
 

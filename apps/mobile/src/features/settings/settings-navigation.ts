@@ -1,3 +1,5 @@
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { NavigationAction, NavigationState, PartialState } from "@react-navigation/native";
 
 import {
@@ -10,6 +12,11 @@ import { threadSelectionDeferral } from "../layout/deferred-navigation";
 import { SETTINGS_PAGE_TARGETS, type SettingsPageTarget } from "./components/settings-page-targets";
 
 type RootParams = ReactNavigation.RootParamList;
+
+export type SettingsProviderAccountsParams = {
+  readonly environmentId: EnvironmentId;
+  readonly instanceId?: ProviderInstanceId;
+};
 
 /** Settings routes that open as modals over whatever is on screen, not as Settings pages. */
 const SETTINGS_MODAL_ROUTES = new Set(["SettingsLegal", "SettingsAuth", "SettingsWaitlist"]);

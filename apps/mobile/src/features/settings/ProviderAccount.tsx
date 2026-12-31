@@ -1,3 +1,4 @@
+import { hasEmptyAntigravityCatalog } from "@t3tools/client-runtime/state/modelSelectionAvailability";
 import { canSignOutOfAcpAgent } from "@t3tools/client-runtime/acp-sessions";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -77,6 +78,8 @@ export function ProviderAccount({
   const environmentId = environment.environmentId;
   const instanceId = provider.instanceId;
   const target = { environmentId, input: { instanceId } };
+  const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
+  const emptyCatalog = hasEmptyAntigravityCatalog(provider);
   const auth = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
   const installation = useEnvironmentQuery(
     providerNeedsInstall(provider) ? serverEnvironment.providerInstallState(target) : null,
@@ -100,6 +103,7 @@ export function ProviderAccount({
   }
   const options = { reportFailure: false, reportDefect: false };
   const start = useAtomCommand(serverEnvironment.startProviderAuth, options);
+  const refresh = useAtomCommand(serverEnvironment.refreshProviders, options);
   const respond = useAtomCommand(serverEnvironment.respondProviderAuth, options);
   const complete = useAtomCommand(serverEnvironment.completeProviderAuth, options);
   const cancel = useAtomCommand(serverEnvironment.cancelProviderAuth, options);
@@ -149,7 +153,7 @@ export function ProviderAccount({
       setError(
         failure instanceof Error
           ? (errorDisplayMessage(failure, m) ?? failure.message)
-          : gt`Could not update provider sign-in.`,
+          : gt`Could not update the provider.`,
       );
     }
     return false;
@@ -183,7 +187,7 @@ export function ProviderAccount({
   const canSignIn =
     !active &&
     !needsExternalSetup &&
-    provider.setup?.canAuthenticate !== false &&
+    (provider.setup?.canAuthenticate ?? provider.driver === "acpRegistry") &&
     provider.enabled &&
     provider.installed;
   const signInDisabled = disabled || state === null;
@@ -214,7 +218,9 @@ export function ProviderAccount({
         ? gt`Signed out.`
         : install !== null && install.kind !== "offer" && !signedIn
           ? install.status
-          : providerAccountStatus(provider, state, { discovering: isDiscovering }, m);
+          : emptyCatalog
+            ? gt`Signed in. No models available.`
+            : providerAccountStatus(provider, state, { discovering: isDiscovering }, m);
   // A provider with several sign-in methods picks one from a menu on the same control.
   const methodActions: MenuAction[] = methods.map((method) => ({
     id: `method:${method.id}`,
@@ -499,6 +505,16 @@ export function ProviderAccount({
           </View>
         )}
       </View>
+      {emptyCatalog && !active ? (
+        <SettingsActionRow
+          icon="arrow.clockwise"
+          label={gt`Refresh models`}
+          disabled={!canRefresh || pending}
+          onPress={() => {
+            void run(() => refresh({ environmentId, input: { instanceId, refreshModels: true } }));
+          }}
+        />
+      ) : null}
       {failure === null ? null : (
         <ProblemRow
           key="problem"

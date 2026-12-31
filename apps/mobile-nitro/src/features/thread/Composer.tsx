@@ -42,7 +42,11 @@ import {
   PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES,
 } from "@t3tools/client-runtime/text-paste";
 import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import {
+  classifyModelSelectionAvailability,
+  modelSelectionRecovery,
+} from "@t3tools/client-runtime/state/modelSelectionAvailability";
+import { AuthOrchestrationOperateScope, AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -108,7 +112,6 @@ import { openAppLink } from "../../navigation/rootNavigation.ts";
 import { useIOSChromePosture, usesLargeIOSComposerControls } from "../../ui/chromePosture.ts";
 
 import { openModelPicker, useModelSummary, useThreadPicks } from "../modelPicker/ModelPicker.tsx";
-import { isModelSelectionUnavailable } from "../modelPicker/modelOptions.ts";
 import { ProviderInstanceIcon } from "../modelPicker/ProviderIcon.tsx";
 import type { DetailRoutes } from "../../routes.ts";
 import {
@@ -988,8 +991,18 @@ export const Composer = memo(function Composer(props: {
   );
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const operateDenied = connected && !canOperate;
-  const modelUnavailable =
-    connected && isModelSelectionUnavailable(picks.config, picks.selection, picks.projectId);
+  const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const canRefreshProviders = useAtomValue(
+    serverEnvironment.refreshProviders.permissionAtom(environmentId),
+  );
+  const modelUnavailable = connected
+    ? classifyModelSelectionAvailability(picks.config, picks.selection, picks.projectId)
+    : null;
+  const recovery = modelSelectionRecovery(
+    modelUnavailable,
+    { canManageProviders, canRefreshProviders },
+    m,
+  );
   const attachments = useDraftAttachments(draftKey);
   const [loadingPaste, setLoadingPaste] = useState(false);
   const loadingPasteRef = useRef(false);
@@ -1267,7 +1280,7 @@ export const Composer = memo(function Composer(props: {
     (queuedEdit === null && reviewCommentCount > 0);
   const workspaceBlocked = props.workspaceMissing === true && queuedEdit === null;
   const sendBlocked =
-    workspaceBlocked || attachmentBlock !== null || operateDenied || modelUnavailable;
+    workspaceBlocked || attachmentBlock !== null || operateDenied || modelUnavailable !== null;
   const sendOpen = !sendBlocked && !importsPending && canEdit && !sendInFlight && !savingPaste;
   const canSend = hasContent && sendOpen && !dictating;
   // Send stops the microphone. Check the draft again once the recording or transcript lands.
@@ -2109,13 +2122,16 @@ export const Composer = memo(function Composer(props: {
           {advisory.message}
         </Text>
       ) : null}
-      {modelUnavailable ? (
+      {recovery ? (
         <Pressable
-          onPress={() => openModelPicker(props.threadRef)}
+          onPress={() => {
+            if (recovery.instanceId === null) return openModelPicker(props.threadRef);
+            navigation.push("ThreadProviders", { environmentId, instanceId: recovery.instanceId });
+          }}
           layout={{ paddingLeft: 16, paddingRight: 16, paddingTop: 4, paddingBottom: 4 }}
         >
-          <Text fontSize={13} fontWeight="medium" color={theme.primaryText}>
-            {m(msg("Model unavailable. Open model settings."))}
+          <Text fontSize={13} fontWeight="medium" color={theme.primaryText} numberOfLines={0}>
+            {recovery.label}
           </Text>
         </Pressable>
       ) : null}

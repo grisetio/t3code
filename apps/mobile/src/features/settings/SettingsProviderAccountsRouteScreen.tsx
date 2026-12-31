@@ -1,3 +1,9 @@
+import { useAtomValue } from "@effect/atom-react";
+import { canManageProviderAccount } from "@t3tools/client-runtime/provider-instance-settings";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
+import { useEnvironmentScope } from "../../state/session";
+import { ProviderAccount } from "./ProviderAccount";
 import { newProviderEnvironments, newProviderOptions } from "@t3tools/client-runtime/new-provider";
 import { useMessages, T, useGT } from "gt-react-native";
 import {
@@ -8,7 +14,7 @@ import {
   providersReadOnlyNote,
 } from "@t3tools/client-runtime/providers-matrix";
 import { refreshProvidersOn } from "@t3tools/client-runtime/refresh-providers";
-import { useNavigation } from "@react-navigation/native";
+import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useRef, useState } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -30,10 +36,66 @@ import { useProviderAccounts } from "./providers";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useReasonAlert } from "./components/ProblemRow";
-import { pushSettingsPage } from "./settings-navigation";
+import { pushSettingsPage, type SettingsProviderAccountsParams } from "./settings-navigation";
+
+export function SettingsProviderAccountsRouteScreen({
+  route,
+}: StaticScreenProps<SettingsProviderAccountsParams | undefined>) {
+  return route.params?.environmentId === undefined ? (
+    <ProviderAccounts />
+  ) : (
+    <EnvironmentAccounts {...route.params} />
+  );
+}
+
+/** A link from a thread names its environment, independent of the Settings filter. */
+function EnvironmentAccounts({ environmentId, instanceId }: SettingsProviderAccountsParams) {
+  const gt = useGT();
+  const insets = useSafeAreaInsets();
+  const { availableTargets } = useSettingsEnvironmentFilter();
+  const environment = availableTargets.find((entry) => entry.environmentId === environmentId);
+  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId))?.filter(
+    (provider) =>
+      (instanceId === undefined || provider.instanceId === instanceId) &&
+      isManagedDriverAllowed(environment?.serverConfig.managedPolicy, provider.driver) &&
+      (canManageProviderAccount(provider) ||
+        (provider.driver === "antigravity" && provider.auth.status === "authenticated")),
+  );
+  return (
+    <SettingsScreen title={gt`Providers`}>
+      <ScreenScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        className="flex-1"
+        contentContainerClassName="gap-6 px-5 pt-4"
+        contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
+      >
+        {!environment || !canManage || !providers?.length ? (
+          <Text className="text-foreground-muted">
+            {!environment
+              ? gt`Connect this environment to manage its providers.`
+              : !canManage
+                ? gt`This connection cannot manage provider accounts.`
+                : gt`This provider is no longer available on this machine.`}
+          </Text>
+        ) : (
+          providers.map((provider) => (
+            <ProviderAccount
+              key={provider.instanceId}
+              environment={environment}
+              provider={provider}
+              title={environment.label}
+              always
+            />
+          ))
+        )}
+      </ScreenScrollView>
+    </SettingsScreen>
+  );
+}
 
 /** Settings → Providers: every account once, with its state on each environment. */
-export function SettingsProviderAccountsRouteScreen() {
+function ProviderAccounts() {
   const gt = useGT();
   const m = useMessages();
   const navigation = useNavigation();

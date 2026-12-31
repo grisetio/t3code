@@ -368,7 +368,10 @@ function ProviderDetail(props: {
         locked={locked}
       />
     ) : null,
-    !locked && provider && canManageProviderAccount(provider) ? (
+    !locked &&
+    provider &&
+    (canManageProviderAccount(provider) ||
+      (provider.driver === "antigravity" && provider.auth.status === "authenticated")) ? (
       <ProviderAccount
         key="account"
         environmentId={environmentId}

@@ -418,7 +418,10 @@ function ProviderDetail(props: {
             locked={locked}
           />
         ) : null}
-        {!locked && provider && canManageProviderAccount(provider) ? (
+        {!locked &&
+        provider &&
+        (canManageProviderAccount(provider) ||
+          (provider.driver === "antigravity" && provider.auth.status === "authenticated")) ? (
           <ProviderAccount environment={environment} provider={provider} signInKey={signInKey} />
         ) : signInKey === null ? null : (
           <SettingsSection title={gt`Account`} footer={signInKey.footer}>
