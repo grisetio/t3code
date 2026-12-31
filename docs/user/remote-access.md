@@ -82,7 +82,7 @@ Open a remote thread link to follow it read-only. Choose **Connect to interact**
 
 ### Continue a thread on another machine
 
-Update both machines. Finish or stop subagents. On an idle thread choose **Continue on another machine** from the menu (long-press on mobile), select the destination and confirm. Choose **Add project and move** to clone a missing project.
+Update both machines. Finish or stop subagents. On an idle thread choose **Continue on another machine** from the menu (long-press on mobile), select the destination and confirm. Over a full-access link, T3 Code can add an existing checkout (**Add and move to …**) or clone a missing repository under the destination's **Add project starts in** folder (**Clone and move to …**); cloning requires an HTTPS or SSH remote without embedded credentials and working Git credentials on the destination.
 
 The original becomes read-only. Recent messages travel with the thread. Recreate scheduled tasks on the destination.
 

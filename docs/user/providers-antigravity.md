@@ -15,6 +15,8 @@ Choose **Sign-in method** in the Antigravity instance settings:
 
 API keys are stored outside `settings.json`, and ambient `GEMINI_API_KEY` / Google env vars do not override the instance's configured method.
 
+For the default personal **Google account** instance, if you already signed in to `agy` in a terminal with file-based token storage (`~/.gemini/antigravity-cli/antigravity-oauth-token`), T3 Code automatically copies that token into its isolated profile on startup unless you have signed out. Secondary Antigravity instances stay independent and never import from the terminal CLI, and signing out explicitly suppresses automatic re-import until you sign in again in T3 Code.
+
 ## Skills and attachments
 
 Project skills load from `.gemini/skills`, `.agents/skills` then `.agent/skills`. Global skills live in `~/.gemini/config/skills` or `~/.gemini/antigravity-cli/skills`. When `~/.gemini/config/mcp_config.json` lists servers, another available provider handles titles and commit messages.
