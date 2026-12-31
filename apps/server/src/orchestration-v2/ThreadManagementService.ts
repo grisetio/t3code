@@ -1248,13 +1248,13 @@ const make = Effect.gen(function* () {
             ? "restarted"
             : "steered";
     // Dispatch writes a steer as completed at once; only a provider's later completion is a read.
+    // That can keep completedAt at the send time, so the read shows in updatedAt.
     const read =
       delivery !== "steered" || turnItem === null
         ? undefined
         : turnItem.status === "completed" &&
           turnItem.startedAt !== null &&
-          turnItem.completedAt !== null &&
-          DateTime.toEpochMillis(turnItem.completedAt) > DateTime.toEpochMillis(turnItem.startedAt);
+          DateTime.toEpochMillis(turnItem.updatedAt) > DateTime.toEpochMillis(turnItem.startedAt);
     return {
       dispatch: dispatched,
       message,
@@ -2033,7 +2033,8 @@ const make = Effect.gen(function* () {
     // Closing now would cancel a restart's rerun of an earlier run's work, which the wait skips.
     if (yield* orchestrator.restartContinuationPending(run))
       yield* orchestrator.awaitRestartContinuation(run);
-    // A message steered into this run and read after the request supersedes it.
+    // A message steered into this run and read or dropped after the request supersedes it. One still
+    // unread does too: it becomes the next turn, unless Stop drops it with a notice to resend.
     const { turnItems } = yield* getProjectThreadRecords(input, ["turnItems"], {
       turnItemRunIds: [run.id],
       turnItemTypes: ["user_message"],
@@ -2043,8 +2044,8 @@ const make = Effect.gen(function* () {
         (item) =>
           item.type === "user_message" &&
           (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer") &&
-          item.completedAt !== null &&
-          !DateTime.isLessThan(DateTime.makeUnsafe(item.completedAt), requestedAt),
+          (item.completedAt === null ||
+            !DateTime.isLessThan(DateTime.makeUnsafe(item.completedAt), requestedAt)),
       )
     )
       return;
@@ -2052,6 +2053,9 @@ const make = Effect.gen(function* () {
     const tryAction = Effect.gen(function* () {
       const sequence = yield* orchestrator.getThreadEventSequence(input.threadId);
       const records = yield* getProjectThreadRecords(input, ["runs"]);
+      // A Stop that raced the end, or a rewind while this waited, takes the completion back.
+      if (records.runs.find((candidate) => candidate.id === run.id)?.status !== "completed")
+        return true;
       // An explicit unsettle after the request cancels it, even on an active thread. A new run's
       // dispatch also emits thread.unsettled, but clears the override instead of pinning it active.
       const unsettled = yield* orchestrator

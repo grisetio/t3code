@@ -98,6 +98,7 @@ import {
   type ThreadPullRequestEntry,
   alreadyEndedWatchNext,
   CHECKS_ALREADY_PASSED_WATCH_NEXT,
+  CHECKS_UNAVAILABLE_WATCH_NEXT,
   snoozedUnwatchNext,
   CHILD_PULL_REQUEST_REPORT_NEXT,
   OPENED_PULL_REQUEST_NEXT,
@@ -624,14 +625,16 @@ const make = Effect.gen(function* () {
     return yield* watches
       .setWatching({ threadId, target: input, watching, until: input.until })
       .pipe(
-        Effect.map((result) =>
+        Effect.map(({ checksUnavailable, ...result }) =>
           result.state !== undefined
             ? { ...result, next: alreadyEndedWatchNext(result.state) }
             : result.checksState === "passing"
               ? { ...result, next: CHECKS_ALREADY_PASSED_WATCH_NEXT }
-              : result.snoozedUntil !== undefined
-                ? { ...result, next: snoozedUnwatchNext(result.snoozedUntil) }
-                : result,
+              : checksUnavailable === true
+                ? { ...result, next: CHECKS_UNAVAILABLE_WATCH_NEXT }
+                : result.snoozedUntil !== undefined
+                  ? { ...result, next: snoozedUnwatchNext(result.snoozedUntil) }
+                  : result,
         ),
         Effect.catchTags({
           PullRequestWatchThreadNotFoundError: (error) =>

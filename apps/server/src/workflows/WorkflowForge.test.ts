@@ -4,6 +4,7 @@ import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import { IssueTrackerKind } from "@t3tools/contracts/issue";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
+import type { PullRequestCheck } from "@t3tools/contracts/pullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type {
   IssueTrackerApi,
@@ -298,3 +299,31 @@ it.effect("an issue listing missing a tracker scope says it is incomplete", () =
     }).pipe(Effect.provide(makeForge(workspaceRoot, () => Effect.succeed(current))));
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it("a wait for checks stays open while the host hides checks that may be running", () => {
+  const unlisted = (name: string, status: PullRequestCheck["status"]) => ({
+    name,
+    status,
+    description: null,
+    url: null,
+    placeholder: true,
+  });
+  const standingWith = (...checks: ReadonlyArray<PullRequestCheck>) =>
+    WorkflowForge.standingOf({
+      state: "open",
+      mergeability: "mergeable",
+      url: "https://github.com/me/app/pull/7",
+      checks,
+    });
+  const overall = unlisted("Overall check status", "neutral");
+  const hidden = standingWith(overall);
+  assert.equal(hidden.checks, "pending");
+  assert.isFalse(WorkflowForge.isSettled("checks", hidden, 60 * 60_000));
+  // One listed pass says nothing of the checks still hidden beside it.
+  const partial = { name: "lint", status: "success", description: null, url: null } as const;
+  assert.equal(standingWith(overall, partial).checks, "pending");
+  // An unread approval lookup on a PR with no CI still settles as having none.
+  const approval = standingWith(unlisted("Workflow approval status", "action-required"));
+  assert.equal(approval.checks, "none");
+  assert.isTrue(WorkflowForge.isSettled("checks", approval, 2 * 60_000));
+});

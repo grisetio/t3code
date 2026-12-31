@@ -424,7 +424,10 @@ export function evaluatePullRequestWatch(
   // only where a host always reports checks, checks ran before the push, or the watch holds its
   // thread until merge: elsewhere an empty list can mean there are none.
   const awaitedBefore =
-    headMoved || watch.awaitingBaseline === "all"
+    headMoved ||
+    watch.awaitingBaseline === "all" ||
+    // Checks that were running and are now hidden get the same bounded wait.
+    (unread && checks.length === 0 && checksPending && watch.checksAwaitedSince == null)
       ? DateTime.formatIso(DateTime.makeUnsafe(now))
       : (watch.checksAwaitedSince ??
         (watch.checksExpected ? DateTime.formatIso(DateTime.makeUnsafe(now)) : null));
@@ -433,11 +436,13 @@ export function evaluatePullRequestWatch(
     checksAwaitedSince !== null &&
     (watch.checksExpected === true || pullRequestWatchChecksRunning(watch));
   const awaitedMs = checksAwaitedSince === null ? 0 : now - Date.parse(checksAwaitedSince);
-  if (!unread && awaitedMs >= PULL_REQUEST_WATCH_NO_CHECKS_MS) {
+  if (awaitedMs >= PULL_REQUEST_WATCH_NO_CHECKS_MS) {
+    // Checks the host will not list may still exist, so the hold ends without calling them absent.
     if (
-      detail.capabilities.checksAlwaysReport === true ||
-      checksExpected ||
-      watch.until === "merged"
+      !unread &&
+      (detail.capabilities.checksAlwaysReport === true ||
+        checksExpected ||
+        watch.until === "merged")
     ) {
       changes.push({ kind: "no-checks", minutes: Math.round(awaitedMs / 60_000) });
     }

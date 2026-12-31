@@ -59,7 +59,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import * as PullRequestsHandlers from "./handlers.ts";
-import { PullRequestsToolkit } from "./tools.ts";
+import { CHECKS_UNAVAILABLE_WATCH_NEXT, PullRequestsToolkit } from "./tools.ts";
 
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
@@ -168,6 +168,7 @@ interface HarnessOptions {
   readonly pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
   readonly git?: Partial<GitManager.GitManager["Service"]>;
   readonly managedPolicy?: Parameters<typeof ServerSettings.layerTest>[1];
+  readonly setWatching?: PullRequestWatchService.PullRequestWatchService["Service"]["setWatching"];
 }
 
 const NO_GUIDE: PullRequestReviewGuideResult = { guide: null, run: null, currentHeadSha: "head-1" };
@@ -224,7 +225,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     Layer.succeed(
       PullRequestWatchService.PullRequestWatchService,
       PullRequestWatchService.PullRequestWatchService.of({
-        setWatching: () => Effect.die("unused"),
+        setWatching: options.setWatching ?? (() => Effect.die("unused")),
       }),
     ),
     Layer.succeed(
@@ -1398,6 +1399,26 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
         expect(guides).toMatchObject([{ outcome: "failed", detail: unlink.message }]);
         expect(yield* Ref.get(harness.commands)).toEqual([]);
         expect(yield* Ref.get(harness.guideRequests)).toEqual([]);
+      }),
+    );
+
+    it.effect("says when a watch cannot report that checks finished", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          setWatching: () =>
+            Effect.succeed({
+              host: "github.com",
+              repository: "t3tools/t3code",
+              number: 42,
+              url: "https://github.com/t3tools/t3code/pull/42",
+              watching: true,
+              wasWatching: false,
+              checksUnavailable: true,
+            }),
+        });
+        const result = yield* harness.call("watch_pull_request", {});
+        expect(result).toMatchObject({ watching: true, next: CHECKS_UNAVAILABLE_WATCH_NEXT });
+        expect(result).not.toHaveProperty("checksUnavailable");
       }),
     );
 

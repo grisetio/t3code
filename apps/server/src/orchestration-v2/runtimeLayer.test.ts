@@ -93,6 +93,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
+import * as LatchRevocation from "../elevation/LatchRevocation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -3965,13 +3966,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0];
         if (run === undefined) return yield* Effect.die(new Error("Run missing."));
 
-        const applied = yield* orchestrator
-          .streamStoredEventsFrom({
-            threadId,
-            afterSequence: 0,
-            eventType: action === "archive" ? "thread.archived" : "thread.settled",
-          })
-          .pipe(Stream.runHead, Effect.forkChild);
+        const revoked = yield* Queue.unbounded<ThreadId>();
+        yield* LatchRevocation.start(
+          orchestrator.streamDomainEventsFrom(yield* orchestrator.getThreadEventSequence(threadId)),
+        ).pipe(
+          Effect.provideService(LatchRevocation.ThreadLeaseRevocation, (id) =>
+            Effect.asVoid(Queue.offer(revoked, id)),
+          ),
+        );
         const result = yield* threadManagement.closeThread({
           action,
           threadId,
@@ -3985,6 +3987,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const during = (yield* orchestrator.getThreadProjection(threadId)).thread;
         assert.isNull(during.settledOverride);
         assert.isNull(during.archivedAt);
+        assert.equal(yield* Queue.size(revoked), 0);
         const now = yield* DateTime.now;
         yield* eventSink.write({
           commandId: CommandId.make(`runtime-layer-${action}-after-run-completed`),
@@ -3999,7 +4002,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             },
           ],
         });
-        yield* Fiber.join(applied);
+        assert.deepEqual(
+          yield* Queue.takeN(revoked, action === "archive" ? 2 : 1),
+          action === "archive" ? [threadId, sideChatId] : [threadId],
+        );
 
         const projection = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(projection.runs[0]?.status, "completed");
@@ -4123,6 +4129,66 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "thread.archived" })
         .pipe(Stream.runHead);
       assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
+    }),
+  );
+
+  it.effect("leaves an agent's thread open when its run is rewound while the archive waits", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const now = yield* DateTime.now;
+      const thread = makeThread(ThreadId.make("archive-after-rewind"), now);
+      const run = makeRun(thread.id, RunId.make("archive-after-rewind"), now, {
+        completedAt: now,
+      });
+      const item = makeTurnItem(thread.id, TurnItemId.make("archive-after-rewind"), now, {
+        type: "subagent",
+        runId: run.id,
+        status: "running",
+        subagentId: NodeId.make("archive-after-rewind"),
+        origin: "provider_native",
+        driver,
+        providerInstanceId: run.providerInstanceId,
+        childThreadId: null,
+        prompt: "Review the change.",
+        result: null,
+      });
+      yield* eventSink.write({
+        events: [
+          threadCreatedEvent("rewind-thread", thread),
+          runEvent("rewind-run", "run.created", run),
+          turnItemUpdatedEvent("rewind-subagent", item),
+        ],
+      });
+      const attempted = yield* Deferred.make<void>();
+      const close = orchestrator.closeThreadIfUnchanged;
+      using _close = vi
+        .spyOn(orchestrator, "closeThreadIfUnchanged")
+        .mockImplementationOnce((input) =>
+          close(input).pipe(Effect.ensuring(Deferred.succeed(attempted, undefined))),
+        );
+      const waiting = yield* threadManagement
+        .closeAfterRun({
+          action: "archive",
+          projectId: thread.projectId,
+          threadId: thread.id,
+          runId: run.id,
+        })
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(attempted);
+      yield* eventSink.write({
+        events: [
+          turnItemUpdatedEvent("rewind-stop", {
+            ...item,
+            status: "interrupted",
+            completedAt: now,
+          }),
+          runEvent("rewind-rolled-back", "run.updated", { ...run, status: "rolled_back" }),
+        ],
+      });
+      yield* Fiber.join(waiting);
+      assert.isNull((yield* orchestrator.getThreadProjection(thread.id)).thread.archivedAt);
     }),
   );
 

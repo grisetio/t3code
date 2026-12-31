@@ -940,6 +940,14 @@ export const layer: Layer.Layer<
                 return [];
               }
               const occurredAt = yield* DateTime.now;
+              // Without atPromptStart the provider confirms, often only at turn end, a steer it read
+              // earlier at an unknown time. Its send time keeps it from looking newer than a self-settle.
+              const completedAt =
+                status === "pending"
+                  ? null
+                  : status === "completed" && !input.event.atPromptStart
+                    ? (item.startedAt ?? occurredAt)
+                    : occurredAt;
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
@@ -947,7 +955,7 @@ export const layer: Layer.Layer<
                   payload: {
                     ...item,
                     status,
-                    completedAt: status === "pending" ? null : occurredAt,
+                    completedAt,
                     updatedAt: occurredAt,
                   },
                   runId: item.runId,

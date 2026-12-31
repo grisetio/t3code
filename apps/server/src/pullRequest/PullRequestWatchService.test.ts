@@ -6,7 +6,7 @@ import type {
   OrchestrationV2ServerCommand as OrchestrationCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
+import type { PullRequestDetail, PullRequestSummary } from "@t3tools/contracts/pullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
@@ -122,11 +122,26 @@ function makeLink(
   };
 }
 
+const checkOf = (
+  status: PullRequestDetail["checks"][number]["status"],
+  overrides: Partial<PullRequestDetail["checks"][number]> = {},
+) => ({ name: "CI", status, description: null, url: null, ...overrides });
+
+const refusedBy = (operation: string) =>
+  new PullRequestProviderError({
+    provider: SourceControlProviderKind.make("github"),
+    operation,
+    reason: "forbidden",
+    detail: "Resource not accessible by personal access token",
+  });
+
 interface HarnessOptions {
   readonly thread?: OrchestrationV2AppThread;
   readonly readFailure?: PullRequestProviderError;
   readonly readState?: PullRequestSummary["state"];
   readonly readChecksState?: PullRequestSummary["checksState"];
+  /** The full read's checks, or why it failed. By default they agree with the summary. */
+  readonly readChecks?: () => PullRequestDetail["checks"] | PullRequestProviderError;
   readonly snoozedUntil?: string;
 }
 
@@ -171,29 +186,60 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
       ),
   });
 
+  const changeRequest = (input: { readonly number: number; readonly repository: string }) => ({
+    number: input.number,
+    title: "Pull request",
+    url: `https://github.com/${input.repository}/pull/${input.number}`,
+    state: options.readState ?? ("open" as const),
+    isDraft: false,
+    headBranch: "feature",
+    baseBranch: "main",
+    author: { login: "julius", name: null, avatarUrl: null },
+    createdAt: "2026-08-19T00:00:00.000Z",
+    updatedAt: "2026-08-20T00:00:00.000Z",
+    labels: [],
+  });
   const prHarness = yield* makePullRequestServiceHarness({
     projects: [makeProject()],
     providers: [
       fakePullRequestProvider("github", {
-        getChangeRequestSummary: ({ number, repository }) =>
+        getChangeRequestSummary: (input) =>
           options.readFailure !== undefined
             ? Effect.fail(options.readFailure)
             : Effect.succeed({
-                number,
-                title: "Pull request",
-                url: `https://github.com/${repository}/pull/${number}`,
-                state: options.readState ?? "open",
-                isDraft: false,
-                headBranch: "feature",
-                baseBranch: "main",
-                author: { login: "julius", name: null, avatarUrl: null },
-                createdAt: "2026-08-19T00:00:00.000Z",
-                updatedAt: "2026-08-20T00:00:00.000Z",
-                labels: [],
+                ...changeRequest(input),
                 ...(options.readChecksState === undefined
                   ? {}
                   : { checksState: options.readChecksState }),
               }),
+        getChangeRequest: (input) => {
+          const checks = options.readChecks?.() ?? [
+            checkOf(options.readChecksState === "pending" ? "pending" : "success"),
+          ];
+          return "_tag" in checks
+            ? Effect.fail(checks)
+            : Effect.succeed({
+                ...changeRequest(input),
+                body: "",
+                mergeability: "mergeable" as const,
+                reviewRequestLogins: [],
+                additions: 1,
+                deletions: 0,
+                changedFiles: 1,
+                mergedAt: null,
+                closedAt: null,
+                reviewers: [],
+                checks,
+                mergeCapabilities: { merge: true, squash: true, rebase: true },
+                viewerPermissions: {
+                  actions: [],
+                  comment: true,
+                  resolve: true,
+                  verdicts: [],
+                  requestReviewers: false,
+                },
+              });
+        },
       }),
     ],
   });
@@ -270,6 +316,111 @@ describe("PullRequestWatchService", () => {
           url: "https://github.com/t3tools/t3code/pull/9",
         });
         expect(result).toMatchObject({ wasWatching: false, checksState: "passing" });
+      }),
+    ),
+  );
+
+  it.effect(
+    "does not call checks passed while one is still running or the host will not show them",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const placeholder = checkOf("neutral", {
+            name: "Overall check status",
+            placeholder: true,
+          });
+          const refused = { checksState: undefined, checksPending: undefined, unavailable: true };
+          const cases: ReadonlyArray<
+            readonly [
+              HarnessOptions,
+              { checksState: unknown; checksPending: unknown; unavailable: unknown },
+            ]
+          > = [
+            [
+              {
+                readChecksState: "passing",
+                readChecks: () => [
+                  checkOf("success", { name: "bot" }),
+                  checkOf("pending", { required: true, unreported: true }),
+                ],
+              },
+              { checksState: "pending", checksPending: true, unavailable: undefined },
+            ],
+            // GitHub's summary answers null for a passing rollup that hides required checks.
+            [{ readChecksState: null, readChecks: () => [placeholder] }, refused],
+            [
+              {
+                readChecksState: null,
+                readChecks: () => [
+                  checkOf("action-required", {
+                    name: "Workflow approval status",
+                    placeholder: true,
+                  }),
+                ],
+              },
+              { checksState: undefined, checksPending: false, unavailable: undefined },
+            ],
+            [
+              { readChecksState: "pending", readChecks: () => [placeholder, checkOf("pending")] },
+              refused,
+            ],
+            // A failure is certain even with other checks hidden.
+            [
+              { readChecksState: "pending", readChecks: () => [placeholder, checkOf("failure")] },
+              { checksState: "failing", checksPending: false, unavailable: undefined },
+            ],
+            [
+              { readChecksState: "passing", readChecks: () => refusedBy("getChangeRequest") },
+              refused,
+            ],
+            [{ readFailure: refusedBy("getChangeRequestSummary") }, refused],
+            // Unread, the summary's pass is unconfirmed, so nothing is claimed or seeded.
+            [
+              {
+                readChecksState: "passing",
+                readChecks: () =>
+                  new PullRequestProviderError({
+                    provider: SourceControlProviderKind.make("github"),
+                    operation: "getChangeRequest",
+                    reason: "failed",
+                    detail: "The host timed out.",
+                  }),
+              },
+              { checksState: undefined, checksPending: undefined, unavailable: undefined },
+            ],
+          ];
+          for (const [options, expected] of cases) {
+            const harness = yield* makeHarness(options);
+            const result = yield* harness.setWatching(true, { number: 9 });
+            const [command] = yield* Ref.get(harness.commands);
+            expect(result.watching).toBe(true);
+            expect({
+              checksState: result.checksState,
+              checksPending:
+                command?.type === "thread.pull-request.watch" ? command.checksPending : null,
+              unavailable: result.checksUnavailable,
+            }).toEqual(expected);
+          }
+        }),
+      ),
+  );
+
+  it.effect("reads the checks again when a watch restarts after a push", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let checks = [checkOf("success")];
+        const harness = yield* makeHarness({
+          readChecksState: "passing",
+          readChecks: () => checks,
+        });
+        expect(yield* harness.setWatching(true, { number: 9 })).toMatchObject({
+          checksState: "passing",
+        });
+        yield* harness.setWatching(false, { number: 9 });
+        checks = [checkOf("pending")];
+        expect(yield* harness.setWatching(true, { number: 9 })).toMatchObject({
+          checksState: "pending",
+        });
       }),
     ),
   );

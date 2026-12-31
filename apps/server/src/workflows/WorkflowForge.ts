@@ -100,6 +100,11 @@ export const standingOf = (
   detail: Pick<PullRequestDetail, "state" | "checks" | "mergeability" | "url">,
 ): PullRequestStanding => {
   const listed = detail.checks.filter((check) => check.placeholder !== true);
+  // A placeholder stands for checks the host would not list, which may still be running. The one
+  // for an unread approval lookup is `action-required` and says nothing about them.
+  const hidden = detail.checks.some(
+    (check) => check.placeholder === true && check.status !== "action-required",
+  );
   const counted = listed.some((check) => check.required === true)
     ? listed.filter((check) => check.required === true)
     : listed;
@@ -110,11 +115,11 @@ export const standingOf = (
       // Nothing moves it but a person, so a run waiting for it would wait for good.
       check.status === "action-required",
   );
-  const pending = counted.some((check) => check.status === "pending");
+  const pending = hidden || counted.some((check) => check.status === "pending");
   return {
     state: detail.state,
     // Pending first: the wait is for none of them still running, even once one has failed.
-    checks: counted.length === 0 ? "none" : pending ? "pending" : failing ? "failing" : "passing",
+    checks: pending ? "pending" : counted.length === 0 ? "none" : failing ? "failing" : "passing",
     mergeability: detail.mergeability,
     url: detail.url,
   };

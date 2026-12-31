@@ -18,6 +18,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Command,
+  OrchestrationV2DomainEvent,
   OrchestrationV2Run,
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
@@ -39,6 +40,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -76,6 +78,10 @@ import {
   threadCreatedEvent,
   turnItemUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
+import {
+  type CapturedTurn,
+  makeCapturingCodexAdapter,
+} from "../../testkit/CapturingCodexAdapter.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
@@ -1649,6 +1655,155 @@ it.effect.each([
     });
     expect(waited.run).toMatchObject({ id: later.id, status: "completed" });
   }).pipe(Effect.provide(makeLayer())),
+);
+
+// The turn ends once the provider reports what became of a steer sent before the close was asked for.
+it.effect.each([
+  { action: "settle", outcome: "confirmed at turn end", closes: true, read: true },
+  { action: "archive", outcome: "confirmed at turn end", closes: true, read: null },
+  { action: "archive", outcome: "read at the next prompt", closes: false, read: true },
+  { action: "archive", outcome: "dropped unread", closes: false, read: false },
+  { action: "settle", outcome: "still unread", closes: false, read: null },
+] as const)(
+  "closeAfterRun ($action) and sendToThread for an earlier steer $outcome",
+  ({ action, outcome, closes, read: readAfter }) => {
+    const projectId = ProjectId.make("project:close-steer");
+    const threadId = ThreadId.make("thread:close-steer");
+    const pending = Deferred.makeUnsafe<ProviderAdapter.ProviderAdapterEvent>();
+    const reported = Deferred.makeUnsafe<ProviderAdapter.ProviderAdapterEvent>();
+    const steerEvents = Stream.concat(
+      Stream.fromEffect(Deferred.await(pending)),
+      Stream.fromEffect(Deferred.await(reported)),
+    );
+    const adapter = makeCapturingCodexAdapter(Ref.makeUnsafe<ReadonlyArray<CapturedTurn>>([]), {
+      modelSelection,
+      response: "Done",
+      holdTurn: Effect.asVoid(Deferred.await(reported)),
+    });
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const awaitEvent = (
+        eventType: OrchestrationV2DomainEvent["type"],
+        matches: (event: OrchestrationV2DomainEvent) => boolean,
+      ) =>
+        orchestrator.streamStoredEventsFrom({ threadId, afterSequence: 0, eventType }).pipe(
+          Stream.filter(({ event }) => matches(event)),
+          Stream.runHead,
+        );
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("close-steer:create"),
+        threadId,
+        projectId,
+        title: "Close after steer",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+        initialMessage: {
+          messageId: MessageId.make("close-steer:first"),
+          text: "Start",
+          attachments: [],
+        },
+      });
+      yield* awaitEvent(
+        "provider-turn.updated",
+        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+      );
+      const send = threads.sendToThread({
+        projectId,
+        threadId,
+        commandId: CommandId.make("close-steer:send"),
+        messageId: MessageId.make("close-steer:send"),
+        text: "Keep it brief",
+        attachments: [],
+        mode: "steer",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const { run, message, delivery, read } = yield* send;
+      expect({ delivery, read }).toEqual({ delivery: "steered", read: false });
+      const steer = {
+        type: "steer.updated",
+        driver,
+        threadId,
+        runId: run.id,
+        messageId: message.id,
+      } as const;
+      yield* Deferred.succeed(pending, { ...steer, status: "pending" });
+      yield* awaitEvent(
+        "turn-item.updated",
+        (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "user_message" &&
+          event.payload.messageId === message.id &&
+          event.payload.status === "pending",
+      );
+
+      yield* TestClock.adjust("1 second");
+      const close = yield* threads
+        .closeAfterRun({ action, projectId, threadId, runId: run.id })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(reported, {
+        ...steer,
+        status:
+          outcome === "still unread"
+            ? "pending"
+            : outcome === "dropped unread"
+              ? "cancelled"
+              : "completed",
+        ...(outcome === "read at the next prompt" ? { atPromptStart: true } : {}),
+      });
+      yield* Fiber.join(close);
+      // Even a close the next turn undoes revokes the thread's leases, so look for the event.
+      const closed = yield* orchestrator
+        .streamStoredEventsFrom({
+          threadId,
+          afterSequence: 0,
+          throughSequence: yield* orchestrator.getThreadEventSequence(threadId),
+          eventType: action === "archive" ? "thread.archived" : "thread.settled",
+        })
+        .pipe(Stream.runCount);
+      expect(closed).toBe(closes ? 1 : 0);
+      // An archived thread refuses the retry, and an unread steer is by now its own turn.
+      if (readAfter === null) return;
+      const replay = yield* send;
+      expect({ replayed: replay.dispatch.replayed, read: replay.read }).toEqual({
+        replayed: true,
+        read: readAfter,
+      });
+    }).pipe(
+      Effect.provide(
+        makeLayer({
+          runEffectWorker: true,
+          adapters: [
+            {
+              ...adapter,
+              openSession: (input) =>
+                adapter.openSession(input).pipe(
+                  Effect.map((session) => ({
+                    ...session,
+                    events: session.events.pipe(
+                      Stream.flatMap((event) =>
+                        event.type === "provider_turn.updated" &&
+                        event.providerTurn.status === "running"
+                          ? Stream.concat(Stream.succeed(event), steerEvents)
+                          : Stream.succeed(event),
+                      ),
+                    ),
+                  })),
+                ),
+            },
+          ],
+        }),
+      ),
+    );
+  },
 );
 
 // Every run here has ended; `older` sits below the child's newest run.

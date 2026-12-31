@@ -1,10 +1,13 @@
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   PullRequestChecksState,
+  PullRequestRef,
   PullRequestUnavailableError,
 } from "@t3tools/contracts/pullRequest";
 import type { PullRequestWatchUntil } from "@t3tools/contracts/threadPullRequest";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { rollupCheckStatuses } from "@t3tools/source-control-core/server/pullRequestChecks";
+import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -77,6 +80,8 @@ export class PullRequestWatchService extends Context.Service<
         readonly checksState?: PullRequestChecksState;
         /** Set when a stop leaves the thread snoozed, so it does not return to the inbox yet. */
         readonly snoozedUntil?: string;
+        /** Set when the host would not show whether checks pass, so no wake will come for that. */
+        readonly checksUnavailable?: boolean;
       },
       | PullRequestWatchFailedError
       | PullRequestWatchFromSubagentError
@@ -87,6 +92,13 @@ export class PullRequestWatchService extends Context.Service<
     >;
   }
 >()("t3/pullRequest/PullRequestWatchService") {}
+
+const isProviderError = Schema.is(PullRequestProviderError);
+/** A refusal does not recover while the watch is active; other read failures can. */
+const refusedOrUnread = ({ cause }: { readonly cause?: unknown }) =>
+  Effect.succeed(
+    isProviderError(cause) && cause.reason === "forbidden" ? ("refused" as const) : undefined,
+  );
 
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
@@ -114,6 +126,31 @@ const make = Effect.gen(function* () {
       return yield* new PullRequestWatchThreadNotFoundError({ threadId });
     }
     return thread;
+  });
+
+  /**
+   * A summary cannot tell hidden checks from none, nor prove that every required check ran, so the
+   * full read decides. Undefined when that read failed and a pass is unconfirmed.
+   */
+  const confirmChecks = Effect.fn("PullRequestWatchService.confirmChecks")(function* (
+    reference: PullRequestRef,
+    summaryChecksState: Exclude<PullRequestChecksState, "failing"> | null,
+  ) {
+    const detail = yield* pullRequests
+      .detail(reference, { bypassCache: true })
+      .pipe(Effect.catchTags({ PullRequestOperationError: refusedOrUnread }));
+    if (detail === "refused") return "refused" as const;
+    if (detail === undefined)
+      return summaryChecksState === "passing" ? undefined : summaryChecksState;
+    const listed = detail.checks.filter((check) => check.placeholder !== true);
+    const rollup = rollupCheckStatuses(listed.map((check) => check.status));
+    // An unread approval lookup is `action-required`, and alone it does not mean there are checks.
+    const hidden = detail.checks.some(
+      (check) =>
+        check.placeholder === true && (listed.length > 0 || check.status !== "action-required"),
+    );
+    if (hidden && rollup !== "failing") return "refused" as const;
+    return rollup ?? summaryChecksState;
   });
 
   // Keep the registration span stable across the service extraction.
@@ -184,28 +221,37 @@ const make = Effect.gen(function* () {
     // A pending rollup has no failure yet, so any failure the first read finds is news.
     let checksPendingAtStart: boolean | undefined;
     let checksStateAtStart: PullRequestChecksState | undefined;
+    let checksUnavailable = false;
     if (watching && !wasWatching) {
+      const reference: PullRequestRef = {
+        projectId: thread.projectId,
+        host: target.host,
+        repository: target.repository,
+        number: target.number,
+        allowStale: false,
+      };
+      // A failed read leaves the seed to the link's last sync.
       const read = yield* pullRequests
-        .summary(
-          {
-            projectId: thread.projectId,
-            host: target.host,
-            repository: target.repository,
-            number: target.number,
-            allowStale: false,
-          },
-          { recoverTransientFailure: false, bypassCache: true },
-        )
-        .pipe(
-          Effect.catchTags({
-            // Host and transport errors can recover while the watch is active.
-            // A failed read leaves the seed to the link's last sync.
-            PullRequestOperationError: () => Effect.undefined,
-          }),
-        );
-      if (read?.state === "merged" || read?.state === "closed") return alreadyEnded(read.state);
-      checksPendingAtStart = read === undefined ? undefined : read.checksState === "pending";
-      checksStateAtStart = read?.checksState ?? undefined;
+        .summary(reference, { recoverTransientFailure: false, bypassCache: true })
+        .pipe(Effect.catchTags({ PullRequestOperationError: refusedOrUnread }));
+      if (read === "refused") {
+        checksUnavailable = true;
+      } else if (read !== undefined) {
+        if (read.state === "merged" || read.state === "closed") return alreadyEnded(read.state);
+        // A host whose summaries leave checks out has nothing to confirm.
+        const checksState =
+          read.checksState === undefined
+            ? null
+            : read.checksState === "failing"
+              ? read.checksState
+              : yield* confirmChecks(reference, read.checksState);
+        if (checksState === "refused") {
+          checksUnavailable = true;
+        } else if (checksState !== undefined) {
+          checksStateAtStart = checksState ?? undefined;
+          checksPendingAtStart = checksState === "pending";
+        }
+      }
     }
     const uuid = yield* random.uuidV4().pipe(Effect.orDie);
     const update = Effect.gen(function* () {
@@ -276,6 +322,7 @@ const make = Effect.gen(function* () {
       wasWatching,
       ...(checksStateAtStart !== undefined && { checksState: checksStateAtStart }),
       ...(snoozedUntil !== undefined && { snoozedUntil }),
+      ...(checksUnavailable && { checksUnavailable: true }),
     };
   }, Effect.scoped);
 

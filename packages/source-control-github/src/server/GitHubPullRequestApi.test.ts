@@ -4142,6 +4142,8 @@ layer("GitHubPullRequestApi.layer", (it) => {
   it.effect.each([
     { name: "contexts", state: "SUCCESS", status: "success", checksState: "passing" },
     { name: "required", state: "SUCCESS", status: "neutral", checksState: null },
+    { name: "required-running", state: "PENDING", status: "pending", checksState: "pending" },
+    { name: "required-failed", state: "FAILURE", status: "failure", checksState: "failing" },
     { name: "each-context", state: "FAILURE", status: "failure", checksState: "failing" },
     { name: "with-reviewer", state: "PENDING", status: "pending", checksState: "pending" },
     { name: "http-403", state: "SUCCESS", status: "success", checksState: "passing" },
@@ -4181,7 +4183,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
             refuses
               ? output(encodeJson(refusal), false, false, {}, name === "http-403" ? 403 : 200)
               : output(
-                  encodeJson(readsChecks ? firstPage : aggregateOnly(state, name === "required")),
+                  encodeJson(
+                    readsChecks ? firstPage : aggregateOnly(state, name.startsWith("required")),
+                  ),
                 ),
           );
         });
@@ -4201,7 +4205,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
             {
               name: "Overall check status",
               status,
-              ...(name === "required" ? { placeholder: true } : {}),
+              ...(name === "required" || name === "required-running" ? { placeholder: true } : {}),
               url: "https://github.com/acme/web/pull/7/checks",
             },
           ],
@@ -4241,6 +4245,31 @@ layer("GitHubPullRequestApi.layer", (it) => {
       );
       expect(error._tag).toBe("GitHubApiResponseError");
       expect(variablesOf("query PullRequestCore")).toEqual([]);
+    }),
+  );
+
+  it.effect("classifies a refused summary read as a forbidden API response", () =>
+    Effect.gen(function* () {
+      const rollup = ["pullRequest", "commits", "nodes", 0, "commit", "statusCheckRollup"];
+      mockedExecute.mockReturnValue(
+        Effect.succeed(
+          output(
+            encodeJson({
+              data: null,
+              errors: [{ ...refusedChecks(), path: ["_0_repository", ...rollup] }],
+            }),
+          ),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const summary = yield* cli
+        .getPullRequestSummary({ ...pullRequestInput, repository: "acme/summary-rollup-refused" })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("10 millis");
+      expect(yield* Fiber.join(summary)).toMatchObject({
+        _tag: "GitHubApiResponseError",
+        githubErrorTypes: ["FORBIDDEN"],
+      });
     }),
   );
 

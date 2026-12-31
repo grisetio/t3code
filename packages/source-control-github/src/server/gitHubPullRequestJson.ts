@@ -1405,8 +1405,10 @@ export function toPullRequestCore(
           ? [
               {
                 context: "Overall check status",
-                ...(missing.length > 0 && rollup.state === "SUCCESS"
-                  ? { state: null, placeholder: true }
+                // The rollup leaves out required checks that have not started, so only a failure is
+                // certain without the list.
+                ...(missing.length > 0 && rollup.state !== "FAILURE" && rollup.state !== "ERROR"
+                  ? { state: rollup.state === "SUCCESS" ? null : rollup.state, placeholder: true }
                   : { state: rollup.state }),
                 description:
                   "Individual checks are unavailable with the current GitHub credential.",
