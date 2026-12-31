@@ -1978,6 +1978,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 isWorking={isWorking}
                 viewport={timelineViewportElement}
                 threadRef={citationThreadRef}
+                bottomInset={contentInsetEndAdjustment}
                 {...(onCiteAssistantText ? { onCite: onCiteAssistantText } : {})}
                 {...(getShortcutContext ? { getShortcutContext } : {})}
                 {...(onAskAssistantTextInSideChat

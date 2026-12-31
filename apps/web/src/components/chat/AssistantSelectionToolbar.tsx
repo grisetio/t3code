@@ -26,8 +26,9 @@ import {
   intersectSelectionRects,
   isSelectionRectVisible,
   observeSelectionActions,
-  resolveSelectionToolbarMaxWidth,
-  resolveSelectionToolbarPosition,
+  placeSelectionToolbar,
+  type SelectionInputMode,
+  type TouchSelectionToolbarPlacement,
   selectionClipRects,
 } from "~/lib/selectionActions";
 import { useOwnerWindow } from "~/lib/ownerWindow";
@@ -40,6 +41,7 @@ export function AssistantSelectionToolbar({
   viewport,
   isWorking,
   threadRef,
+  bottomInset,
   onCite,
   getShortcutContext,
   onAskInSideChat,
@@ -48,6 +50,8 @@ export function AssistantSelectionToolbar({
   viewport: HTMLElement | null;
   isWorking: boolean;
   threadRef: ScopedThreadRef;
+  /** Height the composer covers at the bottom of `viewport`. */
+  bottomInset: number;
   onCite?: (citation: AssistantCitation, sourceAnchor: AssistantCitationSourceAnchor) => boolean;
   getShortcutContext?: ((target?: EventTarget | null) => ShortcutMatchContext) | undefined;
   /** Starts a side chat whose unsent draft cites the selection; false keeps the selection. */
@@ -60,13 +64,12 @@ export function AssistantSelectionToolbar({
 }) {
   const [selection, setSelection] = useState<{
     citation: AssistantCitation;
-    placement: Pick<
-      Parameters<typeof resolveSelectionToolbarPosition>[0],
-      "bounds" | "selection" | "anchorLeft" | "releaseX"
-    >;
+    inputMode: SelectionInputMode;
+    placement: Parameters<typeof placeSelectionToolbar>[1]["placement"];
     sourceAnchor: AssistantCitationSourceAnchor & { range: Range };
   } | null>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
+  const previousTouchPlacementRef = useRef<TouchSelectionToolbarPlacement | null>(null);
   const citeButtonRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<ReturnType<typeof observeSelectionActions> | null>(null);
   const backgroundThread = use(BackgroundThreadContext);
@@ -115,19 +118,16 @@ export function AssistantSelectionToolbar({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the toolbar DOM node and places it beside the selection before paint; its size follows the actions shown
   useLayoutEffect(() => {
     const toolbar = toolbarRef.current;
-    if (!toolbar || !selection) return;
-    const viewport = { width: view.innerWidth, height: view.innerHeight };
-    // Set before measuring: a narrow timeline wraps the actions, which changes the height, and
-    // an earlier position near the right edge would wrap them sooner.
-    toolbar.style.left = "0px";
-    toolbar.style.maxWidth = `${resolveSelectionToolbarMaxWidth({ bounds: selection.placement.bounds, viewport })}px`;
-    const position = resolveSelectionToolbarPosition({
-      ...selection.placement,
-      size: { width: toolbar.offsetWidth, height: toolbar.offsetHeight },
-      viewport,
-    });
-    toolbar.style.left = `${position.x}px`;
-    toolbar.style.top = `${position.y}px`;
+    previousTouchPlacementRef.current =
+      toolbar && selection
+        ? placeSelectionToolbar(toolbar, {
+            view,
+            placement: selection.placement,
+            inputMode: selection.inputMode,
+            bottomInset,
+            previousPlacement: previousTouchPlacementRef.current,
+          })
+        : null;
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the working row can move the selection without a scroll or selectionchange
@@ -139,7 +139,7 @@ export function AssistantSelectionToolbar({
   useEffect(() => {
     if (!viewport) return;
     const clear = () => setSelection(null);
-    const update = (releaseX: number | null) => {
+    const update = (releaseX: number | null, inputMode: SelectionInputMode) => {
       const nativeSelection = view.getSelection();
       const captured = captureAssistantTextSelection(viewport, nativeSelection);
       const messageId = captured?.source.dataset.assistantCitationSource;
@@ -181,6 +181,7 @@ export function AssistantSelectionToolbar({
         return;
       }
       setSelection({
+        inputMode,
         sourceAnchor: { source: captured.source, range: captured.range, viewport },
         citation: {
           version: 1,
@@ -189,12 +190,12 @@ export function AssistantSelectionToolbar({
           ...captured.selector,
         },
         placement: {
-          // The toolbar may cover the composer to stay below text at the end of the timeline.
+          // The pointer toolbar may cover the composer to stay below text at the end of the timeline.
           bounds: {
             left: viewportRect.left,
             top: viewportRect.top,
             right: viewportRect.right,
-            bottom: view.innerHeight,
+            bottom: inputMode === "touch" ? viewportRect.bottom : view.innerHeight,
           },
           // Text scrolled out of a code block must not push the toolbar away from the rest.
           selection: intersectSelectionRects(rect, [
@@ -260,6 +261,7 @@ export function AssistantSelectionToolbar({
   return createPortal(
     <AssistantSelectionMenu
       ref={toolbarRef}
+      touch={selection.inputMode === "touch"}
       citeButtonRef={citeButtonRef}
       tooLong={tooLong}
       onCite={onCite && cite}
@@ -267,6 +269,6 @@ export function AssistantSelectionToolbar({
       onRead={readable ? read : undefined}
       dismiss={dismiss}
     />,
-    portalContainer ?? document.body,
+    portalContainer ?? view.document.body,
   );
 }

@@ -155,6 +155,16 @@ vi.mock(import("~/state/session"), async (original) => {
   };
 });
 
+vi.mock(import("~/state/server"), async (original) => {
+  const actual = await original();
+  const { Atom } = await import("effect/reactivity");
+  const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
+  const keybindings = compileResolvedKeybindingsConfig([
+    { key: "alt+q", command: "chat.citeSelection" },
+  ]);
+  return { ...actual, primaryServerKeybindingsAtom: Atom.make(keybindings) };
+});
+
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const CREATED_AT = "2026-03-17T19:12:28.000Z";
 
@@ -1875,6 +1885,164 @@ describe("MessagesTimeline citations", () => {
     expect(selection.anchorOffset).toBe(12);
     expect(reply(1)!.contains(selection.focusNode)).toBe(true);
     for (const index of [2, 40, 78]) expect(String(selection)).toContain(`Marker[${index}]`);
+  });
+});
+
+describe("MessagesTimeline selection toolbar", () => {
+  async function renderSelectable(text: string, width: number, composerInset: number) {
+    setup();
+    await using stack = new AsyncDisposableStack();
+    const previous = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(width, 800);
+    stack.defer(() => page.viewport(previous.width, previous.height));
+    const onCite = vi.fn<NonNullable<TimelineProps["onCiteAssistantText"]>>(() => true);
+    const screen = stack.use(
+      await renderTimeline([message(text, { role: "assistant" }, "selectable")], {
+        contentInsetEndAdjustment: composerInset,
+        onCiteAssistantText: onCite,
+        onAskAssistantTextInSideChat: () => true,
+      }),
+    );
+    screen.container.style.cssText =
+      "position: fixed; inset: 0; display: flex; flex-direction: column;";
+    const source = await vi.waitFor(() => {
+      const element = screen.container.querySelector<HTMLElement>(
+        "[data-assistant-citation-source]",
+      );
+      expect(element?.textContent).toContain(text.slice(-10));
+      return element!;
+    });
+    const resources = stack.move();
+    return { source, onCite, [Symbol.asyncDispose]: () => resources.disposeAsync() };
+  }
+
+  it.each([360, 720])("cites a long-press selection on a %ipx touch screen", async (width) => {
+    const quote = "The quoted answer.";
+    const composerInset = 160;
+    await using timeline = await renderSelectable(
+      `${"Filler words. ".repeat(700)}${quote}`,
+      width,
+      composerInset,
+    );
+    const { source, onCite } = timeline;
+    const walker = document.createTreeWalker(source, NodeFilter.SHOW_TEXT);
+    let text = walker.nextNode() as Text;
+    while (!text.data.includes(quote)) text = walker.nextNode() as Text;
+    const quoteStart = text.data.indexOf(quote);
+    const quoteEnd = quoteStart + quote.length;
+    const quoteRect = () => {
+      const range = document.createRange();
+      range.setStart(text, quoteStart);
+      range.setEnd(text, quoteEnd);
+      return range.getBoundingClientRect();
+    };
+    await vi.waitFor(() => {
+      expect(quoteRect().bottom).toBeGreaterThan(400);
+      expect(quoteRect().bottom).toBeLessThanOrEqual(window.innerHeight - composerInset);
+    });
+
+    const touch = (type: string) =>
+      text.parentElement!.dispatchEvent(
+        new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          isPrimary: true,
+          pointerId: 7,
+          pointerType: "touch",
+        }),
+      );
+    const tap = async (element: Element) => {
+      const { left, top, width, height } = element.getBoundingClientRect();
+      const point = { x: Math.round(left + width / 2), y: Math.round(top + height / 2) };
+      await cdp().send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      await cdp().send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    touch("pointerdown");
+    getSelection()!.setBaseAndExtent(text, 0, text, quoteEnd);
+    touch("contextmenu");
+    touch("pointercancel");
+    const shorten = page.getByText("Shorten selection");
+    await expect.element(shorten).toBeDisabled();
+    await tap(shorten.element());
+    expect(getSelection()!.toString()).toContain(quote);
+
+    // Dragging a native handle changes the selection without a pointer event.
+    getSelection()!.setBaseAndExtent(text, quoteStart, text, quoteEnd);
+    const cite = page.getByRole("button", { name: "Cite selection in composer" });
+    await expect.element(cite).toBeEnabled();
+    const toolbar = page.getByRole("toolbar", { name: "Selection actions" }).element();
+    const box = toolbar.getBoundingClientRect();
+    expect([...toolbar.querySelectorAll("button")].map((button) => button.offsetHeight)).toEqual([
+      44, 44,
+    ]);
+    expect(box.left).toBeGreaterThanOrEqual(8);
+    expect(box.right).toBeLessThanOrEqual(width - 8);
+    expect(box.bottom).toBeLessThan(quoteRect().top);
+
+    await tap(cite.element());
+    await vi.waitFor(() => expect(onCite).toHaveBeenCalledTimes(1));
+    expect(onCite.mock.calls[0]![0].text).toBe(quote);
+    expect(getSelection()!.isCollapsed).toBe(true);
+    await expect.element(cite).not.toBeInTheDocument();
+  });
+
+  it.each(["mouse", "pen"] as const)(
+    "aligns Cite with the %s drag release",
+    async (pointerType) => {
+      const text = "Selectable answer with enough text to drag across.";
+      await using timeline = await renderSelectable(text, 1000, 160);
+      const word = page.elementLocator(timeline.source).getByText(text);
+      await expect.element(word).toBeVisible();
+      const box = word.element().getBoundingClientRect();
+      const startX = Math.round(box.left) + 2;
+      const releaseX = startX + 160;
+      const drag = {
+        pointerType,
+        y: Math.round(box.top + 10),
+        button: "left",
+        clickCount: 1,
+      } as const;
+      await cdp().send("Input.dispatchMouseEvent", {
+        ...drag,
+        type: "mousePressed",
+        x: startX,
+        buttons: 1,
+      });
+      await cdp().send("Input.dispatchMouseEvent", {
+        ...drag,
+        type: "mouseMoved",
+        x: releaseX,
+        buttons: 1,
+      });
+      await cdp().send("Input.dispatchMouseEvent", {
+        ...drag,
+        type: "mouseReleased",
+        x: releaseX,
+        buttons: 0,
+      });
+      const toolbar = page.getByRole("toolbar", { name: "Selection actions" });
+      await expect.element(toolbar).toBeVisible();
+      expect(toolbar.element().getBoundingClientRect().left).toBe(releaseX - 16);
+    },
+  );
+
+  it("dismisses a mouse selection with Escape and cites one with the shortcut", async () => {
+    await using timeline = await renderSelectable("Selectable", 1000, 160);
+    const { source, onCite } = timeline;
+    const word = page.elementLocator(source).getByText("Selectable");
+    const cite = page.getByRole("button", { name: "Cite selection in composer" });
+    await userEvent.dblClick(word, { position: { x: 10, y: 10 } });
+    await expect.element(cite).toBeVisible();
+    expect((cite.element() as HTMLElement).offsetHeight).toBeLessThan(44);
+    await userEvent.keyboard("{Escape}");
+    await expect.element(cite).not.toBeInTheDocument();
+
+    await userEvent.dblClick(word, { position: { x: 10, y: 10 } });
+    await expect.element(cite).toBeVisible();
+    await userEvent.keyboard("{Alt>}q{/Alt}");
+    await vi.waitFor(() => expect(onCite).toHaveBeenCalledTimes(1));
+    expect(onCite.mock.calls[0]![0].text).toBe("Selectable");
+    await expect.element(cite).not.toBeInTheDocument();
   });
 });
 

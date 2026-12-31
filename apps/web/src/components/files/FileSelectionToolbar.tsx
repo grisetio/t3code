@@ -15,9 +15,11 @@ import { useOwnerWindow } from "~/lib/ownerWindow";
 import {
   isSelectionRectVisible,
   observeSelectionActions,
-  resolveSelectionToolbarMaxWidth,
-  resolveSelectionToolbarPosition,
+  placeSelectionToolbar,
+  type SelectionInputMode,
+  type TouchSelectionToolbarPlacement,
 } from "~/lib/selectionActions";
+import { cn } from "~/lib/utils";
 
 import { dismissChatOverlaysIn } from "../chat/dismissChatOverlaysIn";
 import { Button } from "../ui/button";
@@ -28,10 +30,7 @@ export interface FileLineSelectionRange {
   readonly endLine: number;
 }
 
-export type FileSelectionPlacement = Pick<
-  Parameters<typeof resolveSelectionToolbarPosition>[0],
-  "bounds" | "selection" | "anchorLeft"
->;
+export type FileSelectionPlacement = Parameters<typeof placeSelectionToolbar>[1]["placement"];
 
 export interface ResolvedFileSelection {
   readonly range: FileLineSelectionRange;
@@ -116,6 +115,7 @@ export function resolveMountedLineSelectionPlacement(
 interface ActiveFileSelection {
   readonly container: HTMLElement;
   readonly resetKey: string | number | undefined;
+  readonly inputMode: SelectionInputMode;
   readonly value: ResolvedFileSelection;
 }
 
@@ -140,6 +140,9 @@ export function FileSelectionToolbar({
 }) {
   const [activeSelection, setActiveSelection] = useState<ActiveFileSelection | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const previousTouchPlacementRef = useRef<TouchSelectionToolbarPlacement | null>(null);
+  /** Android can collapse the selection between a tap's pointerdown and its click. */
+  const pressedRangeRef = useRef<FileLineSelectionRange | null>(null);
   const actionsRef = useRef<ReturnType<typeof observeSelectionActions> | null>(null);
   const gt = useGT();
   const view = useOwnerWindow();
@@ -155,32 +158,35 @@ export function FileSelectionToolbar({
     setActiveSelection(null);
   }
   const selection = isStale ? null : (activeSelection?.value ?? null);
+  const inputMode = isStale ? null : (activeSelection?.inputMode ?? null);
 
   const readSelection = useEffectEvent(() => resolveSelection());
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the toolbar DOM node and places it beside the selection before paint
   useLayoutEffect(() => {
     const toolbar = toolbarRef.current;
-    if (!toolbar || !selection) return;
-    const viewport = { width: view.innerWidth, height: view.innerHeight };
-    toolbar.style.left = "0px";
-    toolbar.style.maxWidth = `${resolveSelectionToolbarMaxWidth({ bounds: selection.placement.bounds, viewport })}px`;
-    const position = resolveSelectionToolbarPosition({
-      ...selection.placement,
-      size: { width: toolbar.offsetWidth, height: toolbar.offsetHeight },
-      viewport,
-    });
-    toolbar.style.left = `${position.x}px`;
-    toolbar.style.top = `${position.y}px`;
+    previousTouchPlacementRef.current =
+      toolbar && selection && inputMode
+        ? placeSelectionToolbar(toolbar, {
+            view,
+            placement: selection.placement,
+            inputMode,
+            previousPlacement: previousTouchPlacementRef.current,
+          })
+        : null;
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observes pointer, scroll, keyboard, and selection events on the file surface DOM
   useEffect(() => {
     if (!container || disabled) return;
-    const clear = () => setActiveSelection(null);
-    const update = () => {
+    const clear = () => {
+      pressedRangeRef.current = null;
+      setActiveSelection(null);
+    };
+    const update = (_releaseX: number | null, inputMode: SelectionInputMode) => {
+      pressedRangeRef.current = null;
       const next = readSelection();
-      setActiveSelection(next ? { container, resetKey, value: next } : null);
+      setActiveSelection(next ? { container, resetKey, inputMode, value: next } : null);
     };
     const actions = observeSelectionActions({
       element: container,
@@ -222,6 +228,7 @@ export function FileSelectionToolbar({
   if (!selection || disabled) return null;
 
   const dismiss = () => {
+    pressedRangeRef.current = null;
     actionsRef.current?.cancel();
     setActiveSelection(null);
   };
@@ -231,9 +238,11 @@ export function FileSelectionToolbar({
     if (toolbarElementRef) toolbarElementRef.current = node;
   };
 
+  // A keystroke can change the selection before the pending refresh replaces this snapshot.
+  const resolveActionRange = () => pressedRangeRef.current ?? resolveSelection()?.range;
+
   const handleQuote = () => {
-    // A keystroke can change the selection before the pending refresh replaces this snapshot.
-    const range = resolveSelection()?.range;
+    const range = resolveActionRange();
     dismiss();
     if (!range) return;
     onQuote(range);
@@ -241,10 +250,13 @@ export function FileSelectionToolbar({
   };
 
   const handleComment = () => {
-    const range = resolveSelection()?.range;
+    const range = resolveActionRange();
     dismiss();
     if (range) onComment?.(range);
   };
+
+  const touch = inputMode === "touch";
+  const buttonSize = touch ? "touch" : "sm";
 
   return createPortal(
     <div
@@ -252,10 +264,18 @@ export function FileSelectionToolbar({
       role="toolbar"
       aria-label={gt`Selection actions`}
       data-file-selection-toolbar=""
-      className="fixed z-50 flex flex-wrap gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+      className={cn(
+        "fixed z-50 flex rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg",
+        touch ? "touch-pan-x flex-nowrap gap-1 overflow-x-auto" : "flex-wrap gap-0.5",
+      )}
       onPointerDown={(event) => {
         event.preventDefault();
         event.stopPropagation();
+        pressedRangeRef.current =
+          event.pointerType === "touch" ? (resolveSelection()?.range ?? selection.range) : null;
+      }}
+      onPointerCancel={() => {
+        pressedRangeRef.current = null;
       }}
       onKeyDown={(event) => {
         event.stopPropagation();
@@ -267,7 +287,7 @@ export function FileSelectionToolbar({
     >
       <Button
         type="button"
-        size="sm"
+        size={buttonSize}
         variant="ghost"
         aria-label={gt`Quote selection in composer`}
         onClick={handleQuote}
@@ -278,7 +298,7 @@ export function FileSelectionToolbar({
       {onComment ? (
         <Button
           type="button"
-          size="sm"
+          size={buttonSize}
           variant="ghost"
           aria-label={gt`Comment on selection`}
           onClick={handleComment}

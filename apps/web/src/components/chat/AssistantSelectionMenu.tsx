@@ -1,5 +1,6 @@
 import { useGT } from "gt-react";
 import { MessagesSquareIcon, QuoteIcon, Volume2Icon } from "lucide-react";
+import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { use, type ComponentPropsWithRef, type MouseEventHandler, type Ref } from "react";
 import { HiddenThreadContext } from "./backgroundThread";
@@ -9,6 +10,7 @@ export function AssistantSelectionMenu({
   className = "fixed",
   onBlur,
   onKeyUp,
+  touch = false,
   citeButtonRef,
   tooLong,
   onCite,
@@ -16,6 +18,7 @@ export function AssistantSelectionMenu({
   onRead,
   dismiss,
 }: Pick<ComponentPropsWithRef<"div">, "ref" | "className" | "onBlur" | "onKeyUp"> & {
+  touch?: boolean;
   citeButtonRef?: Ref<HTMLButtonElement>;
   tooLong: boolean;
   onCite: MouseEventHandler<HTMLButtonElement> | undefined;
@@ -25,6 +28,7 @@ export function AssistantSelectionMenu({
 }) {
   const hiddenThread = use(HiddenThreadContext);
   const gt = useGT();
+  const buttonSize = touch ? "touch" : "sm";
   return (
     <div
       ref={ref}
@@ -34,7 +38,11 @@ export function AssistantSelectionMenu({
       data-assistant-selection-menu=""
       tabIndex={-1}
       aria-label={gt`Selection actions`}
-      className={`${className} z-50 flex flex-wrap gap-0.5 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg`}
+      className={cn(
+        className,
+        "z-50 flex rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg",
+        touch ? "touch-pan-x flex-nowrap gap-1 overflow-x-auto" : "flex-wrap gap-0.5",
+      )}
       onPointerDown={(event) => event.preventDefault()}
       onKeyDown={(event) => {
         event.stopPropagation();
@@ -48,7 +56,7 @@ export function AssistantSelectionMenu({
         <Button
           ref={citeButtonRef}
           type="button"
-          size="sm"
+          size={buttonSize}
           variant="ghost"
           disabled={tooLong}
           data-assistant-cite-action={hiddenThread ? undefined : tooLong ? "disabled" : "enabled"}
@@ -64,7 +72,7 @@ export function AssistantSelectionMenu({
       {onAskInSideChat ? (
         <Button
           type="button"
-          size="sm"
+          size={buttonSize}
           variant="ghost"
           disabled={tooLong}
           onClick={onAskInSideChat}
@@ -74,7 +82,7 @@ export function AssistantSelectionMenu({
         </Button>
       ) : null}
       {onRead ? (
-        <Button type="button" size="sm" variant="ghost" onClick={onRead}>
+        <Button type="button" size={buttonSize} variant="ghost" onClick={onRead}>
           <Volume2Icon aria-hidden="true" />
           {gt`Read from here`}
         </Button>
