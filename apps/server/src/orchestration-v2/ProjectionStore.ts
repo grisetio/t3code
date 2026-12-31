@@ -89,6 +89,8 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { decodeTurnItemPayload, decodeTurnItemPayloadSync } from "./TurnItemPayload.ts";
+import type { LiveRun, LiveRunIdentity } from "../elevation/attribution.ts";
+import { makeLiveRunReads } from "../elevation/liveRuns.ts";
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
@@ -1066,9 +1068,14 @@ export interface ProjectionStoreV2Shape {
   readonly listActiveThreadPage: (
     query: ActiveThreadPageQuery,
   ) => Effect.Effect<ActiveThreadPage, ProjectionStoreV2Error>;
-  /** Threads with a run that hasn't finished; device approval matches a sudo to one. */
-  readonly listLiveRunThreadIds: () => Effect.Effect<
-    ReadonlyArray<ThreadId>,
+  /** Unfinished runs with a root node, by thread and oldest first in each. */
+  readonly listLiveRuns: () => Effect.Effect<
+    ReadonlyArray<LiveRunIdentity>,
+    ProjectionStoreV2Error
+  >;
+  /** The same runs with the calls device approval matches a sudo to. */
+  readonly listLiveRunsWithCommands: () => Effect.Effect<
+    ReadonlyArray<LiveRun>,
     ProjectionStoreV2Error
   >;
   /** Older settled thread ids below a cursor, newest settle first, and per-project counts. */
@@ -15361,14 +15368,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return rows[0] === undefined ? null : ThreadId.make(rows[0].thread_id);
     }, Effect.mapError(shellSnapshotReadError));
 
-    const listLiveRunThreadIds = Effect.fn("ProjectionStore.listLiveRunThreadIds")(function* () {
-      const rows = yield* sql<{ readonly thread_id: string }>`
-        SELECT DISTINCT thread_id
-        FROM orchestration_v2_projection_runs
-        WHERE status IN ('preparing', 'starting', 'running', 'waiting')
-      `;
-      return rows.map((row) => ThreadId.make(row.thread_id));
-    }, Effect.mapError(shellSnapshotReadError));
+    const liveRunReads = makeLiveRunReads(sql);
+    const listLiveRuns = () =>
+      liveRunReads.listLiveRuns().pipe(Effect.mapError(shellSnapshotReadError));
+    const listLiveRunsWithCommands = () =>
+      liveRunReads.listLiveRunsWithCommands().pipe(Effect.mapError(shellSnapshotReadError));
 
     const listGuestShares = Effect.fn("ProjectionStore.listGuestShares")(function* () {
       // Both sides come from DateTime.formatIso, so the strings order like the times.
@@ -15547,7 +15551,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       hasOtherProjectFolderRun: readOnReader(hasOtherProjectFolderRun),
       getPendingHandoffSnapshot: readOnReader(getPendingHandoffSnapshot),
       listActiveSubagentThreadIds: readOnReader(listActiveSubagentThreadIds),
-      listLiveRunThreadIds: readOnReader(listLiveRunThreadIds),
+      listLiveRuns: readOnReader(listLiveRuns),
+      listLiveRunsWithCommands: readOnReader(listLiveRunsWithCommands),
       countThreads: readOnReader(countThreads),
       findWelcomeThreadId: readOnReader(findWelcomeThreadId),
       listActiveShellIndex: readOnReader(listActiveShellIndex),
