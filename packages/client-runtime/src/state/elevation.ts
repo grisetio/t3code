@@ -87,13 +87,23 @@ export function followPendingElevationRequests<E, R>(
   requests: Stream.Stream<ElevationPendingRequests, E, R>,
 ): Stream.Stream<PendingElevationList, E, R> {
   return sessions.pipe(
-    Stream.map(Option.isSome),
-    Stream.changes,
-    Stream.switchMap((connected) =>
-      connected
-        ? requests.pipe(Stream.map((list): PendingElevationList => ({ ...list, live: true })))
-        : Stream.succeed(NO_PENDING),
+    Stream.map(Option.getOrNull),
+    Stream.changesWith((previous, next) => previous === next),
+    // Prefix every session after the first with a reset so neither a seamless handover nor a rapid
+    // disconnect/reconnect whose `None` reset was cancelled by `switchMap` leaves stale requests live.
+    Stream.mapAccum(
+      () => false,
+      (hasConnected, session) =>
+        [hasConnected || session !== null, [{ session, resetFirst: hasConnected }]] as const,
     ),
+    Stream.switchMap(({ session, resetFirst }) => {
+      if (session === null) return Stream.succeed(NO_PENDING);
+      const live = requests.pipe(
+        Stream.map((list): PendingElevationList => ({ ...list, live: true })),
+      );
+      return resetFirst ? Stream.concat(Stream.succeed(NO_PENDING), live) : live;
+    }),
+    Stream.changesWith((previous, next) => previous === NO_PENDING && next === NO_PENDING),
   );
 }
 

@@ -2632,6 +2632,99 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect.each(["never sends", "closes before"] as const)(
+    "resubscribes only the thread when its stream %s its completion marker",
+    (scenario) =>
+      Effect.gen(function* () {
+        const recoveredProjection = {
+          ...BASE_PROJECTION,
+          thread: { ...BASE_PROJECTION.thread, title: "Recovered thread" },
+        };
+        const harness = yield* makeHarness({
+          streamFor: (subscription) =>
+            subscription > 1
+              ? Stream.concat(
+                  Stream.make(snapshot(recoveredProjection, 2), synchronized()),
+                  Stream.never,
+                )
+              : scenario === "never sends"
+                ? Stream.concat(Stream.make(snapshot(BASE_PROJECTION)), Stream.never)
+                : Stream.make(snapshot(BASE_PROJECTION)),
+        });
+        yield* awaitSubscriptionCount(harness, 1);
+        if (scenario === "never sends") {
+          yield* TestClock.adjust("29 seconds");
+          expect((yield* Ref.get(harness.latest)).status).toBe("synchronizing");
+          expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(1);
+          yield* TestClock.adjust("1 second");
+        }
+        const failed = yield* awaitThreadState(harness.observed, (value) =>
+          Option.isSome(value.error),
+        );
+        expect(Option.getOrThrow(failed.error).message).toBe("Could not synchronize the thread.");
+
+        yield* TestClock.adjust("250 millis");
+        const recovered = yield* awaitThreadState(
+          harness.observed,
+          (value) =>
+            value.status === "live" &&
+            Option.isSome(value.data) &&
+            value.data.value.thread.title === "Recovered thread",
+        );
+        expect(Option.isNone(recovered.error)).toBe(true);
+        expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(2);
+        expect(yield* Ref.get(harness.retryCount)).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "keeps the snapshot and stays live when a stream ends right after its completion marker",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          streamFor: () => Stream.make(snapshot(BASE_PROJECTION, 2), synchronized()),
+        });
+        const live = yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "live" && Option.isSome(value.data),
+        );
+        expect(Option.isNone(live.error)).toBe(true);
+        expect(Option.getOrThrow(live.data).thread.title).toBe("Cached thread");
+
+        yield* TestClock.adjust("1 second");
+        expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(1);
+        expect(Option.isNone((yield* Ref.get(harness.latest)).error)).toBe(true);
+      }),
+  );
+
+  it.effect("cancels pending watchdog backoff when an authorization failure arrives", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ completionMarker: true });
+      yield* awaitSubscriptionCount(harness, 1);
+      yield* Queue.offer(harness.inputs, snapshot(BASE_PROJECTION));
+      yield* TestClock.adjust("30 seconds");
+      yield* awaitThreadState(harness.observed, (value) => Option.isSome(value.error));
+
+      yield* TestClock.adjust("100 millis");
+      yield* Queue.offer(
+        harness.inputs,
+        new EnvironmentAuthorizationError({
+          message: "Not allowed",
+          requiredScope: "orchestration:read",
+        }),
+      );
+      const denied = yield* awaitThreadState(
+        harness.observed,
+        (value) => Option.getOrNull(value.error)?.message === "Not allowed",
+      );
+      expect(Option.getOrThrow(denied.error).message).toBe("Not allowed");
+
+      yield* TestClock.adjust("1 second");
+      expect(yield* SubscriptionRef.get(harness.subscriptionCount)).toBe(1);
+      expect(Option.getOrNull((yield* Ref.get(harness.latest)).error)?.message).toBe("Not allowed");
+    }),
+  );
+
   it.effect("publishes a 20-event catch-up as one state change at its marker", () =>
     Effect.gen(function* () {
       // Replayed events can predate a backward host clock correction, so only live ones
