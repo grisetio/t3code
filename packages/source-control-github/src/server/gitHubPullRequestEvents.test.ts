@@ -9,6 +9,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as GitHubPullRequestEvents from "./gitHubPullRequestEvents.ts";
+import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import { GitHubApiNotFoundError, GitHubApiResponseError } from "./GitHubRequestPolicy.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 
@@ -22,6 +23,11 @@ function fakeRest(
     count: number,
   ) => Effect.Effect<string, GitHubApiResponseError | GitHubApiNotFoundError>,
   signedIn = true,
+  personal: GitHubRequestPolicy.GitHubHeldCredential = {
+    token: Redacted.make("user-token"),
+    fingerprint: "user",
+    source: "gh",
+  },
 ) {
   const posts: Array<unknown> = [];
   const deletes: Array<string> = [];
@@ -48,7 +54,7 @@ function fakeRest(
     credential: (_host, options) =>
       Effect.succeed(
         options?.personal === true
-          ? { token: Redacted.make("user-token"), fingerprint: "user", source: "gh" as const }
+          ? personal
           : { token: Redacted.make("app-token"), fingerprint: "app", source: "app" as const },
       ),
     appCredential: () =>
@@ -126,6 +132,46 @@ it.effect("follows a pull request across a refused app token, reconnects, and re
       ],
     });
     assert.deepEqual(deletes, ["event-subscriptions/1", "event-subscriptions/2"]);
+  }),
+);
+
+it.effect("streams a latch lease through latchd's proxy, never straight to GitHub", () =>
+  Effect.gen(function* () {
+    const { rest } = fakeRest(
+      () =>
+        Effect.succeed(
+          JSON.stringify({
+            id: 1,
+            events_url: "https://api.github.com/event-subscriptions/1/events?cursor=abc",
+          }),
+        ),
+      true,
+      {
+        token: Redacted.make("lease-token"),
+        fingerprint: "latch",
+        source: "latch",
+        reverseProxyBaseUrl: "http://127.0.0.1:918/github-read",
+      },
+    );
+    const connections: Array<string> = [];
+    const answers = [
+      // The app is not installed on this repository, so the stream falls back to the lease.
+      () => new Response(null, { status: 403 }),
+      () => new Response(sse(["com.github.pull_request.head.changed.v1", "{}"])),
+    ];
+    const httpClient = HttpClient.make((request) =>
+      Effect.sync(() => {
+        connections.push(`${request.url} ${request.headers.authorization}`);
+        return HttpClientResponse.fromWeb(request, answers[connections.length - 1]!());
+      }),
+    );
+
+    const events = yield* eventsOf(rest, httpClient);
+    assert.equal(yield* events(target).pipe(Stream.take(2), Stream.runCount), 2);
+    assert.deepEqual(connections, [
+      "https://api.github.com/event-subscriptions/1/events?cursor=abc Bearer app-token",
+      "http://127.0.0.1:918/github-read/event-subscriptions/1/events?cursor=abc Bearer lease-token",
+    ]);
   }),
 );
 

@@ -107,18 +107,25 @@ export const make = Effect.gen(function* () {
   const fetchFollowingRedirects = Effect.fnUntraced(function* (
     url: string,
     headers: Readonly<Record<string, string>>,
-    token: Redacted.Redacted<string> | null,
+    held: Pick<GitHubRequestPolicy.GitHubHeldCredential, "token" | "reverseProxyBaseUrl"> | null,
   ) {
     let target = url;
     for (let hop = 0; ; hop += 1) {
+      // A latch lease is only for latchd's proxy, so no GitHub or media host ever gets one.
+      const viaProxy =
+        held?.reverseProxyBaseUrl !== undefined &&
+        target.startsWith(`${held.reverseProxyBaseUrl}/`);
       const authorization =
-        token !== null && isCredentialedHost(target) ? `Bearer ${Redacted.value(token)}` : null;
+        held !== null &&
+        (held.reverseProxyBaseUrl === undefined ? isCredentialedHost(target) : viaProxy)
+          ? `Bearer ${Redacted.value(held.token)}`
+          : null;
       const response: HttpClientResponse.HttpClientResponse = yield* httpClient
         .execute(
           HttpClientRequest.get(target).pipe(
             HttpClientRequest.setHeaders({
               ...headers,
-              ...(URL.parse(target)?.hostname === API_HOST
+              ...(viaProxy || URL.parse(target)?.hostname === API_HOST
                 ? { "x-github-api-version": "2022-11-28", "user-agent": "t3code" }
                 : {}),
               // The bytes are streamed straight through, so never let an encoding layer in.
@@ -197,15 +204,18 @@ export const make = Effect.gen(function* () {
           token: held.token,
           credentialFingerprint: held.fingerprint,
           ...(held.source === undefined ? {} : { source: held.source }),
+          ...(held.reverseProxyBaseUrl === undefined
+            ? {}
+            : { reverseProxyBaseUrl: held.reverseProxyBaseUrl }),
         }),
       );
     const decoded = yield* decodeRelease(metadata);
     const match = decoded.body.assets.find((candidate) => candidate.name === release.name);
     if (match === undefined) return null;
     return yield* fetchFollowingRedirects(
-      `https://${API_HOST}/${path}/assets/${match.id}`,
+      `${held.reverseProxyBaseUrl ?? `https://${API_HOST}`}/${path}/assets/${match.id}`,
       { ...headers, accept: "application/octet-stream" },
-      held.token,
+      held,
     );
   });
 
@@ -248,18 +258,10 @@ export const make = Effect.gen(function* () {
       if (response?.status !== 403) return response;
     } else {
       if (cacheKey !== null) signedUrls.delete(cacheKey);
-      response = yield* fetchFollowingRedirects(
-        request.url,
-        request.headers,
-        signedIn?.token ?? null,
-      );
+      response = yield* fetchFollowingRedirects(request.url, request.headers, signedIn);
       const lfsUrl = gitHubLfsMediaUrl(request.url);
       if (lfsUrl !== null && response !== null && contentTypeOf(response) === "text/plain") {
-        const lfs = yield* fetchFollowingRedirects(
-          lfsUrl,
-          request.headers,
-          signedIn?.token ?? null,
-        );
+        const lfs = yield* fetchFollowingRedirects(lfsUrl, request.headers, signedIn);
         if (
           lfs?.status === 304 ||
           ((lfs?.status === 200 || lfs?.status === 206) &&

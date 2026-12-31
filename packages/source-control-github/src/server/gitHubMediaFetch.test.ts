@@ -12,9 +12,13 @@ import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 
 const PR_REPOSITORY = "enterprise/private";
+const LATCH_PROXY = "http://127.0.0.1:918/github-read";
 
 /** An SSO organization: the upload URL answers with a sign-in page, a rendered signed URL with bytes. */
-const makeSsoFixture = (uploadUrl: string) => {
+const makeSsoFixture = (
+  uploadUrl: string,
+  source: GitHubCredentials.GitHubCredentialSource = "gh",
+) => {
   const state = { account: "account-a", expired: new Set<string>() };
   const rendered: Array<GitHubRest.GitHubRestInput> = [];
   const signedUrls: Array<string> = [];
@@ -30,7 +34,8 @@ const makeSsoFixture = (uploadUrl: string) => {
           host,
           token: Redacted.make(state.account),
           fingerprint: state.account,
-          source: "gh" as const,
+          source,
+          ...(source === "latch" ? { reverseProxyBaseUrl: LATCH_PROXY } : {}),
         }
       ),
     );
@@ -72,6 +77,12 @@ const makeSsoFixture = (uploadUrl: string) => {
               new Response("<html>Sign in with SSO</html>", {
                 headers: { "content-type": "text/html; charset=utf-8" },
               }),
+            );
+          }
+          if (request.url.startsWith("https://raw.githubusercontent.com/")) {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(null, { headers: { "content-type": "image/png" } }),
             );
           }
           expect(signedUrls).toContain(request.url);
@@ -186,6 +197,25 @@ describe("GitHubMediaFetch", () => {
     );
   });
 
+  it.effect("never sends a latch lease to GitHub's media hosts, only through the API", () => {
+    const upload = "https://github.com/user-attachments/assets/latch-upload";
+    const raw = "https://raw.githubusercontent.com/owner/repo/main/shot.png";
+    const fixture = makeSsoFixture(upload, "latch");
+    return Effect.gen(function* () {
+      const fetchMedia = yield* GitHubMediaFetch.make;
+      expect((yield* fetchMedia({ url: raw, headers: {} }))?.status).toBe(200);
+      const media = yield* fetchMedia({ url: upload, headers: {}, repository: PR_REPOSITORY });
+      expect(media?.status).toBe(200);
+      // The render goes through GitHubRest, which carries the lease to latchd's proxy.
+      expect(fixture.rendered).toHaveLength(1);
+      expect(fixture.requests).toEqual([
+        { url: raw },
+        { url: upload },
+        { url: fixture.signedUrls[0] },
+      ]);
+    }).pipe(Effect.provide(fixture.layer));
+  });
+
   it.effect(
     "renders SSO uploads in the PR repository and reuses the signed URL for a range",
     () => {
@@ -242,20 +272,29 @@ describe("GitHubMediaFetch", () => {
 
   describe("release downloads", () => {
     const url = "https://github.com/owner/private/releases/download/v1%2Btest/shot%20%231%25.png";
-    const credential = {
+    const credential: GitHubRequestPolicy.GitHubHeldCredential = {
       token: Redacted.make("release-test-token"),
-      source: "app" as const,
+      source: "app",
       fingerprint: "release-test",
     };
     const objectUrl = "https://release-assets.githubusercontent.com/shot.png?signature=test";
 
-    it.effect(
-      "downloads the exact release asset for a tag with a slash through the API without leaking auth on redirect",
-      () => {
+    it.effect.each([
+      { api: "GitHub's API", root: "https://api.github.com", held: credential },
+      {
+        api: "latchd's proxy",
+        root: LATCH_PROXY,
+        held: { ...credential, source: "latch" as const, reverseProxyBaseUrl: LATCH_PROXY },
+      },
+    ])(
+      "downloads the exact release asset for a tag with a slash through $api without leaking auth on redirect",
+      ({ root, held }) => {
         const tag = "release%2Fv1";
         const requests: Array<{ url: string; authorization: string | undefined }> = [];
-        const lookups: Array<GitHubRest.GitHubRestInput & { pinned: string | undefined }> = [];
-        const downloadUrl = "https://api.github.com/repos/owner/private/releases/assets/42";
+        const lookups: Array<
+          GitHubRest.GitHubRestInput & { pinned: string | undefined; proxy: string | undefined }
+        > = [];
+        const downloadUrl = `${root}/repos/owner/private/releases/assets/42`;
         return Effect.gen(function* () {
           const fetchMedia = yield* GitHubMediaFetch.make;
           const response = yield* fetchMedia({ url: url.replace("v1%2Btest", tag), headers: {} });
@@ -267,6 +306,7 @@ describe("GitHubMediaFetch", () => {
               operation: "getReleaseByTag",
               path: `repos/owner/private/releases/tags/${tag}`,
               pinned: "release-test-token",
+              proxy: held.reverseProxyBaseUrl,
             },
           ]);
           expect(requests).toEqual([
@@ -281,13 +321,14 @@ describe("GitHubMediaFetch", () => {
                 get: (host) => Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host })),
               }),
               Layer.mock(GitHubRest.GitHubRest)({
-                credential: () => Effect.succeed(credential),
+                credential: () => Effect.succeed(held),
                 rest: (input) =>
                   Effect.gen(function* () {
                     const pinned = yield* GitHubRequestPolicy.PinnedGitHubCredential;
                     lookups.push({
                       ...input,
                       pinned: pinned ? Redacted.value(pinned.token) : undefined,
+                      proxy: pinned?.reverseProxyBaseUrl,
                     });
                     return {
                       status: 200,

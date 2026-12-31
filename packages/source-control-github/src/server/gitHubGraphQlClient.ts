@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Headers from "effect/http/Headers";
 import * as GraphQLClientError from "effect/graphql/GraphQLClientError";
@@ -75,6 +76,15 @@ export class GitHubGraphQlTarget extends Context.Service<
     readonly maxResponseBytes?: number | undefined;
   }
 >()("@t3tools/source-control-github/server/gitHubGraphQlClient/GitHubGraphQlTarget") {}
+
+/**
+ * The API root that accepts the credential a request carries, when that is not GitHub's own (a
+ * latch lease goes to latchd's proxy). The middleware sets it once it holds the credential.
+ */
+const GitHubGraphQlReverseProxyBaseUrl = Context.Reference<string | null>(
+  "@t3tools/source-control-github/server/gitHubGraphQlClient/GitHubGraphQlReverseProxyBaseUrl",
+  { defaultValue: () => null },
+);
 
 // Group traces by query without exposing query text.
 function queryHash(query: string): string {
@@ -147,6 +157,10 @@ export class GitHubGraphQlAuth extends GraphQLMiddleware.Service<
             },
             (headers, held) =>
               next({ ...request, query, headers: Headers.setAll(request.headers, headers) }).pipe(
+                Effect.provideService(
+                  GitHubGraphQlReverseProxyBaseUrl,
+                  held.reverseProxyBaseUrl ?? null,
+                ),
                 Effect.tap(({ data }) => {
                   if (request.kind !== "query" || !hasQueryCost(data)) return Effect.void;
                   cost += data.rateLimit.cost;
@@ -291,6 +305,17 @@ const capResponse = Effect.fn("gitHubGraphQlClient.capResponse")(function* (
   );
 });
 
+/**
+ * Sends each request to the API root its credential needs. The protocol's `url` cannot: a resolver
+ * batch fixes its URL in the caller's fiber, before the middleware picks the credential.
+ */
+const routeToCredential = (request: HttpClientRequest.HttpClientRequest) =>
+  GitHubGraphQlReverseProxyBaseUrl.pipe(
+    Effect.map((baseUrl) =>
+      baseUrl === null ? request : HttpClientRequest.setUrl(request, `${baseUrl}/graphql`),
+    ),
+  );
+
 // Endpoint URLs isolate hosts. Disable client tracing to protect SHAs and branches in url.full.
 const layerProtocol = GraphQLProtocol.layerHttp({
   url: ({ context }) =>
@@ -301,10 +326,12 @@ const layerProtocol = GraphQLProtocol.layerHttp({
       HttpClient.HttpClient,
       Effect.gen(function* () {
         const client = yield* HttpClient.HttpClient;
-        return HttpClient.transformResponse(client, (effect) =>
-          capResponse(effect).pipe(
-            Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
-          ),
+        return HttpClient.transformResponse(
+          HttpClient.mapRequestEffect(client, routeToCredential),
+          (effect) =>
+            capResponse(effect).pipe(
+              Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+            ),
         );
       }),
     ),

@@ -1366,6 +1366,7 @@ export const make = Effect.gen(function* () {
         token,
         fingerprint: key,
         source,
+        reverseProxyBaseUrl,
       } = input.repository === undefined
         ? yield* api.credential(host)
         : yield* appAccess.credentialFor(host, input.repository);
@@ -1374,6 +1375,7 @@ export const make = Effect.gen(function* () {
         token,
         credentialFingerprint: key,
         ...(source === undefined ? {} : { source }),
+        ...(reverseProxyBaseUrl === undefined ? {} : { reverseProxyBaseUrl }),
       };
       return yield* Effect.acquireUseRelease(
         Effect.sync(() => {
@@ -1439,14 +1441,12 @@ export const make = Effect.gen(function* () {
     use,
   ) =>
     captureVerifiedCredential(input).pipe(
-      Effect.flatMap(({ host, token, source, accountId, viewer, credentialFingerprint }) =>
+      Effect.flatMap(({ accountId, viewer, credentialFingerprint, ...pinned }) =>
         use({ accountId, viewer, credentialFingerprint }).pipe(
           Effect.provideService(SourceControlRateLimit.CredentialScope, credentialFingerprint),
           Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
-            host,
-            token,
+            ...pinned,
             credentialFingerprint,
-            ...(source === undefined ? {} : { source }),
             // Verified above, so a not-found under this pin can name the account exactly.
             account: viewer,
           }),
@@ -1657,7 +1657,7 @@ export const make = Effect.gen(function* () {
     input: RestReadInput<A>,
   ) {
     const host = normalizeHost(input.host);
-    const { token, fingerprint, source } = yield* api.credential(host);
+    const { token, fingerprint, source, reverseProxyBaseUrl } = yield* api.credential(host);
     const key = `${fingerprint}\0${host}\0${input.operation}\0${input.path}`;
     const previous = yield* Cache.get(validators, key);
     const response = yield* api
@@ -1673,6 +1673,7 @@ export const make = Effect.gen(function* () {
           token,
           credentialFingerprint: fingerprint,
           ...(source === undefined ? {} : { source }),
+          ...(reverseProxyBaseUrl === undefined ? {} : { reverseProxyBaseUrl }),
         }),
       );
     if (response.status === 304 && Option.isSome(previous)) {
@@ -2903,7 +2904,7 @@ export const make = Effect.gen(function* () {
       // read, so a token changed mid-read does not split it; the app keeps the policy's fallback.
       const host = normalizeHost(input.host);
       return yield* api.credential(host).pipe(
-        Effect.flatMap(({ token, fingerprint, source, account }) =>
+        Effect.flatMap(({ token, fingerprint, source, account, reverseProxyBaseUrl }) =>
           source === undefined || source === "app"
             ? listed
             : listed.pipe(
@@ -2913,6 +2914,7 @@ export const make = Effect.gen(function* () {
                   credentialFingerprint: fingerprint,
                   source,
                   ...(account === undefined ? {} : { account }),
+                  ...(reverseProxyBaseUrl === undefined ? {} : { reverseProxyBaseUrl }),
                 }),
               ),
         ),

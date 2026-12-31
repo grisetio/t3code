@@ -15,6 +15,8 @@ Install Git and sign in on the machine running your agents. Enable the host in *
 | Cursor Origin   | `origin auth login` then `origin auth setup-git` if push prompts                                                                                                 |
 | TanStack Source | Saved token, `SRC_TOKEN` or `src auth login --web`                                                                                                               |
 
+A server without a GitHub login can lease access from latch: set `LATCH_AGENT_SOCKET` and `T3CODE_LATCH_GITHUB_CAP` (for example `github.read`). GitHub.com requests then go through latchd's local proxy, and only when no saved token, `GH_TOKEN` or `gh` login works.
+
 ### Several GitHub accounts
 
 Update all clients first. On web or desktop select a `gh` account per owner in **Source control & issues → GitHub** or per repository in project **Source control**. Saved tokens and `GH_TOKEN` override these choices. Otherwise T3 tries repository, owner, host, then active `gh` login.
@@ -62,7 +64,7 @@ Watching also ends on merge, close, Stop, settlement, archive, ten consecutive c
 
 ## GitHub stacks
 
-**Merge stack** includes every open layer below the selected PR. **Rebase stack** rewrites remote branches bottom-up and can restart checks. It leaves your checkout alone.
+**Merge stack** includes every open layer below the selected PR. **Rebase stack** rewrites remote branches bottom-up and can restart checks. It leaves your checkout alone. It pushes with Git, so a latch lease cannot do it.
 
 ## Issues
 
