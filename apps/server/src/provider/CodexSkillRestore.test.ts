@@ -80,6 +80,23 @@ const loadedNames = (input: {
     disabledSkills: input.disabledSkills ?? [],
   }).pipe(Effect.map((skills) => skills.map((skill) => skill.name)));
 
+/** The real file system, recording every path it resolves. */
+const recordRealPaths = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const resolved: Array<string> = [];
+  return {
+    resolved,
+    fileSystem: FileSystem.FileSystem.of({
+      ...fileSystem,
+      realPath: (path) =>
+        Effect.suspend(() => {
+          resolved.push(path);
+          return fileSystem.realPath(path);
+        }),
+    }),
+  };
+});
+
 describe("readCodexSkillHistory", () => {
   it("collects skill inputs, mentions, and file reads in load order", () => {
     const history = readCodexSkillHistory({
@@ -231,6 +248,93 @@ describe("matchLoadedCatalogSkills", () => {
           catalog: tree.catalog,
         }),
         ["review", "release"],
+      );
+      const fileSystem = yield* FileSystem.FileSystem;
+      yield* fileSystem.symlink(tree.storeSkill, `${tree.repo}/foo.md`);
+      assert.deepEqual(
+        yield* loadedNames({
+          references: [
+            { type: "name", name: "release" },
+            { type: "name", name: "review" },
+            { type: "path", path: "foo.md", cwd: tree.repo },
+          ],
+          catalog: tree.catalog,
+        }),
+        ["review", "release"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("prefers an earlier skill's realpath over a later skill's own path", () =>
+    Effect.gen(function* () {
+      const tree = yield* makeSkillTree;
+      assert.deepEqual(
+        yield* loadedNames({
+          references: [{ type: "path", path: tree.storeSkill, cwd: tree.root }],
+          catalog: [
+            { name: "linked", path: tree.linkedSkill, enabled: true },
+            { name: "direct", path: tree.storeSkill, enabled: true },
+          ],
+        }),
+        ["linked"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("resolves no paths when the history only mentions skills", () =>
+    Effect.gen(function* () {
+      const tree = yield* makeSkillTree;
+      const { fileSystem, resolved } = yield* recordRealPaths;
+      const skills = yield* matchLoadedCatalogSkills({
+        history: {
+          cwd: tree.repo,
+          references: [
+            { type: "name", name: "review" },
+            { type: "name", name: "hidden" },
+            { type: "name", name: "release" },
+          ],
+        },
+        catalog: [...tree.catalog, { name: "review", path: tree.repoSkill, enabled: true }],
+        disabledSkills: ["HIDDEN"],
+      }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+      assert.deepEqual(skills, [tree.catalog[1], tree.catalog[0]]);
+      assert.deepEqual(resolved, []);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("resolves each path once and keeps matching past missing files", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const tree = yield* makeSkillTree;
+      const { fileSystem, resolved } = yield* recordRealPaths;
+      const missingPath = path.join(tree.root, "missing", "notes.md");
+      const missing = { type: "path", path: missingPath, cwd: tree.root } as const;
+      const gone = {
+        name: "gone",
+        path: path.join(tree.root, "missing", "gone", "SKILL.md"),
+        enabled: true,
+      };
+      assert.deepEqual(
+        yield* loadedNames({
+          references: [
+            missing,
+            missing,
+            { type: "path", path: tree.linkedSkill, cwd: tree.root },
+            { type: "path", path: path.join("..", "missing", "notes.md"), cwd: tree.repo },
+            { type: "path", path: tree.catalog[1]!.path, cwd: tree.root },
+          ],
+          catalog: [gone, gone, ...tree.catalog],
+        }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)),
+        ["release", "review"],
+      );
+      assert.deepEqual(
+        resolved.toSorted(),
+        [
+          missing.path,
+          gone.path,
+          tree.linkedSkill,
+          ...tree.catalog.filter((skill) => skill.enabled).map((skill) => skill.path),
+        ].toSorted(),
       );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
