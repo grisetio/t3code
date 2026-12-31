@@ -24,7 +24,10 @@ import { ProviderIcon, ProviderInstanceIcon } from "../../components/ProviderIco
 import { cn } from "../../lib/cn";
 import { useEnvironmentServerConfig, useProject, useQuietThreadShell } from "../../state/entities";
 import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
-import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+import {
+  resolveSubagentRowPresentation,
+  threadShellNeedsApproval,
+} from "./threadAgentsPresentation";
 
 type SubagentRowSubagent = Pick<
   OrchestrationV2Subagent,
@@ -60,7 +63,7 @@ export function SubagentRow(props: {
     props.subagent,
     props.canOpenRemote,
     messages,
-    child?.hasPendingApprovals === true || child?.pendingSubagentRequest === "approval",
+    threadShellNeedsApproval(child),
   );
   const detail = presentation.detail;
   return (

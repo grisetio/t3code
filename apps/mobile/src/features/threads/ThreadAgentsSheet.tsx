@@ -1,6 +1,7 @@
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { LegendList } from "@legendapp/list/react-native";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { scopeThreadShell, type EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   deriveThreadSubagentsOverview,
@@ -56,7 +57,10 @@ import {
   type SubagentProviderLookup,
 } from "./SubagentRow";
 import { SUBAGENT_TONE_TEXT_CLASS, SubagentStatusDot } from "./SubagentStatusDot";
-import { resolveSubagentRowPresentation } from "./threadAgentsPresentation";
+import {
+  resolveSubagentRowPresentation,
+  threadShellNeedsApproval,
+} from "./threadAgentsPresentation";
 import { useVisibleElapsedClock } from "./use-visible-second-clock";
 import { useSubagentStop } from "./useSubagentStop";
 import { MetaSeparator, ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
@@ -624,6 +628,14 @@ function AgentRowBody(props: {
   const gt = useGT();
   const messages = useMessages();
   const { childShell } = row;
+  const needsApproval = useAtomValue(
+    row.childThreadId === null
+      ? EMPTY_THREAD_SHELL_ATOM
+      : environmentThreadShells.quietThreadShellAtom(
+          scopeThreadRef(tree.environmentId, row.childThreadId),
+        ),
+    threadShellNeedsApproval,
+  );
   const displaySubagent =
     row.subagent ??
     (row.childShell !== null
@@ -652,7 +664,12 @@ function AgentRowBody(props: {
       : row.childThreadId !== null
         ? { environmentId: tree.environmentId, threadId: row.childThreadId }
         : null;
-  const presentation = resolveSubagentRowPresentation(displaySubagent, target !== null, messages);
+  const presentation = resolveSubagentRowPresentation(
+    displaySubagent,
+    target !== null,
+    messages,
+    needsApproval,
+  );
 
   return (
     <TreeRow
