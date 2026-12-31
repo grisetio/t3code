@@ -31,6 +31,14 @@ export const ANTIGRAVITY_AUTH_STDOUT_PREFIX =
 export const ANTIGRAVITY_AUTH_BROWSER_MARKER = "__T3_ANTIGRAVITY_AUTH_URL__";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to Antigravity in Settings before you continue.";
+export const ANTIGRAVITY_OAUTH_TOKEN_FILENAME = "antigravity-oauth-token";
+
+export function antigravityOAuthTokenPath(
+  path: Pick<Path.Path, "join">,
+  profileDirectory: string,
+): string {
+  return path.join(profileDirectory, "antigravity-acp", ANTIGRAVITY_OAUTH_TOKEN_FILENAME);
+}
 
 const maxAuthorizationUrlLength = 16_384;
 const maxBrowserHelperLineLength =
@@ -333,7 +341,7 @@ export function antigravityUsageEnvironment(
   baseEnv: NodeJS.ProcessEnv,
   home: string,
   caBundlePath: string | undefined,
-) {
+): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (!removedEnvironmentKeys.has(key.toUpperCase())) environment[key] = value;
@@ -662,6 +670,8 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
+  readonly linkUserConfig?: boolean;
+  readonly skipBrowserPreflight?: boolean;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   const fs = yield* FileSystem.FileSystem;
@@ -709,59 +719,61 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     platform,
     geminiHome,
     acpDirectory,
-    tokenPath: path.join(acpDirectory, "acp_token.json"),
+    tokenPath: antigravityOAuthTokenPath(path, geminiHome),
     browserCommand,
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
   };
   const environment = antigravityEnvironment(profile, input.baseEnv ?? process.env, auth);
-  yield* Effect.gen(function* () {
-    const child = yield* spawner
-      .spawn(
-        ChildProcess.make(
-          helperExecutable,
-          ["-e", browserHelperSource, "--", browserPreflightUrl],
-          { env: environment, extendEnv: false, shell: false },
-        ),
-      )
-      .pipe(
-        Effect.mapError((cause) => {
-          if (!isHelperResourceFailure(cause.cause)) return cause;
-          return authSupportError(
-            ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
-            new AntigravityHelperResourceError({ code: cause.cause.code, cause }),
-          );
-        }),
+  if (input.skipBrowserPreflight !== true) {
+    yield* Effect.gen(function* () {
+      const child = yield* spawner
+        .spawn(
+          ChildProcess.make(
+            helperExecutable,
+            ["-e", browserHelperSource, "--", browserPreflightUrl],
+            { env: environment, extendEnv: false, shell: false },
+          ),
+        )
+        .pipe(
+          Effect.mapError((cause) => {
+            if (!isHelperResourceFailure(cause.cause)) return cause;
+            return authSupportError(
+              ANTIGRAVITY_HELPER_RESOURCE_MESSAGE,
+              new AntigravityHelperResourceError({ code: cause.cause.code, cause }),
+            );
+          }),
+        );
+      const [stdout, stderr, exitCode] = yield* Effect.all(
+        [
+          collectUint8StreamText({ stream: child.stdout, maxBytes: 4_096 }),
+          collectUint8StreamText({ stream: child.stderr, maxBytes: 4_096 }),
+          child.exitCode,
+        ],
+        { concurrency: "unbounded" },
       );
-    const [stdout, stderr, exitCode] = yield* Effect.all(
-      [
-        collectUint8StreamText({ stream: child.stdout, maxBytes: 4_096 }),
-        collectUint8StreamText({ stream: child.stderr, maxBytes: 4_096 }),
-        child.exitCode,
-      ],
-      { concurrency: "unbounded" },
+      if (
+        Number(exitCode) !== 0 ||
+        stdout.bytes !== 0 ||
+        stdout.truncated ||
+        stderr.truncated ||
+        stderr.text !== `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"${browserPreflightUrl}"\n`
+      ) {
+        return yield* authSupportError("Antigravity browser suppression could not be verified.");
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.timeoutOrElse({
+        duration: "30 seconds",
+        orElse: () =>
+          Effect.fail(authSupportError("Antigravity browser suppression verification timed out.")),
+      }),
+      Effect.mapError((error) =>
+        error._tag === "AcpTransportError"
+          ? error
+          : authSupportError("Antigravity browser suppression could not be verified.", error),
+      ),
     );
-    if (
-      Number(exitCode) !== 0 ||
-      stdout.bytes !== 0 ||
-      stdout.truncated ||
-      stderr.truncated ||
-      stderr.text !== `${ANTIGRAVITY_AUTH_BROWSER_MARKER}"${browserPreflightUrl}"\n`
-    ) {
-      return yield* authSupportError("Antigravity browser suppression could not be verified.");
-    }
-  }).pipe(
-    Effect.scoped,
-    Effect.timeoutOrElse({
-      duration: "30 seconds",
-      orElse: () =>
-        Effect.fail(authSupportError("Antigravity browser suppression verification timed out.")),
-    }),
-    Effect.mapError((error) =>
-      error._tag === "AcpTransportError"
-        ? error
-        : authSupportError("Antigravity browser suppression could not be verified.", error),
-    ),
-  );
+  }
 
   for (const directory of [geminiHome, acpDirectory]) {
     yield* fs
@@ -788,22 +800,24 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         authSupportError("The Antigravity profile settings could not be written."),
       ),
     );
-  const skillsSync = yield* syncAntigravityUserSkillsConfig({
-    profileDirectory: geminiHome,
-    userHome,
-  });
-  yield* linkAntigravityUserConfig({
-    profileDirectory: geminiHome,
-    userHome,
-    platform,
-    linkSkillDirectories: skillsSync !== "synced",
-  });
-  if (platform === "win32") {
-    yield* copyAntigravityUserConfigFiles({
+  if (input.linkUserConfig !== false) {
+    const skillsSync = yield* syncAntigravityUserSkillsConfig({
       profileDirectory: geminiHome,
       userHome,
-      clearLegacySkillsCopy: skillsSync !== "failed",
     });
+    yield* linkAntigravityUserConfig({
+      profileDirectory: geminiHome,
+      userHome,
+      platform,
+      linkSkillDirectories: skillsSync !== "synced",
+    });
+    if (platform === "win32") {
+      yield* copyAntigravityUserConfigFiles({
+        profileDirectory: geminiHome,
+        userHome,
+        clearLegacySkillsCopy: skillsSync !== "failed",
+      });
+    }
   }
   return profile;
 });

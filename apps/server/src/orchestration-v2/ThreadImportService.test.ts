@@ -161,6 +161,13 @@ it.effect("an import writes the conversation as imported history, once", () =>
       const imports = yield* ThreadImportService.ThreadImportService;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
 
+      // A project still being cloned takes no new thread.
+      const cloning = Effect.fail(
+        new OrchestratorMcpFailure({ code: "invalid_request", message: "still cloning" }),
+      );
+      const early = yield* imports.importThread({ ...request, admit: cloning }).pipe(Effect.flip);
+      assert.equal(early.message, "still cloning");
+
       const first = yield* imports.importThread(request);
       assert.isTrue(first.created);
       assert.isNotNull(first.runId);
@@ -189,8 +196,9 @@ it.effect("an import writes the conversation as imported history, once", () =>
       const continuedRun = projection.runs.find((run) => run.id === first.runId);
       assert.equal(continuedRun?.userMessageId, threadMoveMessageId(first.threadId));
 
-      // A retry returns the same thread, writes nothing, and replays the same command.
-      const retried = yield* imports.importThread(request);
+      // A retry returns the same thread, writes nothing, and replays the same command, even
+      // where it would no longer be admitted.
+      const retried = yield* imports.importThread({ ...request, admit: cloning });
       assert.deepEqual(retried, { ...first, created: false });
       const after = yield* projections.getThreadProjection(first.threadId);
       assert.equal(
@@ -317,4 +325,43 @@ it.effect("an import whose request is cut finishes once, and a retry gets its ou
       );
     }).pipe(Effect.provide(layerFor(dispatched)));
   }),
+);
+
+it.effect(
+  "rechecks admission inside the write transaction and undoes the workspace on failure",
+  () =>
+    Effect.gen(function* () {
+      const dispatched = yield* Ref.make<ReadonlyArray<CommandId>>([]);
+      yield* Effect.gen(function* () {
+        const imports = yield* ThreadImportService.ThreadImportService;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const gone = new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "The project was not found.",
+        });
+        let deleted = false;
+        let undone = false;
+        const failure = yield* imports
+          .importThread({
+            ...request,
+            admit: Effect.suspend(() => (deleted ? Effect.fail(gone) : Effect.void)),
+            workspace: () =>
+              Effect.sync(() => {
+                deleted = true;
+                return {
+                  worktreePath: "/tmp/imported-worktree",
+                  branch: "handoff/branch",
+                  undo: Effect.sync(() => {
+                    undone = true;
+                  }),
+                };
+              }),
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure.message, gone.message);
+        assert.isTrue(undone);
+        const snapshot = yield* Effect.flatten(projections.readShellSnapshot());
+        assert.equal(snapshot.threads.length, 0);
+      }).pipe(Effect.provide(layerFor(dispatched)));
+    }),
 );

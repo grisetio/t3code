@@ -11,9 +11,9 @@ import {
 } from "@t3tools/contracts/sourceControl";
 import {
   cloneUrlProtocol,
-  cloneUrlRepositoryPath,
   isScpLikeCloneUrl,
   withoutScpQuery,
+  cloneUrlDestinationPath,
 } from "@t3tools/shared/cloneUrl";
 import {
   isAbsolutePath,
@@ -377,9 +377,8 @@ export function getCloneDirectoryPath(
   ghqCloneLayout: boolean,
   repository = remoteUrl,
 ): string {
-  return (
-    (ghqCloneLayout ? cloneUrlRepositoryPath(remoteUrl) : null) ?? getCloneDirectoryName(repository)
-  );
+  if (!ghqCloneLayout && repository !== remoteUrl) return getCloneDirectoryName(repository);
+  return cloneUrlDestinationPath(remoteUrl, ghqCloneLayout) ?? getCloneDirectoryName(repository);
 }
 
 /** The clone's own folder, which folder browsing keeps at the end of the destination. */

@@ -1172,6 +1172,25 @@ it.effect("a client that is not a linked environment cannot import a thread", ()
   ),
 );
 
+it.effect("a client that is not a linked environment cannot clone a repository for a move", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { call } = yield* clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched: [],
+      });
+      const result = yield* call("t3_project_clone_for_move", {
+        mode: "ensure",
+        handoffId: "handoff-1",
+        remoteUrl: "git@github.com:octocat/t3code.git",
+        canonicalKey: "github.com/octocat/t3code",
+        title: "t3code",
+      });
+      expect(result.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+    }),
+  ),
+);
+
 it.effect("a client launches with the fallback for an exhausted default", () =>
   Effect.scoped(
     Effect.gen(function* () {

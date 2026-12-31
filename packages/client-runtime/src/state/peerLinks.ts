@@ -6,7 +6,11 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import type { PeerLinkSummary, PeerLinkThreadInput } from "@t3tools/contracts/peerLink";
-import { WS_METHODS } from "@t3tools/contracts/rpc";
+import {
+  WS_METHODS,
+  type ThreadHandoffOption,
+  type ThreadHandoffProvisionPreview,
+} from "@t3tools/contracts/rpc";
 import type { ServerConfig } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -35,6 +39,7 @@ import {
   createEnvironmentRpcQueryAtomFamily,
   followStreamInEnvironment,
 } from "./runtime.ts";
+import { handoffTargetMode } from "../handoffRequest.ts";
 
 /** The environment a client reads through, and the linked environment's thread it reads. */
 export interface LinkedThreadViewTarget {
@@ -206,8 +211,43 @@ export function createThreadHandoffEnvironmentAtoms<R, E>(
     tag: WS_METHODS.threadHandoffAdopt,
     concurrency: sameThread,
   });
+  const previewProvision = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:thread-handoff:preview-provision",
+    tag: WS_METHODS.threadHandoffPreviewProvision,
+  });
+  // The destination may change between visits. Keep the check only while selected.
+  const preview = Atom.family(
+    ({
+      environmentId,
+      threadId,
+      targetId,
+    }: ScopedThreadRef & { readonly targetId: EnvironmentId | undefined }) => {
+      const allowed = previewProvision.permissionAtom(environmentId);
+      const query =
+        targetId === undefined
+          ? null
+          : Atom.make((get) =>
+              previewProvision.run(get.registry, {
+                environmentId,
+                input: { threadId, environmentId: targetId },
+              }),
+            ).pipe(Atom.setIdleTTL(0));
+      return Atom.readable(
+        (get) => {
+          if (!get(allowed)) return null;
+          return query === null ? AsyncResult.initial<ThreadHandoffProvisionPreview>() : get(query);
+        },
+        (refresh) => {
+          if (query) refresh(query);
+        },
+      ).pipe(Atom.setIdleTTL(0), Atom.withLabel("environment-data:thread-handoff:preview"));
+    },
+  );
   return {
     adopt,
+    previewProvision,
+    previewProvisionAtom: (thread: ScopedThreadRef, targetId: EnvironmentId | undefined) =>
+      preview({ environmentId: thread.environmentId, threadId: thread.threadId, targetId }),
     options: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:thread-handoff:options",
       tag: WS_METHODS.threadHandoffOptions,
@@ -328,19 +368,11 @@ export const threadCanMoveNow = (
  * The machine a move starts on before the user picks: `preferred` while it can take the thread,
  * else the only one that can. Several with no preference leave the choice blank.
  */
-export const defaultHandoffTarget = <
-  Option extends {
-    readonly environmentId: EnvironmentId;
-    readonly reason: string | null;
-    readonly projectSelectionRequired?: boolean;
-  },
->(
-  options: ReadonlyArray<Option>,
+export const defaultHandoffTarget = (
+  options: ReadonlyArray<ThreadHandoffOption>,
   preferred: EnvironmentId | null | undefined,
-): Option | undefined => {
-  const movable = options.filter(
-    (option) => option.reason === null || option.projectSelectionRequired,
-  );
+) => {
+  const movable = options.filter((option) => handoffTargetMode(option) !== "disabled");
   return (
     movable.find((option) => option.environmentId === preferred) ??
     (movable.length === 1 ? movable[0] : undefined)

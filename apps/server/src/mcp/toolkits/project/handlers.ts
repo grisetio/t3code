@@ -73,6 +73,7 @@ import {
 } from "../../threadAccess.ts";
 import { ThreadToolkit } from "../thread/tools.ts";
 import { type ProjectListRow, ProjectToolkit } from "./tools.ts";
+import * as HandoffProjectProvisioning from "../../../project/HandoffProjectProvisioning.ts";
 
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 const isMissingFolderError = Schema.is(WorkspacePaths.WorkspaceRootNotExistsError);
@@ -729,7 +730,9 @@ const launchesThread = McpToolAccess.startsThreads(
   "stamped",
 );
 
-export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+const handlersWith = (
+  provisioning: HandoffProjectProvisioning.HandoffProjectProvisioning,
+): McpToolAccess.Handlers<typeof ProjectToolkit.tools> => ({
   t3_thread_launch: McpToolAccess.afterForwarding(
     launchesThread,
     (input, environmentId, launched) =>
@@ -837,6 +840,29 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           supportedRuntimeModes: provider?.supportedRuntimeModes,
         });
         const imports = yield* ThreadImportService.ThreadImportService;
+        const clones = yield* ProjectCloneTracker.ProjectCloneTracker;
+        // A thread must not start on a deleted project or a checkout git is still writing.
+        const admit = Effect.gen(function* () {
+          const currentProject = yield* projects
+            .getById(projectId)
+            .pipe(Effect.mapError(unavailable), Effect.map(Option.getOrUndefined));
+          if (currentProject === undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "The project was not found.",
+            });
+          }
+          const clone = yield* clones.get(projectId);
+          if (clone !== null && clone.phase !== "done") {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                clone.phase === "running"
+                  ? "The project's repository is still being cloned here."
+                  : "The project's repository was not cloned here.",
+            });
+          }
+        });
         const bundle = input.bundle;
         const workspace =
           bundle === undefined
@@ -862,6 +888,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             runtimeMode: offeredMode,
             interactionMode,
             linkOrigin,
+            admit,
             ...(workspace === undefined ? {} : { workspace }),
           })
           .pipe(
@@ -881,6 +908,44 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
     // A moved thread carries the link that moved it, like a launch.
     "stamped",
   ),
+  t3_project_clone_for_move: McpToolAccess.writesEnvironment(
+    (input) =>
+      Effect.gen(function* () {
+        // The receiving half of a move, which only arrives over a full-access link.
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        if (scope.client?.linked !== true)
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Only a linked environment moving a thread here can ask for its repository.",
+          });
+        const { handoffId, remoteUrl, canonicalKey, title } = input;
+        // Every mode but `cancel` names the repository; `cancel` finds the move's claim by id.
+        const repository =
+          remoteUrl === undefined || canonicalKey === undefined || title === undefined
+            ? undefined
+            : { ...input, remoteUrl, canonicalKey, title };
+        const unnamed = new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `Mode "${input.mode}" needs the repository's remoteUrl, canonicalKey and title.`,
+        });
+        if (input.mode === "preview") {
+          if (repository === undefined) return yield* unnamed;
+          return yield* provisioning.preview(repository);
+        }
+        if (handoffId === undefined)
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `Mode "${input.mode}" needs the move's handoffId.`,
+          });
+        if (input.mode === "cancel") return yield* provisioning.cancel(handoffId);
+        if (repository === undefined) return yield* unnamed;
+        return yield* provisioning.ensure(
+          { ...repository, handoffId },
+          { start: input.mode === "ensure" },
+        );
+      }),
+    { linkedCallers: "allowed" },
+  ),
   t3_project_list: McpToolAccess.afterForwarding(
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
@@ -890,9 +955,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const page = yield* projects
           .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
           .pipe(Effect.mapError(unavailable));
-        if (scope.thread !== undefined)
-          return { ...page, projects: page.projects.map(agentProjectRow) };
-        return { ...page, projects: page.projects.map(yield* withSavedProjectSettings) };
+        // A move picks its project from this list, and a clone a restart cut short is none yet.
+        const unlanded =
+          scope.client?.linked === true
+            ? yield* HandoffProjectProvisioning.unfinishedProjectIds(page.projects)
+            : new Set<ProjectId>();
+        const listed = page.projects.filter((project) => !unlanded.has(project.id));
+        if (scope.thread !== undefined) return { ...page, projects: listed.map(agentProjectRow) };
+        return { ...page, projects: listed.map(yield* withSavedProjectSettings) };
       }),
     ),
     (_input, _environmentId, listed) =>
@@ -946,14 +1016,15 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   }),
               ),
             );
-          const project = yield* projects
-            .getById(created.projectId)
-            .pipe(
-              Effect.mapError(unavailable),
-              Effect.flatMap(
-                Option.match({ onNone: () => Effect.fail(unavailable()), onSome: Effect.succeed }),
-              ),
-            );
+          const project = yield* projects.getById(created.projectId).pipe(
+            Effect.mapError(unavailable),
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.fail(unavailable()),
+                onSome: Effect.succeed,
+              }),
+            ),
+          );
           return {
             ...(yield* withSavedProjectSettingsAfterCreate)(project),
             ...(created.commitError === undefined ? {} : { commitError: created.commitError }),
@@ -1021,3 +1092,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
     { linkedCallers: "allowed" },
   ),
 });
+
+// One per server: the receiving half of every move here shares its lock and memory.
+export const layer = McpToolAccess.toLayer(
+  ProjectToolkit,
+  Effect.map(HandoffProjectProvisioning.make, handlersWith),
+);

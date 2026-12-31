@@ -44,7 +44,7 @@ describe("Antigravity process environment", () => {
     platform: "linux",
     geminiHome: "/t3/userdata/providers/antigravity/profile",
     acpDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp",
-    tokenPath: "/t3/userdata/providers/antigravity/profile/antigravity-acp/acp_token.json",
+    tokenPath: "/t3/userdata/providers/antigravity/profile/antigravity-acp/antigravity-oauth-token",
     browserCommand: "managed-browser-helper",
   };
 
@@ -813,5 +813,49 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         auth: { type: "oauth-personal" },
       });
     }),
+  );
+
+  it.effect(
+    "skips user config links and browser preflight when preparing an isolated passive probe profile",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(temporaryDirectory, "home");
+        const profileDirectory = path.join(temporaryDirectory, "probe-profile");
+        const userGemini = path.join(userHome, ".gemini");
+        yield* fs.makeDirectory(path.join(userGemini, "config", "skills", "review"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(path.join(userGemini, "AGENTS.md"), "global rule");
+        yield* fs.writeFileString(
+          path.join(userGemini, "config", "mcp_config.json"),
+          JSON.stringify({ mcpServers: { demo: { command: "echo" } } }),
+        );
+
+        let spawnCount = 0;
+        const noSpawnSpawner = ChildProcessSpawner.make(() => {
+          spawnCount += 1;
+          return Effect.die("Browser preflight must not spawn when skipped.");
+        });
+
+        const profile = yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          linkUserConfig: false,
+          skipBrowserPreflight: true,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawnSpawner));
+
+        expect(spawnCount).toBe(0);
+        expect(profile.tokenPath).toBe(
+          path.join(profileDirectory, "antigravity-acp", "antigravity-oauth-token"),
+        );
+        expect(yield* fs.exists(path.join(profileDirectory, "AGENTS.md"))).toBe(false);
+        expect(yield* fs.exists(path.join(profileDirectory, "config", "mcp_config.json"))).toBe(
+          false,
+        );
+        expect(yield* fs.exists(path.join(profileDirectory, "config", "skills"))).toBe(false);
+      }),
   );
 });

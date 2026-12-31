@@ -33,6 +33,7 @@ import * as Queue from "effect/Queue";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
@@ -74,6 +75,12 @@ import * as PeerMcpClient from "../PeerMcpClient.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 import * as HandoffImport from "./HandoffImport.ts";
 import * as ThreadHandoff from "./ThreadHandoff.ts";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { makeForge } from "../../project/HandoffProjectProvisioning.testkit.ts";
+import * as Duration from "effect/Duration";
+import * as HandoffProjectProvisioning from "../../project/HandoffProjectProvisioning.ts";
+import * as ProjectCloneTracker from "../../project/ProjectCloneTracker.ts";
+import * as ProjectService from "../../project/ProjectService.ts";
 
 // A thread on the laptop moves to the box: both are real orchestrators, the
 // box behind its real /mcp, OAuth and upload route, the laptop linked to it,
@@ -254,6 +261,8 @@ const serveBox = (
   captured: Ref.Ref<ReadonlyArray<CapturedTurn>>,
   projects: ReadonlyArray<Project> = [projectAt("project:box", boxRepo)],
   descriptor = box,
+  // How long the box waits on a clone before answering `cloning`.
+  cloneWait?: Duration.Input,
 ) =>
   Effect.gen(function* () {
     const core = yield* Layer.mergeAll(
@@ -300,13 +309,38 @@ const serveBox = (
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
+    // The box's own projects and clones, on real git with the real clone rules.
+    const support = yield* layerBoxSupport.pipe(
+      Layer.provide(layerCore),
+      Layer.provide(layerUploads),
+      Layer.provide(
+        ServerSecretStore.layer.pipe(
+          Layer.provide(ServerConfig.layerTest(process.cwd(), stateDir)),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+      Layer.provide(NodeCrypto.layer),
+      Layer.build,
+    );
+    // The served peer's own state folder, where its tools keep what a move left there.
+    const toolsState = yield* Deferred.make<string>();
     const tools = Layer.mergeAll(
       McpHttpServer.layerOrchestratorToolkit,
       McpHttpServer.layerProjectRegistration,
       McpHttpServer.layerAttachmentToolkit,
+      Layer.effectDiscard(
+        ServerConfig.ServerConfig.pipe(
+          Effect.flatMap((config) => Deferred.succeed(toolsState, config.stateDir)),
+        ),
+      ),
     ).pipe(
+      Layer.provide(
+        cloneWait === undefined
+          ? Layer.empty
+          : Layer.succeed(HandoffProjectProvisioning.CloneWait, cloneWait),
+      ),
       Layer.provide(HandoffImport.layer.pipe(Layer.provide(HandoffGit.layer))),
-      Layer.provide(layerBoxSupport),
+      Layer.provide(Layer.succeedContext(support)),
       Layer.provide(layerCore),
       Layer.provide(layerUploads),
       Layer.provide(NodeCrypto.layer),
@@ -317,6 +351,16 @@ const serveBox = (
     return {
       ...served,
       orchestrator: Context.get(core, Orchestrator.OrchestratorV2),
+      // Tools read the settings of the route that serves them, apart from the orchestrator's.
+      setProjectBase: (directory: string) =>
+        Effect.forEach(
+          [Context.get(core, ServerSettings.ServerSettingsService), served.settings],
+          (settings) => settings.updateSettings({ addProjectBaseDirectory: directory }),
+          { discard: true },
+        ),
+      projects: Context.get(support, ProjectService.ProjectService),
+      clones: Context.get(support, ProjectCloneTracker.ProjectCloneTracker),
+      stateDir: yield* Deferred.await(toolsState),
     };
   });
 
@@ -333,10 +377,32 @@ const makeLaptop = (
   afterSettleReadsTurns?: Effect.Effect<void>,
   // An import argument the box is too old to know.
   unknownImportArgument?: string,
+  // A tool the other machine answers as unknown, as an older version does.
+  unknownThere?: string,
 ) =>
   Effect.gen(function* () {
     const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
     const path = yield* Path.Path;
+    const peerCalls =
+      unknownThere === undefined
+        ? Layer.empty
+        : Layer.effect(
+            PeerMcpClient.PeerMcpClient,
+            Effect.gen(function* () {
+              const peers = yield* PeerMcpClient.PeerMcpClient;
+              return PeerMcpClient.PeerMcpClient.of({
+                call: (input) =>
+                  input.tool === unknownThere
+                    ? Effect.fail(
+                        new OrchestratorMcpFailure({
+                          code: "invalid_request",
+                          message: `Tool '${unknownThere}' not found`,
+                        }),
+                      )
+                    : peers.call(input),
+              });
+            }),
+          ).pipe(Layer.provide(Layer.succeedContext(linking)));
     const core = yield* layerOrchestration("laptop", laptopRepo, captured, holdTurn).pipe(
       Layer.provideMerge(
         ServerSecretStore.layer.pipe(
@@ -463,6 +529,7 @@ const makeLaptop = (
           getDescriptor: Effect.succeed(laptop),
         }),
       ),
+      Layer.provide(peerCalls),
       Layer.provide(Layer.succeedContext(linking)),
       Layer.provide(threadsHere),
       Layer.provide(Layer.succeedContext(core)),
@@ -490,6 +557,7 @@ const createThread = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
   laptopRepo: string,
   id = threadId,
+  runtimeMode: RuntimeMode = "full-access",
 ) =>
   laptopEnv.orchestrator.dispatch({
     type: "thread.create",
@@ -500,15 +568,19 @@ const createThread = (
     projectId: ProjectId.make("project:laptop"),
     title: "Flaky login test",
     modelSelection,
-    runtimeMode: "full-access",
+    runtimeMode,
     interactionMode: "default",
     branch: null,
     worktreePath: laptopRepo,
   });
 
-const seedThread = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>, laptopRepo: string) =>
+const seedThread = (
+  laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
+  laptopRepo: string,
+  runtimeMode: RuntimeMode = "full-access",
+) =>
   Effect.gen(function* () {
-    yield* createThread(laptopEnv, laptopRepo);
+    yield* createThread(laptopEnv, laptopRepo, threadId, runtimeMode);
     yield* laptopEnv.orchestrator.dispatch({
       type: "message.dispatch",
       createdBy: "user",
@@ -2275,6 +2347,700 @@ it.live("an agent's accepted move that then fails does not read as accepted", ()
       expect(
         woken.messages.find((message) => message.notification?.outcome === "failed")?.text,
       ).toContain(lastError);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+/** The laptop's thread's unpushed work on a branch, and edits it never committed. */
+const writeWork = (laptopRepo: string) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    yield* git(laptopRepo, ["checkout", "--quiet", "-b", "fix/login"]);
+    yield* fileSystem.writeFileString(
+      path.join(laptopRepo, "app.ts"),
+      "export const version = 2;\n",
+    );
+    yield* git(laptopRepo, ["commit", "--quiet", "-am", "unpushed fix"]);
+    yield* fileSystem.writeFileString(
+      path.join(laptopRepo, "app.ts"),
+      "export const version = 3;\n",
+    );
+  });
+
+const expectWorkArrived = (worktree: string) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    expect((yield* git(worktree, ["log", "-1", "--format=%s"])).trim()).toBe("unpushed fix");
+    expect(yield* fileSystem.readFileString(path.join(worktree, "app.ts"))).toBe(
+      "export const version = 3;\n",
+    );
+  });
+
+it.live(
+  "a thread in a restricted mode moves to a machine without its repository, which clones it only after the checkout packs",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const forge = yield* makeForge;
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+        yield* b.setProjectBase(forge.baseDirectory);
+        // What the box held when the laptop packed: nothing may be cloned for a move yet.
+        const clonedBeforePack = yield* Ref.make<boolean | undefined>(undefined);
+        const a = yield* makeLaptop(
+          forge.laptopRepo,
+          turns,
+          undefined,
+          undefined,
+          fileSystem.exists(forge.baseDirectory).pipe(
+            Effect.orElseSucceed(() => true),
+            Effect.flatMap((exists) => Ref.set(clonedBeforePack, exists)),
+          ),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedThread(a, forge.laptopRepo, "approval-required");
+        yield* writeWork(forge.laptopRepo);
+
+        const [option] = (yield* a.handoff.options(threadId)).options;
+        expect(option).toMatchObject({
+          projectId: null,
+          projectSelectionRequired: true,
+          canProvisionProject: true,
+        });
+        expect(option?.reason).toContain("No project there has this repository");
+        const preview = yield* a.handoff.previewProvision({
+          threadId,
+          environmentId: box.environmentId,
+        });
+        expect(preview).toEqual({
+          action: "clone",
+          projectId: null,
+          repository: forge.remoteUrl,
+          workspaceRoot: forge.destination,
+          repositoryRoot: forge.destination,
+        });
+        // Previewing made nothing there, not even the folder clones go in.
+        expect(yield* fileSystem.exists(forge.baseDirectory)).toBe(false);
+
+        const moved = yield* a.handoff.start({
+          threadId,
+          environmentId: box.environmentId,
+          provisionProject: {
+            action: preview.action === "existing" ? "clone" : preview.action,
+            repository: preview.repository,
+            workspaceRoot: preview.workspaceRoot,
+          },
+        });
+        expect(yield* Ref.get(clonedBeforePack)).toBe(false);
+        expect(moved.state).toBe("departed");
+        if (moved.state !== "departed") return;
+        const project = Option.getOrThrow(yield* b.projects.getByWorkspaceRoot(forge.destination));
+        const there = yield* idle(b.orchestrator, moved.threadId);
+        expect(there.thread.projectId).toBe(project.id);
+        expect(there.thread.runtimeMode).toBe("approval-required");
+        expect((yield* git(forge.destination, ["remote", "get-url", "origin"])).trim()).toBe(
+          forge.remoteUrl,
+        );
+        yield* expectWorkArrived(there.thread.worktreePath!);
+        expect(yield* b.clones.get(project.id)).toMatchObject({ phase: "done" });
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live(
+  "a move clones nothing unless its user accepted a preview, and never over a link below full access",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const forge = yield* makeForge;
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const limited = descriptorOf("environment-limited", "Limited");
+        const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+        const secondServer = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+        const c = yield* serveBox(
+          forge.root,
+          path.join(forge.root, "limited-state"),
+          turns,
+          [],
+          limited,
+        ).pipe(Effect.provideContext(secondServer));
+        for (const server of [b, c]) {
+          yield* server.setProjectBase(forge.baseDirectory);
+        }
+        const a = yield* makeLaptop(forge.laptopRepo, turns);
+        yield* linkTo(a.links, b, "full-access");
+        yield* linkTo(a.links, c, "approval-required");
+        yield* seedThread(a, forge.laptopRepo);
+        const accepted = {
+          action: "clone" as const,
+          repository: forge.remoteUrl,
+          workspaceRoot: forge.destination,
+        };
+
+        const { options } = yield* a.handoff.options(threadId);
+        expect(
+          options.find((option) => option.environmentId === limited.environmentId),
+        ).not.toHaveProperty("canProvisionProject");
+        const previewThere = yield* Effect.flip(
+          a.handoff.previewProvision({ threadId, environmentId: limited.environmentId }),
+        );
+        expect(previewThere.message).toContain("full access");
+        const startThere = yield* Effect.flip(
+          a.handoff.start({
+            threadId,
+            environmentId: limited.environmentId,
+            provisionProject: accepted,
+          }),
+        );
+        expect(startThere.message).toContain("full access");
+
+        // An older client names no repository to provision, so nothing is cloned.
+        const older = yield* Effect.flip(
+          a.handoff.start({ threadId, environmentId: box.environmentId }),
+        );
+        expect(older.reason).toBe("project_required");
+        // A preview of another repository is not this one's.
+        const stale = yield* Effect.flip(
+          a.handoff.start({
+            threadId,
+            environmentId: box.environmentId,
+            provisionProject: { ...accepted, repository: "git@forge.test:acme/other.git" },
+          }),
+        );
+        expect(stale.message).toContain("changed since");
+        expect(yield* fileSystem.exists(forge.baseDirectory)).toBe(false);
+        expect(
+          (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff,
+        ).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a destination too old to clone says so instead of failing the move later", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+      const a = yield* makeLaptop(
+        forge.laptopRepo,
+        turns,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "t3_project_clone_for_move",
+      );
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      const refused = yield* Effect.flip(
+        a.handoff.previewProvision({ threadId, environmentId: box.environmentId }),
+      );
+      expect(refused.message).toContain("Update T3 Code on the other machine");
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live(
+  "a move whose import reply was lost imports into the project it cloned, at its subfolder, and clones once",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const forge = yield* makeForge;
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+        yield* b.setProjectBase(forge.baseDirectory);
+        const dropped = yield* Ref.make(2);
+        const a = yield* makeLaptop(forge.laptopRepo, turns, undefined, dropped, undefined, [
+          projectAt("project:laptop", path.join(forge.laptopRepo, "packages", "app")),
+        ]);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedThread(a, forge.laptopRepo);
+        yield* writeWork(forge.laptopRepo);
+
+        const preview = yield* a.handoff.previewProvision({
+          threadId,
+          environmentId: box.environmentId,
+        });
+        const nested = path.join(forge.destination, "packages", "app");
+        expect(preview).toMatchObject({
+          action: "clone",
+          workspaceRoot: nested,
+          repositoryRoot: forge.destination,
+          subdirectory: "packages/app",
+        });
+        yield* Effect.flip(
+          a.handoff.start({
+            threadId,
+            environmentId: box.environmentId,
+            provisionProject: {
+              action: "clone",
+              repository: preview.repository,
+              workspaceRoot: preview.workspaceRoot,
+              subdirectory: "packages/app",
+            },
+          }),
+        );
+        const project = Option.getOrThrow(yield* b.projects.getByWorkspaceRoot(nested));
+        // The project there was kept before the import went out; the accepted clone is spent.
+        const waiting = (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff;
+        expect(waiting).toMatchObject({
+          state: "departing",
+          projectId: project.id,
+          confirmingImport: true,
+        });
+        expect(waiting).not.toHaveProperty("provisionProject");
+
+        yield* a.handoff.settle(threadId);
+        const moved = (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff;
+        expect(moved?.state).toBe("departed");
+        if (moved?.state !== "departed") return;
+        const there = yield* idle(b.orchestrator, moved.threadId);
+        expect(there.thread.projectId).toBe(project.id);
+        yield* expectWorkArrived(there.thread.worktreePath!);
+        expect((yield* b.projects.snapshot).projects).toHaveLength(1);
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live(
+  "cancelling a move while its repository clones there keeps the thread here and removes the clone",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const forge = yield* makeForge;
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+        yield* b.setProjectBase(forge.baseDirectory);
+        const a = yield* makeLaptop(forge.laptopRepo, turns);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedThread(a, forge.laptopRepo);
+
+        yield* fileSystem.writeFileString(forge.hold, "");
+        const moving = yield* a.handoff
+          .start({
+            threadId,
+            environmentId: box.environmentId,
+            provisionProject: {
+              action: "clone",
+              repository: forge.remoteUrl,
+              workspaceRoot: forge.destination,
+            },
+          })
+          .pipe(Effect.forkChild);
+        yield* b.clones.stream.pipe(
+          Stream.filter((clones) => clones.some((clone) => clone.phase === "running")),
+          Stream.runHead,
+        );
+        yield* a.handoff.cancel({ threadId });
+        expect(
+          (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff,
+        ).toBeUndefined();
+        yield* Fiber.await(moving);
+
+        // The box lets go of the clone no one else needs, and of everything it made for it.
+        yield* b.clones.stream.pipe(
+          Stream.filter((clones) => clones.length === 0),
+          Stream.runHead,
+        );
+        expect((yield* b.projects.snapshot).projects).toEqual([]);
+        expect(yield* fileSystem.exists(forge.baseDirectory)).toBe(false);
+      }),
+    ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a clone of the repository already in place there is adopted as it is", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      yield* git(forge.root, ["clone", "--quiet", forge.origin, forge.destination]);
+      yield* git(forge.destination, ["remote", "set-url", "origin", forge.remoteUrl]);
+      yield* fileSystem.writeFileString(path.join(forge.destination, "local.txt"), "mine\n");
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+      yield* b.setProjectBase(forge.baseDirectory);
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      yield* writeWork(forge.laptopRepo);
+
+      const preview = yield* a.handoff.previewProvision({
+        threadId,
+        environmentId: box.environmentId,
+      });
+      expect(preview).toMatchObject({ action: "adopt", workspaceRoot: forge.destination });
+      // The user accepted a clone, but the folder holds one now: the move asks again.
+      const drifted = yield* Effect.flip(
+        a.handoff.start({
+          threadId,
+          environmentId: box.environmentId,
+          provisionProject: {
+            action: "clone",
+            repository: forge.remoteUrl,
+            workspaceRoot: forge.destination,
+          },
+        }),
+      );
+      expect(drifted.message).toContain("Review the move again");
+      yield* a.handoff.cancel({ threadId });
+
+      const moved = yield* a.handoff.start({
+        threadId,
+        environmentId: box.environmentId,
+        provisionProject: {
+          action: "adopt",
+          repository: forge.remoteUrl,
+          workspaceRoot: forge.destination,
+        },
+      });
+      expect(moved.state).toBe("departed");
+      if (moved.state !== "departed") return;
+      const there = yield* idle(b.orchestrator, moved.threadId);
+      const project = Option.getOrThrow(yield* b.projects.getByWorkspaceRoot(forge.destination));
+      expect(there.thread.projectId).toBe(project.id);
+      expect(yield* fileSystem.readFileString(path.join(forge.destination, "local.txt"))).toBe(
+        "mine\n",
+      );
+      expect(yield* b.clones.get(project.id)).toBeNull();
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a project there at the thread's own folder of the repository wins over its siblings", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      for (const repo of [laptopRepo, boxRepo]) {
+        yield* fileSystem.makeDirectory(path.join(repo, "packages", "app"), { recursive: true });
+      }
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns, [
+        projectAt("project:box", boxRepo),
+        projectAt("project:box-app", path.join(boxRepo, "packages", "app")),
+      ]);
+      const a = yield* makeLaptop(laptopRepo, turns, undefined, undefined, undefined, [
+        projectAt("project:laptop", path.join(laptopRepo, "packages", "app")),
+      ]);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+      expect((yield* a.handoff.options(threadId)).options).toEqual([
+        {
+          environmentId: box.environmentId,
+          label: "Box",
+          projectId: "project:box-app",
+          reason: null,
+        },
+      ]);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a fork moves to a machine without it by cloning the remote its work builds on", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      // The laptop's fork: `upstream` is the original, `origin` holds a commit the original lacks.
+      const forkUrl = "git@forge.test:me/handoff-app.git";
+      const fork = path.join(forge.root, "forge", "me", "handoff-app.git");
+      yield* git(forge.root, ["clone", "--quiet", "--bare", forge.origin, fork]);
+      yield* git(forge.laptopRepo, ["remote", "rename", "origin", "upstream"]);
+      yield* git(forge.laptopRepo, ["remote", "add", "origin", forkUrl]);
+      yield* fileSystem.writeFileString(path.join(forge.laptopRepo, "fork.ts"), "export {};\n");
+      yield* git(forge.laptopRepo, ["add", "fork.ts"]);
+      yield* git(forge.laptopRepo, ["commit", "--quiet", "-m", "only on the fork"]);
+      yield* git(forge.laptopRepo, ["push", "--quiet", "-u", "origin", "main"]);
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+      yield* b.setProjectBase(forge.baseDirectory);
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      yield* writeWork(forge.laptopRepo);
+
+      const preview = yield* a.handoff.previewProvision({
+        threadId,
+        environmentId: box.environmentId,
+      });
+      expect(preview).toMatchObject({ action: "clone", repository: forkUrl });
+      const moved = yield* a.handoff.start({
+        threadId,
+        environmentId: box.environmentId,
+        provisionProject: {
+          action: "clone",
+          repository: preview.repository,
+          workspaceRoot: preview.workspaceRoot,
+        },
+      });
+      expect(moved.state).toBe("departed");
+      if (moved.state !== "departed") return;
+      const there = yield* idle(b.orchestrator, moved.threadId);
+      yield* expectWorkArrived(there.thread.worktreePath!);
+      expect(yield* fileSystem.exists(path.join(there.thread.worktreePath!, "fork.ts"))).toBe(true);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a clone that fails there fails the move at once, without cloning again", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+      yield* b.setProjectBase(forge.baseDirectory);
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      const preview = yield* a.handoff.previewProvision({
+        threadId,
+        environmentId: box.environmentId,
+      });
+      const attempts = yield* Ref.make<ReadonlySet<ProjectId>>(new Set());
+      yield* b.clones.stream.pipe(
+        Stream.runForEach((clones) =>
+          Ref.update(attempts, (seen) => new Set([...seen, ...clones.map((c) => c.projectId)])),
+        ),
+        Effect.forkScoped,
+      );
+      // The repository is gone from the forge: git fails for good.
+      yield* fileSystem.remove(forge.origin, { recursive: true });
+      const failed = yield* Effect.flip(
+        a.handoff.start({
+          threadId,
+          environmentId: box.environmentId,
+          provisionProject: {
+            action: "clone",
+            repository: preview.repository,
+            workspaceRoot: preview.workspaceRoot,
+          },
+        }),
+      );
+      expect(failed.message).toContain("could not be cloned here");
+      expect((yield* Ref.get(attempts)).size).toBe(1);
+      expect((yield* b.projects.snapshot).projects).toEqual([]);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a move notices its repository's remote changed since the preview", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+      yield* b.setProjectBase(forge.baseDirectory);
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      const preview = yield* a.handoff.previewProvision({
+        threadId,
+        environmentId: box.environmentId,
+      });
+      yield* git(forge.laptopRepo, [
+        "remote",
+        "set-url",
+        "origin",
+        "git@forge.test:acme/renamed-app.git",
+      ]);
+      const drifted = yield* Effect.flip(
+        a.handoff.start({
+          threadId,
+          environmentId: box.environmentId,
+          provisionProject: {
+            action: "clone",
+            repository: preview.repository,
+            workspaceRoot: preview.workspaceRoot,
+          },
+        }),
+      );
+      expect(drifted.message).toContain("changed since");
+      expect(yield* fileSystem.exists(forge.baseDirectory)).toBe(false);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a fork's work moves by the exact remote it was built on, port and all", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      // Two remotes of the same repository that differ only by port: the bundle builds on origin.
+      const originUrl = "ssh://git@forge.test:1443/acme/handoff-app.git";
+      yield* git(forge.laptopRepo, ["remote", "set-url", "origin", originUrl]);
+      yield* git(forge.laptopRepo, [
+        "remote",
+        "add",
+        "upstream",
+        "ssh://git@forge.test:8443/acme/handoff-app.git",
+      ]);
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
+      yield* b.setProjectBase(forge.baseDirectory);
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      const preview = yield* a.handoff.previewProvision({
+        threadId,
+        environmentId: box.environmentId,
+      });
+      expect(preview).toMatchObject({ action: "clone", repository: originUrl });
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a move that fails while its repository clones there lets go of that clone", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(
+        forge.root,
+        path.join(forge.root, "box-state"),
+        turns,
+        [],
+        box,
+        Duration.millis(200),
+      );
+      yield* b.setProjectBase(forge.baseDirectory);
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      yield* fileSystem.writeFileString(forge.hold, "");
+      const moving = yield* a.handoff
+        .start({
+          threadId,
+          environmentId: box.environmentId,
+          provisionProject: {
+            action: "clone",
+            repository: forge.remoteUrl,
+            workspaceRoot: forge.destination,
+          },
+        })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* b.clones.stream.pipe(
+        Stream.filter((clones) => clones.some((clone) => clone.phase === "running")),
+        Stream.runHead,
+      );
+      // New projects there go elsewhere now: the move, asking after its clone, fails.
+      yield* b.setProjectBase(path.join(forge.root, "elsewhere"));
+      expect((yield* Fiber.join(moving)).message).toContain("Review the move again");
+
+      // The box lets go of the clone no one needs now, and of everything it made for it.
+      yield* b.clones.stream.pipe(
+        Stream.filter((clones) => clones.length === 0),
+        Stream.runHead,
+      );
+      expect((yield* b.projects.snapshot).projects).toEqual([]);
+      expect(yield* fileSystem.exists(forge.baseDirectory)).toBe(false);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a project a restart left without its clone there is no project to move into", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      // A move's clone there was cut short: its project at the empty folder, its record, and
+      // git's half-written staging folder beside the folder.
+      yield* fileSystem.makeDirectory(forge.destination, { recursive: true });
+      const staging = path.join(forge.baseDirectory, ".t3-clone-cutshort");
+      const partial = path.join(staging, "handoff-app");
+      yield* fileSystem.makeDirectory(partial, { recursive: true });
+      yield* git(partial, ["init", "--quiet"]);
+      yield* git(partial, ["remote", "add", "origin", forge.remoteUrl]);
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, [
+        projectAt("project-cut-short", forge.destination),
+      ]);
+      yield* b.setProjectBase(forge.baseDirectory);
+      yield* fileSystem.makeDirectory(path.join(b.stateDir, "handoff-clones"), {
+        recursive: true,
+      });
+      yield* fileSystem.writeFileString(
+        path.join(b.stateDir, "handoff-clones", "project-cut-short.json"),
+        JSON.stringify({
+          projectId: "project-cut-short",
+          handoffId: "earlier",
+          remoteUrl: forge.remoteUrl,
+          repositoryRoot: forge.destination,
+          workspaceRoot: forge.destination,
+          stagingPath: staging,
+        }),
+      );
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      expect((yield* a.handoff.options(threadId)).options).toEqual([
+        expect.objectContaining({ projectId: null, canProvisionProject: true }),
+      ]);
+      expect(
+        yield* a.handoff.previewProvision({ threadId, environmentId: box.environmentId }),
+      ).toMatchObject({ action: "clone", projectId: null, workspaceRoot: forge.destination });
+      // Previewing changes nothing: the staging folder waits for the move that clones.
+      expect(yield* fileSystem.exists(partial)).toBe(true);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("a project there on another port of the repository's host is not the thread's", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const forge = yield* makeForge;
+      yield* git(forge.laptopRepo, [
+        "remote",
+        "set-url",
+        "origin",
+        "ssh://git@forge.test:1443/acme/handoff-app.git",
+      ]);
+      const other = path.join(forge.root, "box-8443", "handoff-app");
+      yield* git(forge.root, ["clone", "--quiet", forge.origin, other]);
+      yield* git(other, [
+        "remote",
+        "set-url",
+        "origin",
+        "ssh://git@forge.test:8443/acme/handoff-app.git",
+      ]);
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, [
+        projectAt("project:8443", other),
+      ]);
+      yield* b.setProjectBase(forge.baseDirectory);
+      const a = yield* makeLaptop(forge.laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, forge.laptopRepo);
+      expect((yield* a.handoff.options(threadId)).options).toEqual([
+        expect.objectContaining({ projectId: null, canProvisionProject: true }),
+      ]);
+      expect(
+        yield* a.handoff.previewProvision({ threadId, environmentId: box.environmentId }),
+      ).toMatchObject({ action: "clone", projectId: null, workspaceRoot: forge.destination });
     }),
   ).pipe(Effect.provide(layerTestHost)),
 );

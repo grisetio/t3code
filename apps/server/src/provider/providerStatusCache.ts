@@ -73,7 +73,10 @@ export const hydrateCachedProvider = (input: {
     !input.fallbackProvider.enabled ||
     input.cachedProvider.enabled !== input.fallbackProvider.enabled ||
     input.cachedProvider.auth.subscriptionSharing !==
-      input.fallbackProvider.auth.subscriptionSharing
+      input.fallbackProvider.auth.subscriptionSharing ||
+    (input.fallbackProvider.auth.type !== undefined &&
+      input.cachedProvider.auth.type !== undefined &&
+      input.fallbackProvider.auth.type !== input.cachedProvider.auth.type)
   ) {
     return input.fallbackProvider;
   }

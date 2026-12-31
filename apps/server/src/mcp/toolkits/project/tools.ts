@@ -22,6 +22,8 @@ import {
   OrchestratorMcpModelSelection,
   OrchestratorMcpThreadImportInput,
   OrchestratorMcpThreadImportResult,
+  OrchestratorMcpProjectCloneForMoveInput,
+  OrchestratorMcpProjectCloneForMoveResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import {
   PROJECT_TRACKED_FOLDERS_MAX,
@@ -58,6 +60,7 @@ import * as SourceControlRepositoryService from "../../../sourceControl/SourceCo
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as LaunchNotices from "../../LaunchNotices.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as Path from "effect/Path";
 
 const shared = {
   success: Project,
@@ -104,6 +107,14 @@ const ProjectListTool = Tool.make("t3_project_list", {
     projects: Schema.Array(ProjectListRow),
     nextCursor: Schema.NullOr(NonNegativeInt),
   }),
+  // A linked caller's list leaves out projects whose move's clone never landed, read on disk.
+  dependencies: [
+    ...shared.dependencies,
+    GitVcsDriver.GitVcsDriver,
+    FileSystem.FileSystem,
+    Path.Path,
+    ServerConfig.ServerConfig,
+  ],
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
@@ -290,6 +301,7 @@ const ThreadImportTool = Tool.make("t3_thread_import", {
     ManagedProjectFolders.ManagedProjectFolders,
     GitVcsDriver.GitVcsDriver,
     FileSystem.FileSystem,
+    ProjectCloneTracker.ProjectCloneTracker,
   ],
 })
   .annotate(Tool.Destructive, true)
@@ -297,9 +309,31 @@ const ThreadImportTool = Tool.make("t3_thread_import", {
   // A linked environment's handoff calls this; nothing else is offered it.
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
 
+const ProjectCloneForMoveTool = Tool.make("t3_project_clone_for_move", {
+  ...shared,
+  description:
+    "For a thread moving here from a linked environment: find its repository's project, or adopt or clone it per this environment's settings. `preview` changes nothing; `ensure` answers `cloning` while the clone runs, so call it again.",
+  parameters: OrchestratorMcpProjectCloneForMoveInput,
+  success: OrchestratorMcpProjectCloneForMoveResult,
+  dependencies: [
+    ...shared.dependencies,
+    ProjectCloneTracker.ProjectCloneTracker,
+    SourceControlRepositoryService.SourceControlRepositoryService,
+    GitVcsDriver.GitVcsDriver,
+    FileSystem.FileSystem,
+    Path.Path,
+    ServerConfig.ServerConfig,
+  ],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true)
+  // Only a move from a linked environment asks for this.
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
+
 export const ProjectToolkit = Toolkit.make(
   ThreadLaunchTool,
   ThreadImportTool,
+  ProjectCloneForMoveTool,
   ProjectListTool,
   ProjectReadTool,
   ProjectCreateTool,

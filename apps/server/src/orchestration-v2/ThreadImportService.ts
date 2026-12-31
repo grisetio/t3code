@@ -26,6 +26,7 @@ import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -94,6 +95,11 @@ export class ThreadImportService extends Context.Service<
         readonly runtimeMode: RuntimeMode;
         readonly interactionMode: ProviderInteractionMode;
         readonly linkOrigin: OrchestrationV2LinkOrigin | undefined;
+        /**
+         * Refuses the import, only when it would create the thread, such as for a project
+         * still being cloned; a retry of a landed import is answered regardless.
+         */
+        readonly admit?: Effect.Effect<void, OrchestratorMcpFailure>;
         /** Prepares the thread's checkout, only when this import creates the thread. */
         readonly workspace?: (
           threadId: ThreadId,
@@ -172,6 +178,7 @@ const make = Effect.gen(function* () {
     let landed = existing;
     let workspace: ImportedWorkspace | undefined;
     if (existing === null) {
+      if (input.admit !== undefined) yield* input.admit;
       workspace =
         input.workspace === undefined
           ? undefined
@@ -221,22 +228,33 @@ const make = Effect.gen(function* () {
         lastVisitedAt: null,
         deletedAt: null,
       };
-      landed = yield* sink
-        .write({
-          events: [
-            {
-              id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:created`),
-              type: "thread.created",
-              threadId,
-              providerInstanceId: input.modelSelection.instanceId,
-              occurredAt: now,
-              payload: thread,
-            },
-            ...historyEvents(threadId, input.messages),
-          ],
-        })
+      const outcome = yield* sink
+        .withProviderBatch(
+          Effect.gen(function* () {
+            // Preparing the checkout takes a while: the project may be gone or cloning again by now.
+            if (input.admit !== undefined) {
+              const admitted = yield* Effect.result(input.admit);
+              if (Result.isFailure(admitted)) {
+                return { _tag: "refused", failure: admitted.failure } as const;
+              }
+            }
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:created`),
+                  type: "thread.created",
+                  threadId,
+                  providerInstanceId: input.modelSelection.instanceId,
+                  occurredAt: now,
+                  payload: thread,
+                },
+                ...historyEvents(threadId, input.messages),
+              ],
+            });
+            return { _tag: "written" } as const;
+          }),
+        )
         .pipe(
-          Effect.as(null),
           // A concurrent retry may have written the same events first.
           Effect.catchCause((cause) =>
             threads.getThreadShell(threadId).pipe(
@@ -245,10 +263,14 @@ const make = Effect.gen(function* () {
                 (raced): raced is NonNullable<typeof raced> => raced !== null,
                 () => Effect.failCause(cause),
               ),
+              Effect.map((raced) => ({ _tag: "raced", landed: raced }) as const),
             ),
           ),
           // The checkout was made for a thread that now does not exist.
           Effect.tapError(() => workspace?.undo ?? Effect.void),
+          Effect.tap(({ _tag }) =>
+            _tag === "refused" ? (workspace?.undo ?? Effect.void) : Effect.void,
+          ),
           // An interrupt can land after the write committed; the thread then owns the checkout.
           Effect.onInterrupt(() =>
             threads.getThreadShell(threadId).pipe(
@@ -263,6 +285,8 @@ const make = Effect.gen(function* () {
           ),
           Effect.mapError((cause) => new ThreadImportWriteError({ threadId, cause })),
         );
+      if (outcome._tag === "refused") return yield* outcome.failure;
+      landed = outcome._tag === "raced" ? outcome.landed : null;
     }
     // A retry, or the loser of a race, continues the thread only as the import that made it.
     if (landed !== null) {
