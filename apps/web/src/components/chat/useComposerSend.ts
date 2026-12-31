@@ -599,7 +599,9 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       return;
     }
-    if (needsLoadBalancing) {
+    // An annotation or a detached dictation reaches this without waiting for a clone. It stays on
+    // the draft's machine, which has the project.
+    if (needsLoadBalancing && !loadBalancing.choice?.needsClone) {
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       toastManager.add({
         type: "warning",

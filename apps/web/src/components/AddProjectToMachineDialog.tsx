@@ -3,9 +3,6 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useParams } from "@tanstack/react-router";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
-  getAddProjectInitialQuery,
-  getCloneDestinationPath,
-  getCloneDirectoryPath,
   projectPathWhitespaceMessage,
   projectSubdirectory,
 } from "@t3tools/client-runtime/operations/projects";
@@ -19,7 +16,6 @@ import {
   type CloneProtocol,
   cloneUrlForProtocol,
   cloneUrlProtocol,
-  withoutRemoteUrlCredentials,
 } from "@t3tools/shared/cloneUrl";
 import { ArrowRightIcon } from "lucide-react";
 import { useId, useState } from "react";
@@ -34,7 +30,9 @@ import {
   COPIED_FILES_MAX_COUNT,
   COPYABLE_FILE_MAX_BYTES,
   addProjectToMachine,
+  defaultCloneDestination,
   isDefaultCopiedFile,
+  projectCloneUrl,
 } from "../lib/addProjectToMachine";
 import { formatBytes } from "../lib/formatBytes";
 import { seedDraftModelSelection } from "../lib/seedDraftModelSelection";
@@ -127,12 +125,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
     )[0] ?? null;
   const target = targets.find((t) => t.environmentId === targetId) ?? defaultTarget;
   const source = environments.find((env) => env.environmentId === request.projectRef.environmentId);
-  // An environment on an older version reports the remote URL as configured, login included.
-  const sourceUrl = withoutRemoteUrlCredentials(
-    project?.repositoryIdentity?.origin?.remoteUrl ??
-      project?.repositoryIdentity?.locator.remoteUrl ??
-      "",
-  );
+  const sourceUrl = projectCloneUrl(project);
   const [protocol, setProtocol] = useState<CloneProtocol | null>(() => cloneUrlProtocol(sourceUrl));
   const sshUrl = cloneUrlForProtocol(sourceUrl, "ssh");
   const httpsUrl = cloneUrlForProtocol(sourceUrl, "https");
@@ -140,13 +133,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
     (protocol === "ssh" ? sshUrl : protocol === "https" ? httpsUrl : null) ?? sourceUrl;
 
   const targetEnvironment = environments.find((env) => env.environmentId === target?.environmentId);
-  const defaultPath = getCloneDestinationPath(
-    getAddProjectInitialQuery(targetEnvironment?.serverConfig?.settings.addProjectBaseDirectory),
-    getCloneDirectoryPath(
-      sourceUrl,
-      targetEnvironment?.serverConfig?.settings.ghqCloneLayout === true,
-    ),
-  );
+  const defaultPath = defaultCloneDestination(sourceUrl, targetEnvironment?.serverConfig?.settings);
   const [pathOverride, setPathOverride] = useState<string | null>(null);
   const destinationPath = pathOverride ?? defaultPath;
 
