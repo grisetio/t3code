@@ -45,6 +45,7 @@ import { useEnvironmentScope } from "../../state/session";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { useConnectionDiagnosis } from "../connection/ConnectionDiagnosisDetails";
 import { useReasonAlert } from "./components/ProblemRow";
+import { EnvironmentTagsSection, HostCapabilitiesSection } from "./EnvironmentTagsSection";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
@@ -327,6 +328,10 @@ function Environment({ presentation }: { readonly presentation: EnvironmentPrese
           }
           onAdd={() => navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })}
         />
+        {connected && serverConfig?.environment.capabilities.environmentTags === true ? (
+          <EnvironmentTagsSection environmentId={environmentId} config={serverConfig} />
+        ) : null}
+        {connected && serverConfig ? <HostCapabilitiesSection config={serverConfig} /> : null}
         {connected && (offersLinks || update.version !== null) ? (
           <SettingsSection separated>
             {offersLinks ? (

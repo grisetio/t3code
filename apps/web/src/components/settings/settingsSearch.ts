@@ -1694,6 +1694,13 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("devices browsers sessions access revoke last connected everywhere")],
   },
   {
+    id: "environment-tags",
+    title: msg("Environment tags"),
+    to: "/settings/access",
+    targetId: "connections-environment",
+    searchTerms: [msg("machine labels tags host capabilities agent selection")],
+  },
+  {
     id: "environment-icon",
     title: msg("Environment icon"),
     to: "/settings/access",

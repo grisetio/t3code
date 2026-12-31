@@ -103,7 +103,6 @@ describe("EnvironmentsMap", () => {
         found={null}
         onSelect={() => {}}
         onLinkFrom={() => {}}
-        onLinkBack={() => {}}
         onToggleStack={() => {}}
         renderSavedEnvironment={() => null}
         renderConnectMachine={() => null}

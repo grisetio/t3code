@@ -21,7 +21,7 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthAccessWriteScope } from "@t3tools/contracts/auth";
+import { AuthAccessWriteScope, type AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -38,6 +38,8 @@ import { linkDraftAtom } from "../../state/linkDraft.ts";
 import {
   mintPairingCodeOn,
   peerLinkEnvironment,
+  linkBackFromTarget,
+  useLinkBackOffers,
   useLinkableMachines,
 } from "../../state/peerLinks.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
@@ -49,8 +51,9 @@ import {
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { MenuOverlay } from "../../ui/MenuButton.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
-import { dismissKeyboard } from "../../ui/uikit.ts";
-import { accessLabel, LINK_ACCESS_CHOICES } from "../thread/LinkRequestCard.tsx";
+import { linkBackOutcomeText } from "./linkBack.ts";
+import { alert, dismissKeyboard } from "../../ui/uikit.ts";
+import { accessLabel, LINK_ACCESS_CHOICES, LinkBackChoice } from "../thread/LinkRequestCard.tsx";
 import { FieldRow, SettingsPage, ValueRow } from "./controls.tsx";
 import { reconnectEnvironment } from "./environmentActions.ts";
 
@@ -85,6 +88,11 @@ export function LinkEnvironmentScreen() {
   const target = linkFormTarget(machines, draft);
   const { machine, needsAddress, selected } = target;
   const targetId = machine?.environmentId ?? null;
+  const back = useLinkBackOffers(environmentId, targetId === null ? [] : [targetId], !needsAddress);
+  const offer = back.offerFor(targetId);
+  const [backTarget, setBackTarget] = useState<EnvironmentId | null>(null);
+  const [backAccess, setBackAccess] = useState<AuthMcpClientAccess>("approval-required");
+  const linkBack = targetId !== null && backTarget === targetId && offer.kind === "offered";
   const prepared = useAtomValue(
     targetId === null
       ? NO_PREPARED_CONNECTION
@@ -116,11 +124,16 @@ export function LinkEnvironmentScreen() {
       ? { ...linkPairingNotice(pairing, machine, m), disabled: machine.saved?.enabled === false }
       : null;
   const ready =
+    (!linkBack || back.mintable.has(backAccess)) &&
     canLink &&
     selected !== null &&
     (!needsAddress || draft.address.trim() !== "") &&
     (canMint || hasCode);
   const update = (patch: Partial<typeof draft>) => {
+    if (patch.choice !== undefined && patch.choice !== selected) {
+      setBackTarget(null);
+      setBackAccess("approval-required");
+    }
     setDraft({ ...draft, ...patch });
     setError(null);
   };
@@ -144,7 +157,21 @@ export function LinkEnvironmentScreen() {
       // The failure cause holds the request, and with it the code; keep it out of the console.
       { reportFailure: false, reportDefect: false },
     );
-    if (result._tag === "Success") return null;
+    if (result._tag === "Success") {
+      // A failure in the other direction must not invite a second forward grant.
+      if (linkBack && back.source && result.value.environmentId === targetId) {
+        const outcome = await linkBackFromTarget({
+          source: back.source,
+          targetId,
+          access: backAccess,
+        });
+        if (outcome.kind === "failed") {
+          const names = { source: sourceLabel, target: result.value.label };
+          alert(result.value.label, linkBackOutcomeText(outcome, names, mNow));
+        }
+      }
+      return null;
+    }
     return isAtomCommandInterrupted(result)
       ? mNow(msg("The connection dropped before this finished."))
       : linkFailureMessage(squashAtomCommandFailure(result), mNow);
@@ -333,6 +360,18 @@ export function LinkEnvironmentScreen() {
             }
           />
         </GroupedSection>
+        {machine !== null && offer.kind !== "hidden" ? (
+          <LinkBackChoice
+            offer={offer}
+            names={{ source: sourceLabel, target: machine.label }}
+            enabled={linkBack}
+            access={backAccess}
+            mintable={back.mintable}
+            disabled={busy}
+            onToggle={(enabled) => setBackTarget(enabled ? targetId : null)}
+            onAccess={setBackAccess}
+          />
+        ) : null}
       </SettingsPage>
     </View>
   );

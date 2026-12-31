@@ -20,7 +20,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthAccessWriteScope } from "@t3tools/contracts/auth";
+import { AuthAccessWriteScope, type AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -37,7 +37,14 @@ import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListInputRow } from "../../components/ui/ListInputRow";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { linkDraftAtom } from "../../state/linkDraft";
-import { peerLinkEnvironment, useLinkableMachines } from "../../state/peerLinks";
+import { linkBackOutcomeText } from "../connection/linkBack";
+import * as Dialog from "../../components/ui/Dialog";
+import {
+  peerLinkEnvironment,
+  useLinkableMachines,
+  linkBackFromTarget,
+  useLinkBackOffers,
+} from "../../state/peerLinks";
 import { mintPairingCodeOn } from "../../state/peerPairingCode";
 import { environmentPresentations } from "../../state/presentation";
 import {
@@ -47,7 +54,7 @@ import {
 } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useRetryEnvironment } from "../connection/useRetryEnvironment";
-import { accessLabel, LINK_ACCESS_CHOICES } from "../threads/LinkRequestCard";
+import { accessLabel, LINK_ACCESS_CHOICES, LinkBackChoice } from "../threads/LinkRequestCard";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsSelectRow } from "./components/SettingsSelectRow";
@@ -88,6 +95,11 @@ export function SettingsLinkEnvironmentRouteScreen({
   const target = linkFormTarget(machines, draft);
   const { machine, needsAddress, selected } = target;
   const targetId = machine?.environmentId ?? null;
+  const back = useLinkBackOffers(environmentId, targetId === null ? [] : [targetId], !needsAddress);
+  const offer = back.offerFor(targetId);
+  const [backTarget, setBackTarget] = useState<EnvironmentId | null>(null);
+  const [backAccess, setBackAccess] = useState<AuthMcpClientAccess>("approval-required");
+  const linkBack = targetId !== null && backTarget === targetId && offer.kind === "offered";
   const prepared = usePreparedConnection(targetId);
   const mayMint = useEnvironmentScope(targetId, AuthAccessWriteScope);
   const mintDenied = useEnvironmentScopeDenied(targetId, AuthAccessWriteScope);
@@ -113,11 +125,16 @@ export function SettingsLinkEnvironmentRouteScreen({
       ? { ...linkPairingNotice(pairing, machine, m), disabled: machine.saved?.enabled === false }
       : null;
   const ready =
+    (!linkBack || back.mintable.has(backAccess)) &&
     canLink &&
     selected !== null &&
     (!needsAddress || draft.address.trim() !== "") &&
     (canMint || pairingCode.trim() !== "");
   const update = (patch: Partial<typeof draft>) => {
+    if (patch.choice !== undefined && patch.choice !== selected) {
+      setBackTarget(null);
+      setBackAccess("approval-required");
+    }
     setDraft({ ...draft, ...patch });
     setError(null);
   };
@@ -150,7 +167,21 @@ export function SettingsLinkEnvironmentRouteScreen({
     const input = linkFormInput(target, draft, code);
     if (input === null) return gt`Enter an address and a pairing code.`;
     const result = await link({ environmentId, input });
-    if (result._tag === "Success") return null;
+    if (result._tag === "Success") {
+      // A failure in the other direction must not invite a second forward grant.
+      if (linkBack && back.source && result.value.environmentId === targetId) {
+        const outcome = await linkBackFromTarget({
+          source: back.source,
+          targetId,
+          access: backAccess,
+        });
+        if (outcome.kind === "failed") {
+          const names = { source: sourceLabel, target: result.value.label };
+          Dialog.alert(result.value.label, linkBackOutcomeText(outcome, names, m));
+        }
+      }
+      return null;
+    }
     return isAtomCommandInterrupted(result)
       ? gt`The connection dropped before this finished.`
       : linkFailureMessage(squashAtomCommandFailure(result), m);
@@ -299,6 +330,18 @@ export function SettingsLinkEnvironmentRouteScreen({
             }}
           />
         </SettingsSection>
+        {machine !== null && offer.kind !== "hidden" ? (
+          <LinkBackChoice
+            offer={offer}
+            names={{ source: sourceLabel, target: machine.label }}
+            enabled={linkBack}
+            access={backAccess}
+            mintable={back.mintable}
+            disabled={busy}
+            onEnabledChange={(enabled) => setBackTarget(enabled ? targetId : null)}
+            onAccessChange={setBackAccess}
+          />
+        ) : null}
       </ScreenScrollView>
     </SettingsScreen>
   );

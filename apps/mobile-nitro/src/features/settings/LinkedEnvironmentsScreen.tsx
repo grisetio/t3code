@@ -1,17 +1,22 @@
+import { linkBackBlockLabel, linkBatchBlockLabel } from "@t3tools/client-runtime/link-batch";
+import * as Atom from "effect/reactivity/Atom";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type LinkDraft,
   peerLinkStatusText,
   renewLinkDraft,
 } from "@t3tools/client-runtime/link-form";
-import { linkedEnvironmentsUnavailable } from "@t3tools/client-runtime/link-request";
+import {
+  linkedEnvironmentsUnavailable,
+  offersLinkedEnvironments,
+} from "@t3tools/client-runtime/link-request";
 import { peerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import {
   atomCommandFailureMessage,
   isAtomCommandInterrupted,
   runAtomCommand,
 } from "@t3tools/client-runtime/state/runtime";
-import { AuthAccessReadScope } from "@t3tools/contracts/auth";
+import { AuthAccessReadScope, type AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import * as DateTime from "effect/DateTime";
@@ -30,15 +35,28 @@ import type { SettingsRoutes } from "../../routes.ts";
 import { relayEnvironmentDiscovery } from "../../state/cloud.ts";
 import { environmentCatalog, environmentPresentations } from "../../state/environments.ts";
 import { linkDraftAtom } from "../../state/linkDraft.ts";
-import { peerLinkEnvironment } from "../../state/peerLinks.ts";
+import {
+  peerLinkEnvironment,
+  linkBackFromTarget,
+  LINK_BACK_ACCESSES,
+  useLinkBackOffers,
+} from "../../state/peerLinks.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
+import {
+  serverEnvironment,
+  useEnvironmentScope,
+  useWritableEnvironments,
+  useMintableLinkAccess,
+} from "../../state/server.ts";
+import { Button } from "../../ui/Button.tsx";
+import { hostCapabilityLabels, platformLabel } from "./hostCapabilities.ts";
+import { linkBackOutcomeText, serverLinkBackAvailable, serverLinkBackOutcome } from "./linkBack.ts";
 import { GroupedRow } from "../../ui/Grouped.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { rem, useTextRoles } from "../../ui/typography.ts";
 import { alert, confirm, showAlert } from "../../ui/uikit.ts";
-import { accessLabel } from "../thread/LinkRequestCard.tsx";
-import { Note, SettingsPage } from "./controls.tsx";
+import { accessLabel, LINK_ACCESS_CHOICES } from "../thread/LinkRequestCard.tsx";
+import { ActionRow, ChoiceRow, Note, SettingsPage, TextBlock } from "./controls.tsx";
 import { ProblemRow } from "./ProblemRow.tsx";
 
 interface SectionProps {
@@ -84,6 +102,12 @@ function LinkedEnvironments({ environmentId, environmentLabel }: SectionProps) {
   const size = useTextRoles();
   const m = useMessages();
   const navigation = useNavigation<StackNavigationProp<SettingsRoutes>>();
+  const sourceSupports = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities.peerReciprocalLink === true,
+  );
+  const mintable = useMintableLinkAccess(environmentId);
+  const mayLinkBack = LINK_BACK_ACCESSES.some((level) => mintable.has(level));
   const listAtom = peerLinkEnvironment.list({ environmentId, input: {} });
   const result = useAtomValue(listAtom);
   const links = AsyncResult.getOrElse(result, () => null)?.links ?? null;
@@ -189,6 +213,10 @@ function LinkedEnvironments({ environmentId, environmentLabel }: SectionProps) {
       <LinkRow
         key={link.environmentId}
         link={link}
+        environmentId={environmentId}
+        environmentLabel={environmentLabel}
+        sourceSupports={sourceSupports}
+        mayLinkBack={mayLinkBack}
         now={now}
         disabled={forgetting.has(link.environmentId)}
         onOpen={open}
@@ -217,29 +245,90 @@ function LinkedEnvironments({ environmentId, environmentLabel }: SectionProps) {
   );
 }
 
-function LinkRow(props: {
-  readonly link: PeerLinkSummary;
-  readonly now: DateTime.Utc;
-  readonly disabled: boolean;
-  readonly onOpen: (link: PeerLinkSummary, status: string) => Promise<void>;
-}) {
+function LinkRow(
+  props: SectionProps & {
+    readonly sourceSupports: boolean;
+    readonly mayLinkBack: boolean;
+    readonly link: PeerLinkSummary;
+    readonly now: DateTime.Utc;
+    readonly disabled: boolean;
+    readonly onOpen: (link: PeerLinkSummary, status: string) => Promise<void>;
+  },
+) {
   const theme = useTheme();
   const m = useMessages();
   const { link } = props;
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<ReturnType<typeof serverLinkBackOutcome> | null>(null);
+  const peer = useAtomValue(environmentPresentations.presentationAtom(link.environmentId));
   const health = peerLinkHealth(link, props.now);
   const status = peerLinkStatusText(health, m);
   const healthy = health.kind === "reachable" && health.expiresInDays === null;
+  const canLinkBack =
+    props.mayLinkBack &&
+    health.kind !== "expired" &&
+    (peer?.connection.phase === "connected" ||
+      serverLinkBackAvailable({
+        link,
+        sourceSupports: props.sourceSupports,
+        targetSupports: peer?.serverConfig?.environment.capabilities.peerReciprocalLink,
+      }));
   return (
-    <GroupedRow
-      icon="link"
-      title={link.label}
-      subtitle={status}
-      subtitleLines={1}
-      {...(healthy ? {} : { subtitleColor: theme.danger })}
-      disabled={props.disabled}
-      chevron
-      onPress={() => void props.onOpen(link, status)}
-    />
+    <View>
+      <GroupedRow
+        icon="link"
+        title={link.label}
+        subtitle={status}
+        subtitleLines={1}
+        {...(healthy ? {} : { subtitleColor: theme.danger })}
+        disabled={props.disabled}
+        chevron
+        onPress={() => void props.onOpen(link, status)}
+      />
+      <TextBlock
+        lines={[
+          accessLabel(link.access, m),
+          link.platform === undefined ? undefined : platformLabel(link.platform),
+          ...(link.hostCapabilities === undefined
+            ? []
+            : hostCapabilityLabels(link.hostCapabilities, m)),
+          link.tags?.join(", ") || undefined,
+        ]}
+      />
+      {canLinkBack ? (
+        <ActionRow
+          icon="arrow.left.arrow.right"
+          title={m(msg("Link back…"))}
+          disabled={props.disabled || busy}
+          onPress={() => {
+            setOutcome(null);
+            setOpen(!open);
+          }}
+        />
+      ) : null}
+      {open && canLinkBack ? (
+        <LinkBackControl
+          link={link}
+          environmentId={props.environmentId}
+          environmentLabel={props.environmentLabel}
+          sourceSupports={props.sourceSupports}
+          busy={busy}
+          onStart={() => setBusy(true)}
+          onDone={(result) => {
+            setBusy(false);
+            setOpen(false);
+            setOutcome(result);
+          }}
+        />
+      ) : null}
+      {outcome === null ? null : (
+        <TextBlock
+          lines={[outcome.text]}
+          {...(outcome.linked ? {} : { tone: "danger" as const })}
+        />
+      )}
+    </View>
   );
 }
 
@@ -266,6 +355,179 @@ function CardRow(props: {
         <View layout={{ height: 1, marginLeft: 18 }} style={{ background: theme.separator }} />
       )}
       {props.children}
+    </View>
+  );
+}
+
+const NO_LINKS = Atom.make(
+  AsyncResult.initial<{ readonly links: ReadonlyArray<PeerLinkSummary> }>(),
+);
+
+type LinkBackRoute =
+  | { readonly kind: "client" }
+  | { readonly kind: "server" }
+  | { readonly kind: "note"; readonly text: string };
+
+/**
+ * Asks the linked machine to link back here. Done by this app when it can reach both machines;
+ * else by the environment holding the link, when the link allows it. A failure is reported on
+ * this row and never touches the link above it.
+ */
+function LinkBackControl(props: {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly sourceSupports: boolean;
+  readonly link: PeerLinkSummary;
+  readonly busy: boolean;
+  readonly onStart: () => void;
+  readonly onDone: (outcome: ReturnType<typeof serverLinkBackOutcome> | null) => void;
+}) {
+  const m = useMessages();
+  const { link, busy } = props;
+  const peerId = link.environmentId;
+  const [access, setAccess] = useState<AuthMcpClientAccess>("approval-required");
+  const peer = useAtomValue(environmentPresentations.presentationAtom(peerId));
+  const offers = useLinkBackOffers(props.environmentId, [peerId], true);
+  const permitted = useAtomValue(
+    peerLinkEnvironment.linkBack.permissionAtom(props.environmentId, {
+      environmentId: peerId,
+      access,
+    }),
+  );
+  const peerWritable = useWritableEnvironments([peerId]).has(peerId);
+  const peerConnected = peer?.connection.phase === "connected";
+  const peerList = useAtomValue(
+    peerConnected && peerWritable && offersLinkedEnvironments(peer.serverConfig)
+      ? peerLinkEnvironment.list({ environmentId: peerId, input: {} })
+      : NO_LINKS,
+  );
+  const names = { source: props.environmentLabel, target: link.label };
+  const offer = offers.offerFor(peerId);
+  const peerLinks = AsyncResult.getOrElse(peerList, () => null)?.links ?? null;
+  const hasMintableAccess = LINK_BACK_ACCESSES.some((level) => offers.mintable.has(level));
+  const route: LinkBackRoute =
+    offer.kind === "offered"
+      ? { kind: "client" }
+      : peerLinks?.some(
+            (candidate) =>
+              candidate.environmentId === props.environmentId && candidate.status !== "expired",
+          )
+        ? {
+            kind: "note",
+            text: m(
+              msg`${{ target: names.target }} already links back to ${{ source: names.source }}.`,
+            ),
+          }
+        : serverLinkBackAvailable({
+              link,
+              sourceSupports: props.sourceSupports,
+              targetSupports:
+                peer?.serverConfig == null
+                  ? undefined
+                  : peer.serverConfig.environment.capabilities.peerReciprocalLink === true,
+            }) && hasMintableAccess
+          ? { kind: "server" }
+          : offer.kind === "blocked"
+            ? { kind: "note", text: linkBackBlockLabel(offer.reason, names, m) }
+            : peerConnected && peerLinks === null && AsyncResult.isInitial(peerList)
+              ? { kind: "note", text: m(msg("Checking…")) }
+              : {
+                  kind: "note",
+                  text: linkBatchBlockLabel(peerConnected ? "links_unknown" : "not_connected", m),
+                };
+  const mintable = offers.mintable.has(access) && (route.kind !== "server" || permitted);
+
+  const submit = async () => {
+    if (busy || !mintable || route.kind === "note") return;
+    props.onStart();
+    if (route.kind === "client" && offers.source !== null) {
+      const result = await linkBackFromTarget({
+        source: offers.source,
+        targetId: peerId,
+        access,
+      });
+      props.onDone({
+        linked: result.kind === "linked",
+        text: linkBackOutcomeText(result, names, mNow),
+      });
+    } else {
+      const result = await runAtomCommand(
+        appAtomRegistry,
+        peerLinkEnvironment.linkBack,
+        {
+          environmentId: props.environmentId,
+          input: {
+            environmentId: peerId,
+            access,
+            ifUnlinked: true,
+            ...(offers.source !== null && offers.source.urls.length > 0
+              ? { urls: offers.source.urls }
+              : {}),
+          },
+        },
+        { reportFailure: false, reportDefect: false },
+      );
+      if (result._tag === "Success") {
+        props.onDone(serverLinkBackOutcome(result.value, names, mNow));
+      } else if (!isAtomCommandInterrupted(result)) {
+        props.onDone({
+          linked: false,
+          text: linkBackOutcomeText(
+            { kind: "failed", failure: "other", detail: null },
+            names,
+            mNow,
+          ),
+        });
+      } else props.onDone(null);
+    }
+  };
+
+  return route.kind === "note" ? (
+    <TextBlock lines={[route.text]} />
+  ) : (
+    <View>
+      <TextBlock
+        title={m(msg("What agents there may do here"))}
+        lines={[
+          m(
+            msg`Agents on ${{ target: names.target }} can then work on ${{ source: names.source }} too.`,
+          ),
+        ]}
+      />
+      {LINK_BACK_ACCESSES.flatMap((choice) => {
+        const option = LINK_ACCESS_CHOICES.find((candidate) => candidate.access === choice);
+        return option === undefined
+          ? []
+          : [
+              <ChoiceRow
+                key={option.access}
+                title={m(option.label)}
+                description={m(option.description)}
+                selected={option.access === access}
+                disabled={busy || !offers.mintable.has(option.access)}
+                onPress={() => setAccess(option.access)}
+              />,
+            ];
+      })}
+      <View
+        layout={{
+          alignItems: "flex-end",
+          paddingLeft: 18,
+          paddingRight: 18,
+          paddingBottom: 12,
+        }}
+      >
+        <Button
+          label={
+            busy
+              ? m(msg("Linking…"))
+              : m(msg({ context: "verb, confirms linking the machine" })`Link`)
+          }
+          tone="primary"
+          disabled={busy || !mintable}
+          onPress={() => void submit()}
+        />
+      </View>
     </View>
   );
 }

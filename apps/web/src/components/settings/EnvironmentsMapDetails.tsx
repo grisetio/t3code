@@ -22,6 +22,7 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 import { retryClerkLoad } from "../clerk/clerkLoadFailure";
 import { Button } from "../ui/button";
+import { EnvironmentMetadata } from "./EnvironmentTagsDialog";
 import { Input } from "../ui/input";
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
 import { EnvironmentRow, EnvironmentTransportLabel } from "./EnvironmentRow";
@@ -40,7 +41,7 @@ import {
   linkNeedsAttention,
   linkTroubleRank,
 } from "@t3tools/client-runtime/environments-map";
-import { useForgetPeerLink } from "./LinkedEnvironmentsSettings";
+import { LinkBackAction, useForgetPeerLink } from "./LinkedEnvironmentsSettings";
 import { savedBackendStatus } from "./SavedEnvironmentRows";
 
 type GT = ReturnType<typeof useGT>;
@@ -131,8 +132,6 @@ export interface FleetDetailsProps {
   readonly onSelect: (focus: FleetFocus | null) => void;
   /** Opens the link flow from an environment, with no target picked yet. */
   readonly onLinkFrom: (sourceId: string) => void;
-  /** Opens the link flow from a one-way link's target back to its source. */
-  readonly onLinkBack: (edge: FleetLinkEdge) => void;
   readonly onToggleStack: (stackId: string) => void;
   /** The list's own row for a saved environment, or null where the list has none. */
   readonly renderSavedEnvironment: (environment: EnvironmentPresentation) => ReactNode;
@@ -201,9 +200,7 @@ export function FleetDetails(props: FleetDetailsProps) {
                 sourceLabel={labelOf(link.from)}
                 targetLabel={labelOf(link.to)}
                 onSelect={selectWithin}
-                {...(fleetLinkBackOffered(graph, link)
-                  ? { onLinkBack: () => props.onLinkBack(link) }
-                  : {})}
+                direct={fleetLinkBackOffered(graph, link)}
               />
             ))}
           </div>
@@ -216,9 +213,7 @@ export function FleetDetails(props: FleetDetailsProps) {
             sourceLabel={labelOf(edge.from)}
             targetLabel={labelOf(edge.to)}
             onSelect={selectWithin}
-            {...(fleetLinkBackOffered(graph, edge)
-              ? { onLinkBack: () => props.onLinkBack(edge) }
-              : {})}
+            direct={fleetLinkBackOffered(graph, edge)}
           />
         </div>
       ) : stack ? (
@@ -845,14 +840,14 @@ function LinkDetails({
   sourceLabel,
   targetLabel,
   onSelect,
-  onLinkBack,
+  direct = false,
 }: {
   readonly edge: FleetLinkEdge;
   readonly sourceLabel: string;
   readonly targetLabel: string;
   readonly onSelect: (focus: FleetFocus) => void;
   /** Set where this app can link the target back to the source with no pasted code. */
-  readonly onLinkBack?: () => void;
+  readonly direct?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -893,11 +888,12 @@ function LinkDetails({
           </button>
         </h3>
         <div className="flex items-center gap-2">
-          {onLinkBack ? (
-            <Button size="xs" variant="outline" onClick={onLinkBack}>
-              {gt({ context: "button: also link the second machine to the first one" })`Link back…`}
-            </Button>
-          ) : null}
+          <LinkBackAction
+            sourceId={edge.sourceEnvironmentId}
+            link={link}
+            direct={direct}
+            disabled={busy}
+          />
           {canUnlink ? (
             <Button
               size="xs"
@@ -931,6 +927,12 @@ function LinkDetails({
         </dd>
         <dt className={term}>{gt({ context: "label before the date a link expires" })`Expires`}</dt>
         <dd className="text-foreground">{when(link.expiresAt)}</dd>
+        <EnvironmentMetadata
+          details
+          platform={link.platform}
+          hostCapabilities={link.hostCapabilities}
+          tags={link.tags}
+        />
         <dt className={term}>{gt`Addresses`}</dt>
         <dd className="min-w-0 font-mono text-2xs break-all text-foreground">
           {link.urls.map((url) => (

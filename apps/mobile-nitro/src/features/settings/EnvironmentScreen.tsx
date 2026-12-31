@@ -60,6 +60,7 @@ import {
   useEnvironmentAccess,
   useEnvironmentMcpUrl,
 } from "./environmentActions.ts";
+import { EnvironmentTagsSection, HostCapabilitiesSection } from "./EnvironmentTagsSection.tsx";
 import { EnvironmentHeader, toneColor } from "./EnvironmentHeader.tsx";
 import { EnvironmentIconPicker } from "./EnvironmentIconPicker.tsx";
 import { EnvironmentPageContext, useEnvironmentPage } from "./environmentPage.ts";
@@ -97,6 +98,8 @@ const BEFORE: ReadonlyArray<PageBlock> = [
 const ADD_ROUTE: PageBlock = { key: "add-route", node: <AddRouteRow /> };
 const AFTER: ReadonlyArray<PageBlock> = [
   { key: "routes-footer", node: <RoutesFooter /> },
+  { key: "tags", node: <EnvironmentTagsSection />, gap: 0 },
+  { key: "host", node: <HostCapabilitiesSection />, gap: 0 },
   { key: "about", node: <AboutBlock />, gap: 0 },
 ];
 

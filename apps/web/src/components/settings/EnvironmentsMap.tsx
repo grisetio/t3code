@@ -553,7 +553,6 @@ export function EnvironmentsMap(
           found={found}
           onSelect={select}
           onLinkFrom={(sourceId) => requestLink(sourceId, null)}
-          onLinkBack={(edge) => requestOneLink(edge.to, edge.from)}
           onToggleStack={toggleStack}
         />
       </SettingsSearchTarget>
