@@ -3035,4 +3035,47 @@ describe("AcpRegistryAdapter", () => {
         });
       }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("names each registry agent's own subagent tool in the orchestration rules", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const instanceId = ProviderInstanceId.make("acp-registry-subagent-routing");
+      const threadId = ThreadId.make("thread-acp-registry-subagent-routing");
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-acp-registry-subagent-routing"),
+        threadId,
+        providerSessionId: "session-acp-registry-subagent-routing",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer registry-subagent-routing-token",
+        browserToolsAvailable: false,
+      });
+      const promptFor = Effect.fnUntraced(function* (settings: string) {
+        const reg = yield* openRegistryHarness({
+          settings,
+          instanceId,
+          threadId,
+          runtime: {
+            initializeResult: defaultAcpInitializeResult(),
+            onPrompt: () => Effect.succeed(END_TURN),
+          },
+        });
+        yield* reg.thread.turn("first");
+        return reg
+          .controller()
+          .prompts()
+          .flatMap(({ prompt }) => prompt)
+          .map((block) => (block.type === "text" ? block.text : ""))
+          .join("\n");
+      }, Effect.scoped);
+
+      const antigravity = yield* promptFor("antigravity-acp");
+      assert.include(antigravity, "Use `delegate_task` for subagents, including when");
+      assert.notInclude(antigravity, "native tool");
+      assert.include(yield* promptFor("claude-acp"), "use your native `Agent`");
+      const gemini = yield* promptFor("gemini");
+      assert.include(gemini, "use your native tool, if any,");
+      assert.notInclude(gemini, "`Agent`");
+    }).pipe(Effect.provide(layerTest)),
+  );
 });

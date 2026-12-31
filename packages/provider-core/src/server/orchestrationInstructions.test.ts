@@ -247,7 +247,7 @@ describe("T3 orchestration instructions with device approval", () => {
       T3_CODE_ORCHESTRATION_INSTRUCTIONS,
     );
     assert.deepEqual(
-      t3CodeOrchestrationSections(true, { deviceApproval: false }),
+      t3CodeOrchestrationSections({ deviceApproval: false }),
       t3CodeOrchestrationSections(),
     );
     assert.equal(
@@ -265,7 +265,7 @@ describe("T3 orchestration instructions with device approval", () => {
     } as const;
     const outputs = [
       t3CodeOrchestrationInstructions({ deviceApproval: true }),
-      t3CodeOrchestrationSections(false, { deviceApproval: true }).join("\n\n"),
+      t3CodeOrchestrationSections({ nativeSubagents: "none", deviceApproval: true }).join("\n\n"),
       t3OrchestrationSystemPrompt(true, true, true, true)!,
       t3OrchestrationPrompt({
         prompt: "Install it.",
@@ -317,7 +317,7 @@ describe("T3 orchestration instructions with device approval", () => {
   });
 
   it("tell subagents only the top-level thread is user-facing and keep sections under 4,000 bytes", () => {
-    const sections = t3CodeOrchestrationSections(true, { deviceApproval: true });
+    const sections = t3CodeOrchestrationSections({ deviceApproval: true });
     assert.include(
       sections[0],
       "Only the top-level thread is user-facing: never call `html_render` (return file paths or data to your parent).",
@@ -325,5 +325,80 @@ describe("T3 orchestration instructions with device approval", () => {
     for (const section of sections) {
       assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
     }
+  });
+});
+
+describe("T3 orchestration subagent routing", () => {
+  const variants = ["none", "generic", "claude", "codex"] as const;
+  const routingSection = (nativeSubagents: (typeof variants)[number]) =>
+    t3CodeOrchestrationSections({ nativeSubagents })[0]!;
+
+  it("names only the native subagent tool the provider exposes", () => {
+    const claude = routingSection("claude");
+    assert.include(claude, "use your native `Agent` (`run_in_background:false`)");
+    assert.include(claude, "Workflow only when asked.");
+    assert.include(claude, "fall back to native tools, Workflow or CLIs.");
+    assert.notInclude(claude, "spawn_agent");
+
+    const codex = routingSection("codex");
+    assert.include(codex, "use your native `spawn_agent` (then wait)");
+    const generic = routingSection("generic");
+    assert.include(generic, "use your native tool, if any,");
+    assert.include(generic, "otherwise `delegate_task`");
+    for (const text of [codex, generic]) {
+      assert.include(text, "fall back to native tools or CLIs.");
+    }
+    const none = routingSection("none");
+    assert.include(
+      none,
+      "Use `delegate_task` for subagents, including when the child uses your provider and model.",
+    );
+    assert.include(none, "Never switch unasked or fall back to CLIs.");
+
+    for (const text of [codex, generic, none]) {
+      assert.notInclude(text, "`Agent`");
+      assert.notInclude(text, "Workflow");
+    }
+    for (const text of [generic, none]) assert.notInclude(text, "spawn_agent");
+    for (const text of variants.map(routingSection)) {
+      assert.include(text, "Don't poll it (`task_status`, `sleep`, watchers, scheduled wakeups).");
+      assert.notInclude(text, "Monitor");
+      assert.notInclude(text, "ScheduleWakeup");
+    }
+    assert.deepEqual(t3CodeOrchestrationSections()[0], generic);
+  });
+
+  it("keeps every variant's sections under Codex's 4,000-byte entry cap", () => {
+    for (const nativeSubagents of variants) {
+      for (const deviceApproval of [false, true]) {
+        for (const section of t3CodeOrchestrationSections({
+          nativeSubagents,
+          themeRouting: true,
+          widgetRouting: true,
+          deviceApproval,
+        })) {
+          assert.isBelow(Buffer.byteLength(section, "utf8"), 4_000);
+        }
+      }
+    }
+  });
+
+  it("injects the ACP agent's variant and resends only when it changes", () => {
+    const state = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      hasBrowserTools: false,
+      nativeSubagents: "none",
+    } as const;
+    const prompt = (previousState?: typeof state | { nativeSubagents: "generic" }) =>
+      t3AcpPromptWithInstructions({
+        prompt: "Hi.",
+        state,
+        ...(previousState === undefined ? {} : { previousState: { ...state, ...previousState } }),
+      });
+    assert.include(prompt(), routingSection("none"));
+    assert.include(prompt({ nativeSubagents: "generic" }), routingSection("none"));
+    assert.equal(prompt(state), "Hi.");
   });
 });

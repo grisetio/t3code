@@ -3271,6 +3271,15 @@ export function makeClaudeQueryOptions(input: {
       ? { ...input.environment, CLAUDE_CODE_ENABLE_CFC: "1" }
       : input.environment;
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
+  const launchDisallowsAgent = [extraArgs.disallowedTools, extraArgs["disallowed-tools"]].some(
+    (value) => typeof value === "string" && value.split(/[\s,]+/).includes("Agent"),
+  );
+  const nativeSubagents =
+    (isClaudeAgentSdkQueryToolList(selectedTools) && !selectedTools.includes("Agent")) ||
+    input.disallowedTools?.includes("Agent") === true ||
+    launchDisallowsAgent
+      ? "none"
+      : "claude";
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -3334,6 +3343,7 @@ export function makeClaudeQueryOptions(input: {
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
             : t3CodeOrchestrationInstructions({
+                nativeSubagents,
                 widgetRouting: input.homeWidgetsAvailable === true,
                 deviceApproval: input.deviceApproval,
               }) +

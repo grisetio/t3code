@@ -1080,6 +1080,49 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.notInclude(encodeJsonString(logged), "secret-settings-key");
   });
 
+  it("names the native Agent tool only when the session can call it", () => {
+    const appendWith = (overrides: {
+      readonly tools?: ReadonlyArray<string>;
+      readonly disallowedTools?: ReadonlyArray<string>;
+      readonly launchArgs?: string;
+    }) =>
+      (
+        ClaudeAdapter.makeClaudeQueryOptions({
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          nativeThreadId: "native-thread-claude-subagents",
+          resume: false,
+          cwd: "/workspace",
+          mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+          environment: {},
+          ...(overrides.tools === undefined ? {} : { tools: overrides.tools }),
+          ...(overrides.disallowedTools === undefined
+            ? {}
+            : { disallowedTools: overrides.disallowedTools }),
+          ...(overrides.launchArgs === undefined
+            ? {}
+            : { settings: { ...AUTO_COMPACT_CLAUDE_SETTINGS, launchArgs: overrides.launchArgs } }),
+        }).systemPrompt as { readonly append?: string }
+      ).append ?? "";
+    const native = appendWith({});
+    assert.include(native, "use your native `Agent` (`run_in_background:false`)");
+    assert.include(native, "fall back to native tools, Workflow or CLIs.");
+    for (const withoutAgent of [
+      appendWith({ tools: ClaudeAdapter.CLAUDE_READ_ONLY_ALLOWED_TOOLS }),
+      appendWith({ disallowedTools: ["Agent"] }),
+      appendWith({ launchArgs: "--disallowedTools Agent" }),
+      appendWith({ launchArgs: '--disallowed-tools "Monitor,Agent"' }),
+    ]) {
+      assert.include(
+        withoutAgent,
+        "Use `delegate_task` for subagents, including when the child uses your provider and model.",
+      );
+      assert.notInclude(withoutAgent, "`Agent`");
+    }
+    for (const text of [native, appendWith({ disallowedTools: ["Agent"] })]) {
+      assert.notInclude(text, "spawn_agent");
+    }
+  });
+
   it("gives native subagents browser and device blocks only with the corresponding access", async () => {
     const NOT_INSTALLED_BROWSER_RULE =
       "A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.";

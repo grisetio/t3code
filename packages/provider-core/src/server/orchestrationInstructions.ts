@@ -17,7 +17,29 @@ const THEME_ROUTING = `- A user who asks by name to restyle T3 Code itself means
 const WIDGET_ROUTING = `- A widget for the user's own phone Home Screen: \`t3_widget_set\`, never widget code. Code only for a widget their project's app ships.
 `;
 
+/** The native subagent tool the model can reach; `"generic"` names no specific tool. */
+export type OrchestrationNativeSubagents = "none" | "generic" | "claude" | "codex";
+
+const delegateCases = (nativeTypes: string) =>
+  `Use \`delegate_task\` for another provider's model${nativeTypes}, user-asked settings, children past native slots, a separate checkout (\`isolation:"worktree"\`), or when named.`;
+
+const SUBAGENT_ROUTING: Record<OrchestrationNativeSubagents, string> = {
+  claude: `Subagents: use your native \`Agent\` (\`run_in_background:false\`) for a child on your provider, a model it offers and no settings beyond yours. ${delegateCases(" (native types too)")} Background agent: \`delegate_task\`, never a background \`Agent\`. Send async \`delegate_task\`s before any blocking \`Agent\`. Workflow only when asked.`,
+  codex: `Subagents: use your native \`spawn_agent\` (then wait) for a child on your provider, a model it offers and no settings beyond yours. ${delegateCases("")} Background agent: \`delegate_task\`. Send async \`delegate_task\`s before you wait on a native one.`,
+  generic: `Subagents: use your native tool, if any, for a child on your provider, a model it offers and no settings beyond yours; otherwise \`delegate_task\`. ${delegateCases("")} Background agent: \`delegate_task\`. Send async \`delegate_task\`s before any blocking native one.`,
+  none: `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`,
+};
+
+const FALLBACK_LIMIT: Record<OrchestrationNativeSubagents, string> = {
+  claude: "Never switch unasked or fall back to native tools, Workflow or CLIs.",
+  codex: "Never switch unasked or fall back to native tools or CLIs.",
+  generic: "Never switch unasked or fall back to native tools or CLIs.",
+  none: "Never switch unasked or fall back to CLIs.",
+};
+
 export interface T3CodeOrchestrationOptions {
+  /** Defaults to `"generic"`, for a harness whose native tool T3 cannot name. */
+  readonly nativeSubagents?: OrchestrationNativeSubagents | undefined;
   readonly themeRouting?: boolean;
   readonly widgetRouting?: boolean;
   /** Drops the password-based sudo recipe, which contradicts device-approved sudo. */
@@ -25,29 +47,23 @@ export interface T3CodeOrchestrationOptions {
 }
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
-export const t3CodeOrchestrationSections = (
-  nativeSubagents = true,
-  {
-    themeRouting = false,
-    widgetRouting = false,
-    deviceApproval = false,
-  }: T3CodeOrchestrationOptions = {},
-): ReadonlyArray<string> => [
+export const t3CodeOrchestrationSections = ({
+  nativeSubagents = "generic",
+  themeRouting = false,
+  widgetRouting = false,
+  deviceApproval = false,
+}: T3CodeOrchestrationOptions = {}): ReadonlyArray<string> => [
   `## T3 Code orchestration
 
 Ordinary coding tasks need no T3 tools.
 
-- ${
-    nativeSubagents
-      ? `Subagents: use your native tool for a child on your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model (native types too), user-asked settings, children past native slots, a separate checkout (\`isolation:"worktree"\`), or when named. Background agent: \`delegate_task\`, never a background \`Agent\`. Send async \`delegate_task\`s before any blocking \`Agent\`.`
-      : `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`
-  } Workflow only when asked.
-- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
+- ${SUBAGENT_ROUTING[nativeSubagents]}
+- Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. ${FALLBACK_LIMIT[nativeSubagents]} Never make a child's checkout in the shell or in \`task\`.
 - Reviews and re-checks: a new \`delegate_task\` by default, with original brief, prior findings and objections.
 - User wants to keep working with a reviewer: \`t3_thread_send\` to the delegate's thread even after it ends. Native: the provider's follow-up tool, if any.
 - Give reviewers in separate worktrees a reachable commit or patch. Remote review of unpushed work: paste the complete local \`git diff --binary\` against their base into the task or follow-up, plus new files and uncommitted edits.
 - Fix small findings yourself. Asked for fewer delegates or none: \`task_cancel\` the extras, no replacements.
-- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, Monitor, ScheduleWakeup). Stop a delegate you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
+- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, scheduled wakeups). Stop a delegate you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.
 - Subagent or child: do the work yourself. No subagents unless your task says to. Only the top-level thread is user-facing: never call \`html_render\` (return file paths or data to your parent).`,
   `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for one. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\` (without it: project root). Base: as asked; dependent or unpublished work: its local branch; else the default branch as \`remote/branch\` with \`startFromOrigin:true\`, or the local one with no remote. No setup in its prompt.
 - "Create a new worktree and do X there" moves this thread: \`t3_worktree_handoff\`, not \`git worktree add\` (only if already in one or for an extra checkout).
@@ -76,7 +92,7 @@ ${widgetRouting ? WIDGET_ROUTING : ""}${themeRouting ? THEME_ROUTING : ""}- ${
 
 export const t3CodeOrchestrationInstructions = (options: T3CodeOrchestrationOptions = {}) => `
 
-${t3CodeOrchestrationSections(true, options).join("\n\n")}
+${t3CodeOrchestrationSections(options).join("\n\n")}
 `;
 
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = t3CodeOrchestrationInstructions();
@@ -129,6 +145,7 @@ export interface T3AcpInstructionState {
   readonly hasBrowserTools: boolean;
   readonly toolExposure?: McpToolExposureMode | undefined;
   readonly deviceApproval?: boolean | undefined;
+  readonly nativeSubagents?: OrchestrationNativeSubagents | undefined;
 }
 
 export function t3AcpInstructions(state: T3AcpInstructionState): string {
@@ -140,7 +157,10 @@ export function t3AcpInstructions(state: T3AcpInstructionState): string {
       ? [
           ...(state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
           ...(state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          t3CodeOrchestrationInstructions({ deviceApproval: state.deviceApproval }).trim(),
+          t3CodeOrchestrationInstructions({
+            nativeSubagents: state.nativeSubagents,
+            deviceApproval: state.deviceApproval,
+          }).trim(),
           ...(state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),
@@ -176,7 +196,8 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
     input.previousState.toolExposure === input.state.toolExposure &&
-    input.previousState.deviceApproval === input.state.deviceApproval
+    input.previousState.deviceApproval === input.state.deviceApproval &&
+    input.previousState.nativeSubagents === input.state.nativeSubagents
   ) {
     return input.prompt;
   }

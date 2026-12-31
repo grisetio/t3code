@@ -853,6 +853,36 @@ describe("AntigravityAdapter compaction", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  it.effect("routes subagents through delegate_task instead of native subagent wording", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const instanceId = ProviderInstanceId.make("antigravity-subagent-routing-test");
+      const threadId = ThreadId.make("thread-antigravity-subagent-routing");
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-antigravity-subagent-routing"),
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-antigravity-subagent-routing"),
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer antigravity-subagent-routing-token",
+        browserToolsAvailable: false,
+      });
+      const agy = yield* openAgyHarness({ instanceId, threadId });
+      yield* agy.thread.turn("first");
+      const prompt = encodeJson(agy.controller().prompts()[0]?.prompt);
+      const start = prompt.indexOf("## T3 Code orchestration");
+      assert.isAtLeast(start, 0);
+      const orchestration = prompt.slice(start, prompt.indexOf("### Visuals and preview", start));
+      assert.include(
+        orchestration,
+        "Use `delegate_task` for subagents, including when the child uses your provider and model.",
+      );
+      for (const nativeTool of ["`Agent`", "spawn_agent", "native tool", "Monitor", "Workflow"]) {
+        assert.notInclude(orchestration, nativeTool);
+      }
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   // agy 1.5.11 answers a steered prompt once the next one arrives.
   it.effect("keeps a checkpoint written before a steer", () =>
     Effect.gen(function* () {

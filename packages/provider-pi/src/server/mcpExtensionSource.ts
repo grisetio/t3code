@@ -115,11 +115,12 @@ export const piMcpConfig = {
   DEVICE_APPROVAL_ENV: T3_PI_DEVICE_APPROVAL_ENV,
   BROWSER_INSTRUCTIONS: T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
   ORCHESTRATION_INSTRUCTIONS: T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
-  DELEGATE_ONLY_INSTRUCTIONS: t3CodeOrchestrationSections(false).join("\n\n"),
+  DELEGATE_ONLY_INSTRUCTIONS: t3CodeOrchestrationSections({ nativeSubagents: "none" }).join("\n\n"),
   DEVICE_APPROVAL_ORCHESTRATION_INSTRUCTIONS: t3CodeOrchestrationInstructions({
     deviceApproval: true,
   }).trim(),
-  DEVICE_APPROVAL_DELEGATE_ONLY_INSTRUCTIONS: t3CodeOrchestrationSections(false, {
+  DEVICE_APPROVAL_DELEGATE_ONLY_INSTRUCTIONS: t3CodeOrchestrationSections({
+    nativeSubagents: "none",
     deviceApproval: true,
   }).join("\n\n"),
   PULL_REQUEST_LINKING_INSTRUCTIONS,

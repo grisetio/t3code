@@ -173,6 +173,7 @@ import {
   t3UserTextRange,
   t3AcpInstructions,
   t3AcpPromptWithInstructions,
+  type OrchestrationNativeSubagents,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
@@ -575,6 +576,8 @@ export interface AcpAdapterFlavor {
    * `"proxy"` keeps a fixed core set plus `tool_search` and `tool_call` for agents that freeze tools per turn.
    */
   readonly deferMcpTools?: boolean | "proxy";
+  /** The native subagent tool the agent exposes to its model; defaults to `"generic"`. */
+  readonly nativeSubagents?: OrchestrationNativeSubagents;
   readonly normalizeSessionUpdate?: (
     notification: EffectAcpSchema.SessionNotification,
   ) => EffectAcpSchema.SessionNotification;
@@ -12378,6 +12381,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             hasBrowserTools: mcpSession?.capabilities?.has("preview") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
             deviceApproval: deviceApproval.enabled(),
+            nativeSubagents: flavor.nativeSubagents ?? "generic",
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
