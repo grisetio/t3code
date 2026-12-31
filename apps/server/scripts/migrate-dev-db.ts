@@ -18,6 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 
+import * as ProjectionMaintenance from "../src/orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
 import { rebuildMessageSearch } from "../src/orchestration-v2/messageSearchIndex.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
@@ -463,6 +464,10 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
             AND stream_id IN (SELECT thread_id FROM resumable_families)`;
         }),
       );
+      // A database an older checkout seeded may predate the blob table.
+      const blobTables = yield* sql`SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'orchestration_v2_content_blobs'`;
+      if (blobTables.length > 0) yield* ProjectionMaintenance.deleteUnreferencedContentBlobs();
     }
     const left = yield* resumableThreadIds();
     if (left.length > 0) {
@@ -585,6 +590,8 @@ const pruneSnapshot = Effect.fn("pruneDevDbSnapshot")(function* (input: RunMigra
       }
     }),
   );
+  // The copy takes every blob; only the kept threads' tool outputs belong in the result.
+  yield* ProjectionMaintenance.deleteUnreferencedContentBlobs();
 
   const keptProjects = yield* sql<{ title: string; threads: number }>`
     SELECT

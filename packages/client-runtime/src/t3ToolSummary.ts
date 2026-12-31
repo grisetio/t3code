@@ -1817,6 +1817,29 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "environment-choose": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Chose an environment ${{ count }} time`,
+                other: part`Chose an environment ${{ count }} times`,
+              },
+            )}`,
+          )
+        : resolve(
+            msg`${plural(
+              { count },
+              {
+                one: part`Tried to choose an environment ${{ count }} time`,
+                other: part`Tried to choose an environment ${{ count }} times`,
+              },
+            )}`,
+          );
+      break;
+    }
     case "browser": {
       const count = selected.length;
       label = done

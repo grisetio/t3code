@@ -18,6 +18,7 @@ import * as McpServer from "effect/ai/McpServer";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
+import * as ArbiterAdmission from "../arbiter/ArbiterAdmissionService.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
@@ -84,6 +85,7 @@ import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReview
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
+import * as EnvironmentRouter from "../routing/EnvironmentRouterService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlBuiltInDrivers from "../sourceControl/builtInDrivers.ts";
 import * as ServerSourceControlHost from "../sourceControl/ServerSourceControlHost.ts";
@@ -310,6 +312,7 @@ const layerPeersAndHandoff = Layer.mergeAll(
   ThreadHandoff.layer,
   HandoffImport.layer,
   ThreadIssueService.layer,
+  EnvironmentRouter.layerWithOptions({}).pipe(Layer.provide(ArbiterAdmission.layer)),
 ).pipe(Layer.provideMerge(layerPeerForwarding));
 
 const layerAdvertisedTools = McpHttpServer.layerTools.pipe(

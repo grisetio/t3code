@@ -11667,8 +11667,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               return true;
             }),
           );
-          if (commitSha === early.commitSha && (yield* taken))
+          if (commitSha === early.commitSha && (yield* taken)) {
+            // The move stops a build that was caching the checkout at its early path.
+            if (fastCheckout)
+              yield* checkoutCache.schedule(worktreePath, cacheGeneration, checkoutWorkers);
             return { worktreePath, cloned: null };
+          }
         }
         const stockCheckout = executeGitWithStableDiagnostics(
           "GitVcsDriver.createWorktree",
@@ -13268,7 +13272,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         Effect.ensuring(invalidateWorktreeCreationCaches(input.cwd, resolveCommonDir)),
       );
     }),
-    prepareWorktreeCheckout: checkoutCache?.prepare ?? (() => Effect.succeed(Effect.succeed(null))),
+    prepareWorktreeCheckout: Effect.fnUntraced(function* (cwd, refName) {
+      // A worktree prepared while typing is moved into place, which leaves a clone unused.
+      if (checkoutCache === undefined || earlyWorktrees.has(cwd)) return Effect.succeed(null);
+      return yield* checkoutCache.prepare(cwd, refName);
+    }),
     updateWorktreeSubmodules,
     clearWorktreeCheckoutCache: checkoutCache?.clear ?? Effect.void,
     fetchRefIntoBranch: Effect.fnUntraced(function* (input) {

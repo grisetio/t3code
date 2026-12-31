@@ -46,6 +46,7 @@ import {
   decodeSparseServerSettings,
 } from "./settings.ts";
 import { DesktopUpdateChannelSchema } from "./ipc.ts";
+import { PeerLinkAdmissionState } from "./peerLink.ts";
 
 const KeybindingsMalformedConfigIssue = Schema.Struct({
   kind: Schema.Literal("keybindings.malformed-config"),
@@ -1304,6 +1305,8 @@ export const ServerConfig = Schema.Struct({
   usageLimitSources: Schema.optional(UsageLimitSourceSnapshots),
   /** Stream-only and opt-in, like `usageLimitSources`; absent while there is none. */
   hostPressure: Schema.optional(HostPressure),
+  /** Stream-only and opt-in, like `hostPressure`; absent while the host starts runs normally. */
+  arbiterAdmission: Schema.optional(PeerLinkAdmissionState),
 });
 export type ServerConfig = typeof ServerConfig.Type;
 
@@ -1634,6 +1637,14 @@ export const ServerConfigStreamHostPressureUpdatedEvent = Schema.Struct({
 export type ServerConfigStreamHostPressureUpdatedEvent =
   typeof ServerConfigStreamHostPressureUpdatedEvent.Type;
 
+export const ServerConfigStreamArbiterAdmissionUpdatedEvent = Schema.Struct({
+  version: Schema.Literal(1),
+  type: Schema.Literal("arbiterAdmissionUpdated"),
+  payload: PeerLinkAdmissionState,
+});
+export type ServerConfigStreamArbiterAdmissionUpdatedEvent =
+  typeof ServerConfigStreamArbiterAdmissionUpdatedEvent.Type;
+
 export const ServerConfigDiscoveryUpdatedPayload = Schema.Struct({
   availableEditors: Schema.optionalKey(ForwardCompatibleArray(EditorId)),
   shellRevealInFileManager: Schema.optionalKey(Schema.Boolean),
@@ -1680,6 +1691,7 @@ export const ServerConfigStreamEvent = Schema.Union([
   ServerConfigStreamEnvironmentThemesUpdatedEvent,
   ServerConfigStreamUsageLimitSourcesUpdatedEvent,
   ServerConfigStreamHostPressureUpdatedEvent,
+  ServerConfigStreamArbiterAdmissionUpdatedEvent,
   ServerConfigStreamDiscoveryUpdatedEvent,
   ServerConfigStreamCheckStampsUpdatedEvent,
 ]);

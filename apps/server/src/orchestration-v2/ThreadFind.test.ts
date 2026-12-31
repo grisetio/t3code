@@ -46,6 +46,7 @@ import {
   THREAD_HISTORY_PAGE_POLICY,
 } from "./threadHistoryPaging.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 
 const layerTest = Layer.mergeAll(
   EventStore.layer,
@@ -595,6 +596,33 @@ describe("V2 thread find", () => {
           .totalMatches,
         0,
       );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("hides an empty reply's fallback for a page rendered in an offloaded output", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      const reply = item("reply", 2, "");
+      const toolCall = (output: object): OrchestrationV2TurnItem => ({
+        ...reply,
+        id: TurnItemId.make("render"),
+        ordinal: 1,
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__html_render",
+        input: {},
+        output: { ...output, content: [{ type: "text", text: "x".repeat(20_000) }] },
+      });
+      yield* putItems([toolCall({}), reply]);
+      const search = projection.searchThread({ threadId, query: "empty response" });
+      assert.equal((yield* search).totalMatches, 1);
+      const htmlRender = { attachmentId: "thread-find-page", title: "Page", height: 300 };
+      yield* putItems([toolCall({ structuredContent: { htmlRender } })], "rendered");
+      const blobs = yield* Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`SELECT sha256 FROM orchestration_v2_content_blobs`,
+      );
+      assert.lengthOf(blobs, 2);
+      assert.equal((yield* search).totalMatches, 0);
     }).pipe(Effect.provide(layerTest)),
   );
 

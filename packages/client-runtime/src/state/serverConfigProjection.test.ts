@@ -430,6 +430,39 @@ describe("applyServerConfigProjection discoveryUpdated", () => {
   });
 });
 
+describe("applyServerConfigProjection arbiterAdmissionUpdated", () => {
+  it("holds a drain until it ends or the server can no longer say so", () => {
+    const snapshot = (capabilities: Record<string, boolean>) => ({
+      type: "snapshot",
+      config: { environment: { capabilities }, providers: [] },
+    });
+    const moved = (payload: ServerConfig["arbiterAdmission"]) => ({
+      type: "arbiterAdmissionUpdated",
+      payload,
+    });
+    const after = (...events: ReadonlyArray<unknown>) =>
+      Option.getOrThrow(
+        events.reduce(
+          (current: ReturnType<typeof applyServerConfigProjection>, event) =>
+            applyServerConfigProjection(current, event as ServerConfigStreamEvent),
+          Option.none(),
+        ),
+      ).config.arbiterAdmission;
+    const current = snapshot({ arbiterAdmission: true });
+    const draining = { acceptingTurns: false, draining: true, generation: 4 };
+
+    expect(after(current, moved(draining), current)).toEqual(draining);
+    expect(
+      after(
+        current,
+        moved(draining),
+        moved({ acceptingTurns: true, draining: false, generation: 5 }),
+      ),
+    ).toBeUndefined();
+    expect(after(current, moved(draining), snapshot({}))).toBeUndefined();
+  });
+});
+
 describe("applyServerConfigProjection checkStampsUpdated", () => {
   it("advances provider and usage-limit checkedAt stamps while keeping catalogs and unchanged entries by reference", () => {
     const models = [{ slug: "gpt-5", name: "GPT-5", isCustom: false, capabilities: null }];

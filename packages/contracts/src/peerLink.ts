@@ -1,8 +1,23 @@
 import * as Schema from "effect/Schema";
 
 import { AuthEnvironmentScope, AuthMcpClientAccess } from "./auth.ts";
-import { EnvironmentId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
-import { EnvironmentTags, ExecutionEnvironmentPlatform, HostCapabilities } from "./environment.ts";
+import {
+  EnvironmentId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+  NonNegativeInt,
+  ProjectId,
+} from "./baseSchemas.ts";
+import {
+  EnvironmentTags,
+  ExecutionEnvironmentPlatform,
+  HostCapabilities,
+  HostCapabilityName,
+} from "./environment.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { HostResourcesSnapshot } from "./resourceTelemetry.ts";
+import { LoadBalancingWeights } from "./settings.ts";
 
 /**
  * A link from this environment to another one (the peer). This environment
@@ -36,6 +51,173 @@ export const PeerLinkMetadata = Schema.Struct({
   tags: Schema.optionalKey(EnvironmentTags),
 });
 export type PeerLinkMetadata = typeof PeerLinkMetadata.Type;
+
+/** Whether an environment starts agent runs now, or holds them while its host drains. */
+export const PeerLinkAdmissionState = Schema.Struct({
+  acceptingTurns: Schema.Boolean,
+  draining: Schema.Boolean,
+  generation: NonNegativeInt,
+});
+export type PeerLinkAdmissionState = typeof PeerLinkAdmissionState.Type;
+
+/** Why an environment is or is not starting runs, for a person deciding whether to reopen it. */
+export const ArbiterStatus = Schema.Struct({
+  ...PeerLinkAdmissionState.fields,
+  /** The fence kept here. It stays open while only the arbiter's own status reports a drain. */
+  state: Schema.Literals(["open", "closed"]),
+  /** Who last moved the fence. */
+  source: Schema.String,
+  activeTurns: NonNegativeInt,
+});
+export type ArbiterStatus = typeof ArbiterStatus.Type;
+
+export const ArbiterReopenInput = Schema.Struct({
+  /** That the person accepts the host arbiter may still be using this machine's memory. */
+  confirmRelinquishArbiter: Schema.Boolean,
+});
+export type ArbiterReopenInput = typeof ArbiterReopenInput.Type;
+
+export class ArbiterError extends Schema.TaggedError<ArbiterError>()("ArbiterError", {
+  reason: Schema.Literals(["unconfirmed", "storage"]),
+  message: Schema.String,
+}) {}
+
+/** What decides whether a provider instance can take a new run. Strings where peers may be newer. */
+export const PeerLinkRoutingProvider = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  enabled: Schema.Boolean,
+  installed: Schema.Boolean,
+  /** The peer's `ServerProviderState`. */
+  status: Schema.String,
+  /** The peer's `ServerProviderAuthStatus`. */
+  authStatus: Schema.String,
+  /** The peer's `ServerProviderAvailability`; absent means available. */
+  availability: Schema.optionalKey(Schema.String),
+});
+export type PeerLinkRoutingProvider = typeof PeerLinkRoutingProvider.Type;
+
+export const PeerLinkRoutingProject = Schema.Struct({
+  projectId: ProjectId,
+  /** `repositoryGroupingKeyOf` its repository, which is the same on every machine. */
+  repositoryKey: Schema.NullOr(TrimmedNonEmptyString),
+  /** Its `/`-separated folder below the repository root, "" at the root. Absent when unknown. */
+  repositorySubdirectory: Schema.optionalKey(Schema.String),
+  /** Provider instances this project's own settings turn on or off, over the instance's. */
+  providerEnabledOverrides: Schema.optionalKey(Schema.Record(ProviderInstanceId, Schema.Boolean)),
+});
+export type PeerLinkRoutingProject = typeof PeerLinkRoutingProject.Type;
+
+/**
+ * What a peer can take on now (`GET /api/peer-link/routing-state`), read live for each routing
+ * choice. `PeerLinkMetadata` is what it is; this is how it is doing.
+ */
+export const PeerLinkRoutingState = Schema.Struct({
+  environmentId: EnvironmentId,
+  /** The peer's clock as it answered. Clocks differ, so a sample's age is measured against this. */
+  observedAt: NonNegativeInt,
+  platform: ExecutionEnvironmentPlatform,
+  hostCapabilities: Schema.optionalKey(HostCapabilities),
+  tags: Schema.optionalKey(EnvironmentTags),
+  admission: PeerLinkAdmissionState,
+  /** Null when the peer has no sample yet. */
+  resources: Schema.NullOr(HostResourcesSnapshot),
+  providers: Schema.Array(PeerLinkRoutingProvider),
+  /** Those that can take a thread now, so not one whose repository is still being cloned. */
+  projects: Schema.Array(PeerLinkRoutingProject),
+});
+export type PeerLinkRoutingState = typeof PeerLinkRoutingState.Type;
+
+/** What a run needs of the environment it goes to. Anything absent is not required. */
+export const EnvironmentRouteRequirements = Schema.Struct({
+  requiredArch: Schema.optional(Schema.Literals(["arm64", "aarch64", "x64", "amd64", "x86_64"])),
+  requiredOs: Schema.optional(Schema.Literals(["darwin", "linux", "windows"])),
+  requireGpu: Schema.optional(Schema.Boolean),
+  requiredCapabilities: Schema.optional(Schema.Array(HostCapabilityName)),
+  requiredTags: Schema.optional(EnvironmentTags),
+  providerDriver: Schema.optional(ProviderDriverKind),
+  providerInstanceId: Schema.optional(ProviderInstanceId),
+  excludeEnvironmentIds: Schema.optional(Schema.Array(EnvironmentId)),
+  /** Where the threads the run refers to live: it must go there, as nowhere else can read them. */
+  referencedEnvironmentIds: Schema.optional(Schema.Array(EnvironmentId)),
+  /** Whether an environment without the repository may clone it for the run. On by default. */
+  allowCloneOnDemand: Schema.optional(Schema.Boolean),
+});
+export type EnvironmentRouteRequirements = typeof EnvironmentRouteRequirements.Type;
+
+export const EnvironmentRouteInput = Schema.Struct({
+  ...EnvironmentRouteRequirements.fields,
+  /** A project of the environment asked. Without one, any that meets the rest can take the run. */
+  projectId: Schema.optional(ProjectId),
+  /** In place of the environment's own `loadBalancingWeights`. Zero takes an environment out. */
+  weights: Schema.optional(LoadBalancingWeights),
+});
+export type EnvironmentRouteInput = typeof EnvironmentRouteInput.Type;
+
+export class EnvironmentRouteError extends Schema.TaggedError<EnvironmentRouteError>()(
+  "EnvironmentRouteError",
+  {
+    reason: Schema.Literals(["project-not-found", "unavailable"]),
+    message: Schema.String,
+  },
+) {}
+
+/** Why automatic routing passed over an environment. */
+export const EnvironmentRouteRejection = Schema.Literals([
+  "excluded",
+  "weight-zero",
+  /** The run refers to a thread on another environment, which only that one can read. */
+  "referenced-thread-elsewhere",
+  "unreachable",
+  /** It no longer accepts the link, as after it was revoked there. */
+  "link-refused",
+  /** It answers, but runs a version that cannot say what it can take on. */
+  "routing-unsupported",
+  "link-read-only",
+  "draining",
+  "resources-unknown",
+  "cpu-busy",
+  "memory-low",
+  "arch-mismatch",
+  "os-mismatch",
+  "gpu-missing",
+  "capability-missing",
+  "tag-missing",
+  "provider-missing",
+  "provider-disabled",
+  "provider-not-installed",
+  "provider-unauthenticated",
+  "provider-unavailable",
+  /** Several projects there have the repository, none of them at the run's folder. */
+  "project-ambiguous",
+  /** The rest say why a repository that is not there cannot be cloned there for this run. */
+  "clone-not-allowed",
+  "clone-url-unsafe",
+  "clone-needs-full-access",
+]);
+export type EnvironmentRouteRejection = typeof EnvironmentRouteRejection.Type;
+
+const EnvironmentRouteTarget = Schema.Struct({
+  environmentId: EnvironmentId,
+  /** Null when the repository must be cloned there first, or the run needs no project. */
+  projectId: Schema.NullOr(ProjectId),
+  needsClone: Schema.Boolean,
+  /** Weighted free capacity. Only comparable within one decision. */
+  score: Schema.Number,
+});
+
+/** Where automatic routing sends a run, and what it made of every environment it looked at. */
+export const EnvironmentRouteDecision = Schema.Struct({
+  selected: Schema.NullOr(EnvironmentRouteTarget),
+  candidates: Schema.Array(
+    Schema.Struct({
+      ...EnvironmentRouteTarget.fields,
+      /** Empty for an environment that could take the run. */
+      rejections: Schema.Array(EnvironmentRouteRejection),
+    }),
+  ),
+});
+export type EnvironmentRouteDecision = typeof EnvironmentRouteDecision.Type;
 
 /** Whether a link can be used now, as worked out when it is listed. */
 export const PeerLinkStatus = Schema.Literals(["reachable", "unreachable", "expired"]);

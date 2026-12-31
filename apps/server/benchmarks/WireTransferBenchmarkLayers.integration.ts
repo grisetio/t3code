@@ -43,6 +43,7 @@ import type * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
+import * as ArbiterAdmission from "../src/arbiter/ArbiterAdmissionService.ts";
 import * as EnvironmentAuth from "../src/auth/EnvironmentAuth.ts";
 import * as PairingGrantStore from "../src/auth/PairingGrantStore.ts";
 import * as ServerSecretStore from "../src/auth/ServerSecretStore.ts";
@@ -298,6 +299,7 @@ export function makeWireBenchmarkServicesLayer(input: WireBenchmarkServicesInput
       ),
     ).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty)),
     HostCapabilities.layerTest({}),
+    ArbiterAdmission.layer.pipe(Layer.provide(FetchHttpClient.layer)),
     Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
       getEnvironmentId: Effect.succeed(input.benchEnvId),
     }),

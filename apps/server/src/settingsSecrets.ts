@@ -11,7 +11,7 @@ import {
   TextGeneratorConfig,
   UsageLimitSourceConfig,
   secretSettingsFields,
-  type ServerSettings,
+  ServerSettings,
 } from "@t3tools/contracts/settings";
 import {
   type SettingsSecretValue,
@@ -43,6 +43,7 @@ const providerSecretFields = new Map([
       [definition.driverKind, secretSettingsFields(definition.settingsSchema)] as const,
   ),
 ]);
+const serverSecretFields = secretSettingsFields(ServerSettings);
 const usageLimitSecretFields = secretSettingsFields(UsageLimitSourceConfig);
 const textGeneratorSecretFields = secretSettingsFields(TextGeneratorConfig);
 const voiceSecretFields = secretSettingsFields(CloudSpeechCredentials);
@@ -245,7 +246,11 @@ function mapSecretFieldGroups(
   );
 
   return {
-    ...settings,
+    ...(mapFields(
+      settings,
+      serverSecretFields,
+      (field) => `server-setting-${encode(field)}`,
+    ) as ServerSettings),
     cloudSpeechCredentials: mapFields(
       settings.cloudSpeechCredentials,
       voiceSecretFields,
@@ -333,7 +338,7 @@ export function withoutRedirectedSecrets(
   };
   const simlockHosts = new Map(current.simlockDeviceHosts.map((host) => [host.id, host]));
   return {
-    ...next,
+    ...rebound(next, current, "handoffGitMirrorToken", "handoffGitMirrorUrl"),
     providerInstances: Object.fromEntries(
       Object.entries(next.providerInstances).map(([instanceId, instance]) => {
         const fields = providerSecretDestinations.get(instance.driver);

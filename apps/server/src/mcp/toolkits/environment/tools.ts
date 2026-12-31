@@ -29,6 +29,9 @@ import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as HostCapabilitiesService from "../../../environment/HostCapabilities.ts";
+import * as McpSchema from "effect/ai/McpSchema";
+import { EnvironmentRouteDecision, EnvironmentRouteInput } from "@t3tools/contracts/peerLink";
+import * as EnvironmentRouter from "../../../routing/EnvironmentRouterService.ts";
 
 const PreferenceFields = {
   environmentName: ServerSettings.fields.environmentName,
@@ -94,6 +97,22 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
+const {
+  weights: _weights,
+  referencedEnvironmentIds: _referencedEnvironmentIds,
+  ...EnvironmentChooseFields
+} = EnvironmentRouteInput.fields;
+const EnvironmentChooseTool = Tool.make("t3_environment_choose", {
+  ...shared,
+  description:
+    "Pick this or a linked environment for new work, by live load, the user's machine preferences and what the work needs. Starts nothing. `projectId` is this environment's. Start the work with `selected`'s `environmentId` and `projectId`; `needsClone`: `t3_project_clone` there first. `selected: null`: `rejections` say why. If it then refuses, choose again with it in `excludeEnvironmentIds`.",
+  parameters: Schema.Struct(EnvironmentChooseFields),
+  success: EnvironmentRouteDecision,
+  dependencies: [...shared.dependencies, EnvironmentRouter.EnvironmentRouter],
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileLinksOff);
 const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update", {
   ...shared,
   description:
@@ -166,6 +185,7 @@ const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
 }).annotate(Tool.Destructive, true);
 export const EnvironmentToolkit = Toolkit.make(
   EnvironmentReadTool,
+  EnvironmentChooseTool,
   EnvironmentPreferencesTool,
   McpServersReadTool,
   McpServerUpdateTool,

@@ -189,6 +189,7 @@ const makeIdentity = Effect.gen(function* () {
 /** @public */
 export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
+  const fileSystem = yield* FileSystem.FileSystem;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const identity = yield* ServerEnvironmentIdentity;
@@ -339,6 +340,7 @@ export const make = Effect.gen(function* () {
       environmentTags: true,
       peerReciprocalLink: true,
       remoteDelegatedCheckout: true,
+      largeHandoffBundles: true,
       threadImport: true,
       runScopedThreadWait: true,
       mcpApprovalCodes: true,
@@ -351,6 +353,8 @@ export const make = Effect.gen(function* () {
       agentFeedback: true,
       cloudMintKeyManifests: true,
       telemetryTiers: true,
+      serverAutoRouter: true,
+      arbiterAdmission: true,
       wsAckWindow: MAX_SOCKET_ACK_WINDOW,
     },
   };
@@ -392,35 +396,53 @@ export const make = Effect.gen(function* () {
   );
 
   // A settings `environmentName` renames this environment live; empty uses the machine's name.
-  // Settings are cached in memory, but a reload can wait on disk, so a stall keeps the last name.
-  let lastEnvironmentName = "";
-  const environmentName = serverSettings.getSettings.pipe(
-    Effect.map((settings) => {
-      lastEnvironmentName = settings.environmentName.trim();
-      return lastEnvironmentName;
-    }),
+  // Settings are cached in memory, but a reload can wait on disk, so a stall keeps the last values.
+  let lastSettingsFields = { environmentName: "", handoffGitMirror: false };
+  const settingsFields = serverSettings.getSettings.pipe(
+    Effect.flatMap((settings) =>
+      ServerConfig.resolveHandoffGitMirror(settings).pipe(
+        Effect.map((mirror) => mirror !== undefined),
+        // A mirror that cannot be used is not one; the move that needs it says what is wrong.
+        Effect.orElseSucceed(() => false),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.map((handoffGitMirror) => {
+          lastSettingsFields = {
+            environmentName: settings.environmentName.trim(),
+            handoffGitMirror,
+          };
+          return lastSettingsFields;
+        }),
+      ),
+    ),
     Effect.timeoutOption("1 second"),
-    Effect.map(Option.getOrElse(() => lastEnvironmentName)),
-    Effect.orElseSucceed(() => lastEnvironmentName),
+    Effect.map(Option.getOrElse(() => lastSettingsFields)),
+    Effect.orElseSucceed(() => lastSettingsFields),
   );
 
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
     getDescriptor: Effect.gen(function* () {
-      const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn }, name] =
-        yield* Effect.all([Fiber.join(hostMetadataFiber), runtimeFields, environmentName], {
-          concurrency: "unbounded",
-        });
+      const [
+        { label: machineLabel, machine },
+        { agentActivityPublishing, alwaysOn },
+        { environmentName, handoffGitMirror },
+      ] = yield* Effect.all([Fiber.join(hostMetadataFiber), runtimeFields, settingsFields], {
+        concurrency: "unbounded",
+      });
       return {
         ...baseDescriptor,
-        label: name || machineLabel,
+        label: environmentName || machineLabel,
         platform: {
           os: platformOs(hostPlatform),
           arch: platformArch(hostArchitecture),
           ...(machine === null ? {} : { machine }),
         },
         ...(alwaysOn === undefined ? {} : { alwaysOn }),
-        capabilities: { ...baseDescriptor.capabilities, agentActivityPublishing },
+        capabilities: {
+          ...baseDescriptor.capabilities,
+          agentActivityPublishing,
+          ...(handoffGitMirror ? { handoffGitMirror: true } : {}),
+        },
       };
     }),
   });

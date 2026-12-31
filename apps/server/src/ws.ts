@@ -78,6 +78,7 @@ import {
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
 } from "@t3tools/contracts/orchestrationV2";
+import { ArbiterError, EnvironmentRouteError } from "@t3tools/contracts/peerLink";
 import type { DiscoveredLocalServerList } from "@t3tools/contracts/preview";
 import {
   type ProjectEntriesFailure,
@@ -149,6 +150,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
+import * as EnvironmentRouter from "./routing/EnvironmentRouterService.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -329,6 +331,7 @@ import * as HostCapabilities from "./environment/HostCapabilities.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
+import * as ArbiterAdmission from "./arbiter/ArbiterAdmissionService.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
@@ -414,6 +417,11 @@ type EditorDiscovery = Pick<
   ExternalLauncher.ExternalLauncher["Service"],
   "resolveAvailableEditors" | "resolveFileManagerRevealKind"
 >;
+
+const arbiterStoreFailed = (cause: ArbiterAdmission.ArbiterAdmissionStoreError) =>
+  Effect.logError("A client's admission request failed", { cause }).pipe(
+    Effect.andThen(Effect.fail(new ArbiterError({ reason: "storage", message: cause.message }))),
+  );
 
 const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>(
   availableEditors: ReadonlyArray<EditorId>,
@@ -1379,6 +1387,13 @@ const TERMINAL_WS_RPC_TAGS = [
 ] as const;
 export const TerminalWsRpcGroup = pickServerWsRpcGroup(TERMINAL_WS_RPC_TAGS);
 
+const ENVIRONMENT_ROUTING_WS_RPC_TAGS = [
+  WS_METHODS.environmentRouteChoose,
+  WS_METHODS.arbiterStatus,
+  WS_METHODS.arbiterReopen,
+] as const;
+const EnvironmentRoutingWsRpcGroup = pickServerWsRpcGroup(ENVIRONMENT_ROUTING_WS_RPC_TAGS);
+
 const EXTRACTED_WS_RPC_TAGS = new Set<string>([
   ...SERVER_CONFIG_WS_RPC_TAGS,
   ...SERVER_LIFECYCLE_TELEMETRY_WS_RPC_TAGS,
@@ -1387,6 +1402,7 @@ const EXTRACTED_WS_RPC_TAGS = new Set<string>([
   ...ORCHESTRATION_DISPATCH_WS_RPC_TAGS,
   ...VCS_STATUS_AND_WORKSPACE_WS_RPC_TAGS,
   ...TERMINAL_WS_RPC_TAGS,
+  ...ENVIRONMENT_ROUTING_WS_RPC_TAGS,
 ]);
 type ExtractedWsRpcTag =
   | (typeof SERVER_CONFIG_WS_RPC_TAGS)[number]
@@ -1395,7 +1411,8 @@ type ExtractedWsRpcTag =
   | (typeof ORCHESTRATION_READ_WS_RPC_TAGS)[number]
   | (typeof ORCHESTRATION_DISPATCH_WS_RPC_TAGS)[number]
   | (typeof VCS_STATUS_AND_WORKSPACE_WS_RPC_TAGS)[number]
-  | (typeof TERMINAL_WS_RPC_TAGS)[number];
+  | (typeof TERMINAL_WS_RPC_TAGS)[number]
+  | (typeof ENVIRONMENT_ROUTING_WS_RPC_TAGS)[number];
 type RemainingWsRpc = Exclude<ServerWsRpc, { readonly _tag: ExtractedWsRpcTag }>;
 
 // RpcGroup.toLayer derives each handler's requirements by scanning every RPC in
@@ -2367,6 +2384,7 @@ export const layerServerConfigWsRpc = (options: {
       const refusedUpdatesRef = yield* ServerSelfUpdate.RefusedUpdates;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
       const hostResources = yield* HostResources.HostResources;
+      const arbiter = yield* ArbiterAdmission.ArbiterAdmissionService;
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const canManageProviders = currentSession.scopes.includes(AuthProvidersManageScope);
@@ -2855,6 +2873,16 @@ export const layerServerConfigWsRpc = (options: {
                       })),
                     )
                   : Stream.empty;
+              const arbiterAdmissionUpdates =
+                input.arbiterAdmission === true
+                  ? arbiter.streamAdmission({ statusUrl: config.arbiterStatusUrl }).pipe(
+                      Stream.map((payload) => ({
+                        version: 1 as const,
+                        type: "arbiterAdmissionUpdated" as const,
+                        payload,
+                      })),
+                    )
+                  : Stream.empty;
               // A telemetry status change rides on a settings push, so every client version
               // reads it. The stream starts with the current status, compared with the snapshot
               // above: a change between the two, such as a shell that answered, is not lost.
@@ -2904,7 +2932,10 @@ export const layerServerConfigWsRpc = (options: {
                     settingsUpdates,
                     Stream.merge(
                       environmentThemeUpdates,
-                      Stream.merge(usageLimitSourceUpdates, hostPressureUpdates),
+                      Stream.merge(
+                        usageLimitSourceUpdates,
+                        Stream.merge(hostPressureUpdates, arbiterAdmissionUpdates),
+                      ),
                     ),
                   ),
                 ),
@@ -3471,6 +3502,46 @@ export const layerTerminalWsRpc = TerminalWsRpcGroup.toLayer(
   }),
 );
 
+export const layerEnvironmentRoutingWsRpc = EnvironmentRoutingWsRpcGroup.toLayer(
+  Effect.gen(function* () {
+    const environmentRouter = yield* EnvironmentRouter.EnvironmentRouter;
+    const arbiter = yield* ArbiterAdmission.ArbiterAdmissionService;
+    const config = yield* ServerConfig.ServerConfig;
+    return EnvironmentRoutingWsRpcGroup.of({
+      [WS_METHODS.environmentRouteChoose]: (input) =>
+        environmentRouter.choose(input).pipe(
+          Effect.catchTags({
+            EnvironmentRouteProjectNotFoundError: ({ message }) =>
+              Effect.fail(new EnvironmentRouteError({ reason: "project-not-found", message })),
+            EnvironmentRoutingError: (cause) =>
+              Effect.logError("No environment could be chosen for a run", { cause }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new EnvironmentRouteError({
+                      reason: "unavailable",
+                      message: cause.message,
+                    }),
+                  ),
+                ),
+              ),
+          }),
+        ),
+      [WS_METHODS.arbiterStatus]: (_input) =>
+        arbiter
+          .status({ statusUrl: config.arbiterStatusUrl })
+          .pipe(Effect.catchTags({ ArbiterAdmissionStoreError: arbiterStoreFailed })),
+      [WS_METHODS.arbiterReopen]: (input) =>
+        arbiter.forceReopenBreakGlass(input).pipe(
+          Effect.catchTags({
+            ArbiterRelinquishUnconfirmedError: ({ message }) =>
+              Effect.fail(new ArbiterError({ reason: "unconfirmed", message })),
+            ArbiterAdmissionStoreError: arbiterStoreFailed,
+          }),
+        ),
+    });
+  }),
+);
+
 const layerWsRpc = (
   currentSession: EnvironmentAuth.AuthenticatedSession,
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
@@ -3495,6 +3566,7 @@ const layerWsRpc = (
     }),
     layerVcsStatusAndWorkspaceWsRpc,
     layerTerminalWsRpc,
+    layerEnvironmentRoutingWsRpc,
     Layer.effectContext(
       Effect.gen(function* () {
         const currentSessionId = currentSession.sessionId;
@@ -5368,6 +5440,7 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
+    const environmentRouter = yield* EnvironmentRouter.EnvironmentRouter;
     const sql = yield* SqlClient.SqlClient;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
@@ -5419,6 +5492,7 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),
               Layer.provide(Layer.succeed(ThreadHandoff.ThreadHandoff, threadHandoff)),
+              Layer.provide(Layer.succeed(EnvironmentRouter.EnvironmentRouter, environmentRouter)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

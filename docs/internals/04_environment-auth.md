@@ -38,6 +38,10 @@ login nor a socket handshake authorizes an RPC. Check each method in
   Declare [tool access](../../apps/server/src/mcp/McpToolAccess.ts) and enforce thread-only access
   in handlers. Workflows choose their own modes, so mutations and webhook paths require the
   highest mode allowed here. Narrower callers may read runs.
+- The host's [memory arbiter](../../apps/server/src/arbiter/http.ts) has its own token.
+  `/api/arbiter/*` accepts no session, and loopback never stands in for the token: tunnels,
+  `tailscale serve` and every local process also arrive from there. Without a long enough token
+  the routes refuse everyone.
 - Local MCP credentials belong to one current provider session. Worktrees share discovery files.
   Never write credentials, arguments or environment settings there.
 - [Layout commands](../../apps/server/src/workspace/TaskFolders.ts) require human approval of

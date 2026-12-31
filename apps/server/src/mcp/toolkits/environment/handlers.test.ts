@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   EnvironmentId,
   EventId,
   MessageId,
@@ -9,20 +10,24 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type { EnvironmentRouteInput } from "@t3tools/contracts/peerLink";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
+import * as ArbiterAdmission from "../../../arbiter/ArbiterAdmissionService.ts";
 import * as McpSignIn from "../../../mcpApps/McpSignIn.ts";
 import * as EventSink from "../../../orchestration-v2/EventSink.ts";
 import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as NativeTelemetryClient from "../../../resourceTelemetry/NativeTelemetryClient.ts";
+import * as EnvironmentRouter from "../../../routing/EnvironmentRouterService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -105,6 +110,8 @@ const layerEnvironment = (
   overrides: {
     readonly consumeSecret?: SecretRequests.SecretRequests["Service"]["consume"];
     readonly settings?: Partial<ServerSettings>;
+    readonly choose?: EnvironmentRouter.EnvironmentRouter["Service"]["choose"];
+    readonly linked?: true;
   } = {},
 ) => {
   const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
@@ -141,6 +148,19 @@ const layerEnvironment = (
     ),
   );
 
+  const layerHost = Layer.merge(
+    HostCapabilities.layerTest({
+      guiSession: true,
+      gpu: ["apple-silicon", "metal"],
+      deviceApproval: "enrolled",
+      runtimes: ["nix"],
+    }),
+    HostResources.layer.pipe(
+      Layer.provide(NativeTelemetryClient.layerTest()),
+      Layer.provide(layerSignIn),
+    ),
+  );
+
   return McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
@@ -153,18 +173,29 @@ const layerEnvironment = (
             providerSessionId: "provider:preferences",
             providerInstanceId: ProviderInstanceId.make("codex"),
           },
-          client: undefined,
+          client: overrides.linked && {
+            sessionId: AuthSessionId.make("session:linked"),
+            label: "T3 Code · Laptop",
+            access: "auto",
+            linked: true,
+          },
           capabilities: new Set(["orchestration" as const]),
           issuedAt: 0,
         }),
-        HostCapabilities.layerTest({
-          guiSession: true,
-          gpu: ["apple-silicon", "metal"],
-          deviceApproval: "enrolled",
-          runtimes: ["nix"],
-        }),
-        HostResources.layer.pipe(
-          Layer.provide(NativeTelemetryClient.layerTest()),
+        layerHost,
+        Layer.effect(
+          EnvironmentRouter.EnvironmentRouter,
+          Effect.map(EnvironmentRouter.EnvironmentRouter, (real) =>
+            EnvironmentRouter.EnvironmentRouter.of({
+              ...real,
+              choose: overrides.choose ?? real.choose,
+            }),
+          ),
+        ).pipe(
+          Layer.provide(EnvironmentRouter.layerWithOptions({})),
+          Layer.provide(ArbiterAdmission.layer),
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(layerHost),
           Layer.provide(layerSignIn),
         ),
       ),
@@ -191,6 +222,64 @@ it.live("t3_environment_read says what the host can run and how the user tags it
       tags: ["gpu", "home-lab"],
     });
   }).pipe(Effect.provide(layerEnvironment({ settings: { environmentTags: ["gpu", "home-lab"] } }))),
+);
+
+it.effect(
+  "t3_environment_choose routes for this environment's agents, never for a fenced link",
+  () => {
+    const asked: Array<EnvironmentRouteInput> = [];
+    const selected = {
+      environmentId: EnvironmentId.make("environment:box"),
+      projectId: null,
+      needsClone: true,
+      score: 12,
+    };
+    const requirements = {
+      projectId,
+      requiredArch: "arm64",
+      requiredTags: ["gpu"],
+      excludeEnvironmentIds: [environmentId],
+    } as const;
+    const choose = (
+      input: typeof requirements | { readonly projectId: ProjectId },
+      linked?: true,
+    ) =>
+      EnvironmentToolkit.pipe(
+        Effect.flatMap((toolkit) =>
+          toolkit.handle("t3_environment_choose", input).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((results) => results.at(-1)?.result),
+          ),
+        ),
+        Effect.provide(
+          layerEnvironment({
+            choose: (request) => {
+              asked.push(request);
+              return request.projectId === projectId
+                ? Effect.succeed({ selected, candidates: [{ ...selected, rejections: [] }] })
+                : Effect.fail(
+                    new EnvironmentRouter.EnvironmentRouteProjectNotFoundError({
+                      projectId: request.projectId!,
+                    }),
+                  );
+            },
+            ...(linked && { linked }),
+          }),
+        ),
+      );
+    return Effect.gen(function* () {
+      expect(yield* choose(requirements)).toMatchObject({ selected });
+      expect(asked).toEqual([requirements]);
+      expect(yield* choose({ projectId: ProjectId.make("project:gone") })).toMatchObject({
+        code: "invalid_request",
+      });
+      asked.length = 0;
+      // Its links are this environment's to use, not those of work another one sent here.
+      expect(yield* choose(requirements, true)).toMatchObject({ code: "capability_denied" });
+      expect(asked).toEqual([]);
+    });
+  },
 );
 
 it.effect("t3_mcp_server_update saves a secretRef as a secret and never shows it back", () => {

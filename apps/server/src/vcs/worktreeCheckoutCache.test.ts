@@ -1,15 +1,19 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Fixtures drive git and cp directly and read raw stat data.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
+import type { VcsCreateWorktreeInput } from "@t3tools/contracts/git";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -26,18 +30,69 @@ const layerTest = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-worktree-checkout-cache-test-",
 }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-// macOS clones for real; elsewhere `cp -a` stands in, keeping mtimes like a clone does.
-const testCloner = Effect.gen(function* () {
-  const native = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
-  return (
-    native ??
-    ((source: string, destination: string) =>
-      Effect.try({
-        try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
-        catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
-      }))
+const isLinux = HostProcess.Platform.defaultValue() === "linux";
+
+const canReflink = (volume: string) => {
+  const directory = NodeFS.mkdtempSync(NodePath.join(volume, "t3-reflink-test-"));
+  const file = NodePath.join(directory, "file");
+  try {
+    NodeFS.writeFileSync(file, "x");
+    NodeFS.copyFileSync(file, `${file}-clone`, NodeFS.constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    NodeFS.rmSync(directory, { recursive: true, force: true });
+  }
+};
+
+// A Linux volume where cloning fails for real: ext4 on CI, tmpfs on a machine that uses Btrfs or XFS.
+const plainVolume = [NodeOS.tmpdir(), "/dev/shm"].find(
+  (volume) => isLinux && NodeFS.existsSync(volume) && !canReflink(volume),
+);
+
+type FileCalls = Pick<typeof NodeFS.promises, "copyFile" | "rm">;
+
+/** Replaces calls of `node:fs/promises` until the scope closes. */
+const replaceFileCalls = (calls: Partial<FileCalls>) => {
+  const assign = (values: Partial<FileCalls>) => {
+    Object.assign(NodeFS.promises, values);
+    NodeModule.syncBuiltinESMExports();
+  };
+  return Effect.acquireRelease(
+    Effect.sync(() => {
+      const { copyFile, rm } = NodeFS.promises;
+      assign(calls);
+      return { copyFile, rm };
+    }),
+    (originals) => Effect.sync(() => assign(originals)),
   );
+};
+
+// Where Linux cannot clone, plain copies stand in and every other step of the real cloner still runs.
+const allowPlainCopies = Effect.suspend(() => {
+  if (plainVolume !== NodeOS.tmpdir()) return Effect.void;
+  const { copyFile } = NodeFS.promises;
+  return replaceFileCalls({
+    copyFile: (source, destination, mode = 0) =>
+      copyFile(source, destination, mode & ~NodeFS.constants.COPYFILE_FICLONE_FORCE),
+  });
 });
+
+const nativeCloner = CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
+
+// macOS and Linux run their own cloner; elsewhere `cp -a` stands in, keeping mtimes like a clone does.
+const testCloner = nativeCloner.pipe(
+  Effect.map(
+    (native) =>
+      native ??
+      ((source: string, destination: string) =>
+        Effect.try({
+          try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
+          catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
+        })),
+  ),
+);
 
 const sh = (cwd: string, args: ReadonlyArray<string>) =>
   NodeChildProcess.execFileSync("git", args, {
@@ -47,9 +102,12 @@ const sh = (cwd: string, args: ReadonlyArray<string>) =>
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   }).replace(/\r?\n$/u, "");
 
-const setup = Effect.gen(function* () {
+const setupOn = Effect.fnUntraced(function* (volume: string) {
   const fileSystem = yield* FileSystem.FileSystem;
-  const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "worktree-checkout-cache-" });
+  const root = yield* fileSystem.makeTempDirectoryScoped({
+    prefix: "worktree-checkout-cache-",
+    directory: volume,
+  });
   const repo = NodePath.join(root, "repo");
   NodeFS.mkdirSync(repo);
   sh(repo, ["init", "-q", "-b", "main"]);
@@ -65,15 +123,21 @@ const setup = Effect.gen(function* () {
   NodeFS.writeFileSync(NodePath.join(repo, "run.bat"), "echo hi\r\n");
   NodeFS.mkdirSync(NodePath.join(repo, "src"));
   NodeFS.writeFileSync(NodePath.join(repo, "src", "tool.sh"), "#!/bin/sh\n", { mode: 0o755 });
+  NodeFS.writeFileSync(NodePath.join(repo, "src", "empty"), "");
   NodeFS.symlinkSync("README.md", NodePath.join(repo, "readme-link"));
+  NodeFS.symlinkSync("../missing", NodePath.join(repo, "src", "broken-link"));
   sh(repo, ["add", "."]);
   sh(repo, ["commit", "-qm", "initial"]);
 
   const spawned: Array<ReadonlyArray<string>> = [];
+  const cacheHooks = {
+    beforeGit: (_command: ChildProcess.StandardCommand): Effect.Effect<void> => Effect.void,
+  };
   const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
   const spawner = ChildProcessSpawner.make((command) => {
-    if (ChildProcess.isStandardCommand(command)) spawned.push(command.args.map(String));
-    return delegate.spawn(command);
+    if (!ChildProcess.isStandardCommand(command)) return delegate.spawn(command);
+    spawned.push(command.args.map(String));
+    return cacheHooks.beforeGit(command).pipe(Effect.andThen(delegate.spawn(command)));
   });
   const cloner = yield* testCloner;
   const cloneHooks = { count: 0, before: Effect.void };
@@ -82,9 +146,17 @@ const setup = Effect.gen(function* () {
       cloneHooks.count++;
       return cloneHooks.before.pipe(Effect.andThen(cloner(source, destination)));
     });
+  const config = yield* ServerConfig.ServerConfig;
+  // Clones need the cache on the fixture's volume. Elsewhere it outlives the fixture's scope.
+  const cacheDir =
+    volume === NodeOS.tmpdir() ? config.worktreeCheckoutCacheDir : NodePath.join(root, "cache");
   const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.provideService(CheckoutCloner.CheckoutCloner, clone),
+      Effect.provideService(ServerConfig.ServerConfig, {
+        ...config,
+        worktreeCheckoutCacheDir: cacheDir,
+      }),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(HostProcess.Environment, {
         ...process.env,
@@ -93,10 +165,7 @@ const setup = Effect.gen(function* () {
       }),
     );
   const driver = yield* provide(makeGitVcsDriverCore());
-  const { worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
-  const cache = (yield* provide(
-    makeWorktreeCheckoutCache({ cacheDir: worktreeCheckoutCacheDir, execute: driver.execute }),
-  ))!;
+  const cache = (yield* provide(makeWorktreeCheckoutCache({ cacheDir, execute: driver.execute })))!;
   const create = (
     name: string,
     refName = "main",
@@ -123,11 +192,26 @@ const setup = Effect.gen(function* () {
     create,
     prepare: provide(driver.prepareWorktreeCheckout(repo, "main")),
     cloneHooks,
+    cacheHooks,
+    createWorktree: (input: Partial<VcsCreateWorktreeInput>) =>
+      provide(
+        driver.createWorktree(
+          { cwd: repo, refName: "main", path: null, ...input },
+          { fastCheckout: true },
+        ),
+      ).pipe(Effect.map(({ worktree }) => worktree.path)),
     checkedOutWithGit,
-    cacheDir: worktreeCheckoutCacheDir,
+    cacheDir,
     build: (worktreePath: string) => provide(cache.build(worktreePath, 0, "0")),
   };
 });
+const setup = Effect.andThen(allowPlainCopies, setupOn(NodeOS.tmpdir()));
+
+const cacheEntry = (fixture: { cacheDir: string }) => {
+  const [bucket] = NodeFS.readdirSync(fixture.cacheDir);
+  const [entry] = NodeFS.readdirSync(NodePath.join(fixture.cacheDir, bucket!));
+  return NodePath.join(fixture.cacheDir, bucket!, entry!, "files");
+};
 
 // Every tracked file and its type, mode and contents, so two checkouts can be compared.
 const snapshot = (worktreePath: string) =>
@@ -157,7 +241,7 @@ const indexMatchesFiles = (worktreePath: string) => {
   return true;
 };
 
-// The feature is macOS-only; the fixtures need symlinks.
+// The fixtures need symlinks.
 describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
   it.effect.each(["fast"])(
     "clones a cached checkout that matches what git worktree add writes (%s)",
@@ -166,6 +250,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
         const fixture = yield* setup;
         const stock = yield* fixture.create("stock", "main", false);
         yield* fixture.build(stock);
+        const entry = cacheEntry(fixture);
 
         const fast = yield* fixture.create(branch);
         assert.isFalse(fixture.checkedOutWithGit(branch));
@@ -176,6 +261,11 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
         // The clone has its own files: editing one leaves the cache and the other worktree alone.
         NodeFS.writeFileSync(NodePath.join(fast, "README.md"), "changed\n");
         assert.equal(sh(stock, ["status", "--porcelain"]), "");
+        // A clone that fails verification throws the cached checkout away.
+        assert.isTrue(NodeFS.existsSync(entry));
+        const second = yield* fixture.create(`${branch}-2`);
+        assert.isFalse(fixture.checkedOutWithGit(`${branch}-2`));
+        assert.deepStrictEqual(snapshot(second), snapshot(stock));
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -269,6 +359,54 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  // Off macOS a worktree is prepared while its message is typed, then moved to its thread's path.
+  it.effect("caches a worktree prepared ahead from the path its thread moves it to", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const cachingEarly = yield* Deferred.make<void>();
+      const moved = yield* Deferred.make<void>();
+      const cachingFinal = yield* Deferred.make<string>();
+      fixture.cacheHooks.beforeGit = ({ args, options }) => {
+        const cwd = options.cwd ?? "";
+        if (!args.some((arg) => String(arg).startsWith(`--work-tree=${fixture.cacheDir}`))) {
+          return Effect.void;
+        }
+        return NodePath.basename(cwd).startsWith(".early-")
+          ? Deferred.succeed(cachingEarly, undefined).pipe(Effect.andThen(Deferred.await(moved)))
+          : Effect.asVoid(Deferred.succeed(cachingFinal, cwd));
+      };
+      yield* fixture.createWorktree({ ahead: true }).pipe(Effect.forkScoped);
+      yield* Deferred.await(cachingEarly);
+
+      const created = yield* fixture.createWorktree({ newRefName: "sent" });
+      yield* Deferred.succeed(moved, undefined);
+      assert.isFalse(fixture.checkedOutWithGit("sent"));
+      assert.equal(yield* Deferred.await(cachingFinal), created);
+      assert.equal(sh(created, ["rev-parse", "--abbrev-ref", "HEAD"]), "sent");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("clones the cached checkout for a worktree prepared ahead", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const stock = yield* fixture.create("base", "main", false);
+      yield* fixture.build(stock);
+      const adding = yield* Deferred.make<ReadonlyArray<string>>();
+      fixture.cacheHooks.beforeGit = ({ args }) =>
+        args.includes("add")
+          ? Effect.asVoid(Deferred.succeed(adding, args.map(String)))
+          : Effect.void;
+      yield* fixture.createWorktree({ ahead: true }).pipe(Effect.forkScoped);
+      assert.include(yield* Deferred.await(adding), "--no-checkout");
+
+      const created = yield* fixture.createWorktree({ newRefName: "sent" });
+      assert.deepStrictEqual(snapshot(created), snapshot(stock));
+      assert.equal(sh(created, ["status", "--porcelain"]), "");
+      assert.isTrue(indexMatchesFiles(created));
+      assert.lengthOf(sh(fixture.repo, ["worktree", "list"]).split("\n"), 3);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("caches a far newer commit by moving the older cached checkout", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
@@ -340,12 +478,6 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  const cacheEntry = (fixture: { cacheDir: string }) => {
-    const [bucket] = NodeFS.readdirSync(fixture.cacheDir);
-    const [entry] = NodeFS.readdirSync(NodePath.join(fixture.cacheDir, bucket!));
-    return NodePath.join(fixture.cacheDir, bucket!, entry!, "files");
-  };
-
   it.effect.each([
     {
       name: "a cached file changed",
@@ -394,5 +526,146 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       assert.deepStrictEqual(snapshot(created), snapshot(stock));
       assert.equal(sh(created, ["status", "--porcelain"]), "");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(plainVolume === undefined)(
+    "checks out with Git and caches nothing on a volume without reflinks",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* setupOn(plainVolume!);
+        const first = yield* fixture.create("first", "main", false);
+        yield* fixture.build(first);
+        assert.deepStrictEqual(NodeFS.readdirSync(fixture.cacheDir), []);
+        const second = yield* fixture.create("second");
+        assert.isTrue(fixture.checkedOutWithGit("second"));
+        assert.deepStrictEqual(snapshot(second), snapshot(first));
+        assert.equal(sh(second, ["status", "--porcelain"]), "");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+});
+
+describe.skipIf(!isLinux)("Linux checkout cloner", () => {
+  const makeFolder = (volume: string) =>
+    FileSystem.FileSystem.pipe(
+      Effect.flatMap((fileSystem) =>
+        fileSystem.makeTempDirectoryScoped({ prefix: "checkout-cloner-", directory: volume }),
+      ),
+    );
+
+  // Everything under `root` with its type, mode, contents and mtime in nanoseconds.
+  const tree = (root: string) =>
+    ["", ...NodeFS.readdirSync(root, { recursive: true, encoding: "utf8" })]
+      .toSorted()
+      .map((name) => {
+        const file = NodePath.join(root, name);
+        const stat = NodeFS.lstatSync(file, { bigint: true });
+        const contents = stat.isSymbolicLink()
+          ? NodeFS.readlinkSync(file)
+          : stat.isFile()
+            ? NodeFS.readFileSync(file, "utf8")
+            : null;
+        return { name, mode: stat.mode, contents, mtimeNs: stat.mtimeNs };
+      });
+
+  it.effect("clones a folder with its modes, links and whole-second times", () =>
+    Effect.gen(function* () {
+      yield* allowPlainCopies;
+      const root = yield* makeFolder(NodeOS.tmpdir());
+      const source = NodePath.join(root, "source");
+      NodeFS.mkdirSync(NodePath.join(source, "nested", "deeper"), { recursive: true });
+      NodeFS.mkdirSync(NodePath.join(source, "private"), { mode: 0o700 });
+      NodeFS.writeFileSync(NodePath.join(source, "file"), "contents\n");
+      NodeFS.writeFileSync(NodePath.join(source, "nested", "empty"), "");
+      NodeFS.writeFileSync(NodePath.join(source, "nested", "deeper", "run"), "#!/bin/sh\n");
+      // More than the usual umask leaves on a new file.
+      NodeFS.chmodSync(NodePath.join(source, "nested", "deeper", "run"), 0o777);
+      NodeFS.symlinkSync("file", NodePath.join(source, "link"));
+      NodeFS.symlinkSync("../nested", NodePath.join(source, "nested", "folder-link"));
+      NodeFS.symlinkSync("../missing", NodePath.join(source, "nested", "broken-link"));
+      // A different time each, so a time written through a link shows up on its target.
+      for (const [index, { name }] of tree(source).entries()) {
+        const seconds = 1_000_000 + index + 0.75;
+        NodeFS.lutimesSync(NodePath.join(source, name), seconds, seconds);
+      }
+
+      assert.isTrue(yield* CheckoutCloner.probeReflinkSupport(root));
+      const clone = (yield* nativeCloner)!;
+      const destination = NodePath.join(root, "clone");
+      yield* clone(source, destination);
+      assert.deepStrictEqual(
+        tree(destination),
+        tree(source).map((entry) => ({
+          ...entry,
+          mtimeNs: (entry.mtimeNs / 1_000_000_000n) * 1_000_000_000n,
+        })),
+      );
+      assert.deepStrictEqual(NodeFS.readdirSync(root).toSorted(), ["clone", "source"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(plainVolume === undefined)(
+    "fails and leaves nothing behind on a volume without reflinks",
+    () =>
+      Effect.gen(function* () {
+        const root = yield* makeFolder(plainVolume!);
+        const source = NodePath.join(root, "source");
+        NodeFS.mkdirSync(NodePath.join(source, "nested"), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(source, "nested", "file"), "contents\n");
+        NodeFS.symlinkSync("file", NodePath.join(source, "link"));
+
+        assert.isFalse(yield* CheckoutCloner.probeReflinkSupport(root));
+        const clone = (yield* nativeCloner)!;
+        const error = yield* Effect.flip(clone(source, NodePath.join(root, "clone")));
+        assert.instanceOf(error, CheckoutCloner.CheckoutCloneError);
+        assert.equal(error.errno, NodeOS.constants.errno.EOPNOTSUPP);
+        assert.deepStrictEqual(NodeFS.readdirSync(root), ["source"]);
+
+        // A destination that was already there is not the clone's to remove.
+        const existing = NodePath.join(root, "existing");
+        NodeFS.mkdirSync(existing);
+        NodeFS.writeFileSync(NodePath.join(existing, "keep"), "keep\n");
+        yield* Effect.flip(clone(source, existing));
+        assert.deepStrictEqual(NodeFS.readdirSync(existing), ["keep"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["fails", "is interrupted"])(
+    "waits for copies in flight before removing a clone that %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const root = yield* makeFolder(NodeOS.tmpdir());
+        const source = NodePath.join(root, "source");
+        NodeFS.mkdirSync(source);
+        NodeFS.writeFileSync(NodePath.join(source, "slow"), "contents\n");
+        if (outcome === "fails") NodeFS.writeFileSync(NodePath.join(source, "broken"), "");
+
+        const events: Array<string> = [];
+        const slowStarted = Promise.withResolvers<void>();
+        const { copyFile, lstat, rm } = NodeFS.promises;
+        yield* replaceFileCalls({
+          copyFile: async (from, to) => {
+            if (NodePath.basename(String(from)) === "broken") {
+              await slowStarted.promise;
+              throw new Error("broken");
+            }
+            slowStarted.resolve();
+            // Far more turns than a rollback that does not wait needs to run first.
+            for (let turn = 0; turn < 200; turn++) await lstat(source);
+            await copyFile(from, to);
+            events.push("copied");
+          },
+          rm: (target, options) => {
+            events.push("removed");
+            return rm(target, options);
+          },
+        });
+        const clone = (yield* nativeCloner)!;
+        const fiber = yield* Effect.forkChild(clone(source, NodePath.join(root, "clone")));
+        yield* Effect.promise(() => slowStarted.promise);
+        if (outcome === "is interrupted") yield* Fiber.interrupt(fiber);
+        assert.isTrue(Exit.isFailure(yield* Fiber.await(fiber)));
+        assert.deepStrictEqual(events, ["copied", "removed"]);
+        assert.deepStrictEqual(NodeFS.readdirSync(root), ["source"]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

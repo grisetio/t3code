@@ -13,6 +13,7 @@ import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProjectionReplay from "../../../testkit/ProjectionReplay.ts";
 import { listLinkedPullRequestThreads } from "../../pullRequest/linkedThreads.ts";
+import addToolOutputBlobs from "../ForkMigrations/003_ToolOutputBlobsAndCausationIndex.ts";
 import { runMigrations } from "../Migrations.ts";
 
 const decodeThread = Schema.decodeSync(Schema.fromJsonString(OrchestrationV2AppThreadJson));
@@ -191,6 +192,8 @@ layer("064_CanonicalizeThreadPullRequestLinks", (it) => {
       `;
       assert.equal(v1?.payload_json, v1Payload);
 
+      // This build's event store joins the tool outputs this fork migration adds a table for.
+      yield* addToolOutputBlobs;
       assert.isTrue((yield* rebuild).valid);
       for (const [host, repository, id] of [
         ["github.com", "acme/web", "github"],

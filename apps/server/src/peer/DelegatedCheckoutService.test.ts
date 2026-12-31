@@ -48,7 +48,10 @@ import * as DelegatedCheckoutService from "./DelegatedCheckoutService.ts";
 import * as HandoffGit from "./handoff/HandoffGit.ts";
 
 const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
-const makeTarget = (afterRemoval: Effect.Effect<void> = Effect.void) =>
+const makeTarget = (
+  afterRemoval: Effect.Effect<void> = Effect.void,
+  mirror: Partial<HandoffGit.HandoffGit["Service"]> = {},
+) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
@@ -69,6 +72,7 @@ const makeTarget = (afterRemoval: Effect.Effect<void> = Effect.void) =>
               Effect.map(HandoffGit.HandoffGit, (git) =>
                 HandoffGit.HandoffGit.of({
                   ...git,
+                  ...mirror,
                   removeDelegatedCheckout: (input) =>
                     git.removeDelegatedCheckout(input).pipe(Effect.tap(() => afterRemoval)),
                 }),
@@ -235,7 +239,21 @@ const fixture = Effect.gen(function* () {
     sql<{ status: string; sealed_at: string | null; last_error: string | null }>`
     SELECT status,sealed_at,last_error FROM delegated_ephemeral_checkouts WHERE launch_key=${key}
   `.pipe(Effect.map((rows) => rows[0]));
-  return { forge, checkouts, threads, upload, launch, fs, sql, row, worker, handoff, pack, config };
+  return {
+    forge,
+    checkouts,
+    threads,
+    upload,
+    launch,
+    fs,
+    sql,
+    row,
+    worker,
+    handoff,
+    pack,
+    config,
+    settings,
+  };
 });
 
 it.live(
@@ -421,6 +439,56 @@ it.live("the observer removes a stopped task's checkout without a manual sweep",
   }).pipe(Effect.scoped),
 );
 
+it.live("launches from the Git mirror once and touches no bundle but its own", () => {
+  const calls: Array<string> = [];
+  let packed = "";
+  const target = makeTarget(Effect.void, {
+    fetchFromMirror: ({ bundle }) =>
+      Effect.sync(() => {
+        calls.push(`fetch ${bundle.repoSlug} ${bundle.ref}`);
+        return packed;
+      }),
+    deleteFromMirror: ({ bundle }) =>
+      Effect.sync(() => {
+        calls.push(`delete ${bundle.repoSlug} ${bundle.ref}`);
+      }),
+  });
+  return Effect.gen(function* () {
+    const { launch, upload, pack, settings, fs } = yield* fixture;
+    packed = pack.bundlePath;
+    yield* settings.updateSettings({ handoffGitMirrorUrl: "https://mirror.test/git" });
+    const { input: uploaded } = yield* upload("mirror");
+    const ref = HandoffGit.delegatedMirrorRef(uploaded.delegatedFrom, pack.checkout.bundleSha256);
+    const from = (bundle: { readonly repoSlug: string; readonly ref: string }) => ({
+      ...uploaded,
+      checkout: { ...pack.checkout, mirrorBundle: bundle },
+    });
+    for (const bundle of [
+      { repoSlug: "another-app", ref },
+      { repoSlug: "handoff-app", ref: HandoffGit.threadMirrorRef("one") },
+      {
+        repoSlug: "handoff-app",
+        ref: HandoffGit.delegatedMirrorRef(uploaded.delegatedFrom, "0".repeat(64)),
+      },
+    ]) {
+      const refused = yield* Effect.flip(launch(from(bundle)));
+      expect(refused).toMatchObject({
+        code: "invalid_request",
+        message: "The bundle on the Git mirror does not belong to this work's repository.",
+      });
+    }
+    expect(calls).toEqual([]);
+
+    const input = from({ repoSlug: "handoff-app", ref });
+    const first = yield* launch(input);
+    expect(yield* fs.exists(first.worktreePath)).toBe(true);
+    expect(calls).toEqual([`fetch handoff-app ${ref}`, `delete handoff-app ${ref}`]);
+    // A replay answers from its receipt, and only clears what a lost reply may have left.
+    expect(yield* launch(input)).toEqual(first);
+    expect(calls.slice(2)).toEqual([`delete handoff-app ${ref}`]);
+  }).pipe(Effect.scoped, Effect.provide(target));
+});
+
 it.live("provisions the fork, verifies both remotes and checks the project folder and port", () =>
   Effect.gen(function* () {
     const { forge, launch, upload } = yield* fixture;
@@ -458,10 +526,7 @@ it.live("provisions the fork, verifies both remotes and checks the project folde
           ...input,
           projectId,
           sourceRepository: change.sourceRepository,
-          checkout:
-            "checkout" in change
-              ? { ...change.checkout, bundleAttachmentId: input.checkout.bundleAttachmentId }
-              : input.checkout,
+          checkout: { ...("checkout" in change ? change.checkout : {}), ...input.checkout },
         }),
       );
       expect(error.message).toContain("does not match");

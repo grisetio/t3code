@@ -2,12 +2,15 @@ import { OrchestrationV2TurnItemJson } from "@t3tools/contracts/orchestrationV2"
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
+import * as ToolOutputBlobStore from "../persistence/ToolOutputBlobStore.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./ProjectionStore.ts";
 import { DEFERRED_WORK_ITEM_TYPES, STEP_NODE_ITEM_TYPES } from "./threadHistoryPaging.ts";
 import { expireToolItemOutput } from "./toolItemStorage.ts";
+import { decodeTurnItemPayloadSync, type StoredTurnItemPayload } from "./TurnItemPayload.ts";
 
 // A subagent's answer is stored in its parent, so its own steps age out first.
 const SUBAGENT_IDLE_DAYS = 2;
@@ -24,7 +27,7 @@ const OUTPUT_PAGE_SIZE = 10;
 // Smaller rows save less than the write costs.
 const MIN_EXPIRED_ITEM_BYTES = 4 * 1024;
 
-const decodeItem = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestrationV2TurnItemJson));
+const decodeStoredItem = Option.liftThrowable(decodeTurnItemPayloadSync);
 const encodeItem = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2TurnItemJson));
 
 /** Names the row that holds the newest compaction whose earlier output is already gone. */
@@ -236,32 +239,39 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
           last_sequence = excluded.last_sequence, updated_at = excluded.updated_at
       `;
       for (let cursor = after; ;) {
-        const rows = yield* sql<{
-          readonly row_id: number;
-          readonly ordinal: number;
-          readonly payload_json: string;
-        }>`
-          SELECT rowid AS row_id, ordinal, payload_json
+        const rows = yield* sql<
+          StoredTurnItemPayload & { readonly row_id: number; readonly ordinal: number }
+        >`
+          SELECT item.rowid AS row_id, ordinal, payload_json,
+            ${sql.literal(ToolOutputBlobStore.selectToolOutput("item"))}
           FROM orchestration_v2_projection_turn_items AS item
             INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx
+          ${sql.literal(ToolOutputBlobStore.joinToolOutput("item"))}
           WHERE thread_id = ${threadId} AND ordinal > ${cursor} AND ordinal < ${before}
             AND inline_work_output >= 0
             AND type IN ('command_execution', 'dynamic_tool')
-            AND octet_length(payload_json) > ${MIN_EXPIRED_ITEM_BYTES} AND ${unread}
+            AND (output_blob_sha256 IS NOT NULL
+              OR octet_length(payload_json) > ${MIN_EXPIRED_ITEM_BYTES})
+            AND ${unread}
             AND ${compactedPast}
           ORDER BY ordinal LIMIT ${OUTPUT_PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
         const updates = rows.flatMap((row) => {
-          const item = decodeItem(row.payload_json);
+          const item = decodeStoredItem(row);
           if (item._tag === "None") return [];
           if (item.value.type !== "command_execution" && item.value.type !== "dynamic_tool")
             return [];
           const payload = encodeItem(expireToolItemOutput(item.value));
+          // An offloaded output can change while the rest of its row stays the same, so its hash
+          // is compared too. What is left is small and goes back inline; the next blob sweep
+          // deletes the output it replaces.
           return [
             sql`
-            UPDATE orchestration_v2_projection_turn_items AS item SET payload_json = ${payload}
+            UPDATE orchestration_v2_projection_turn_items AS item
+            SET payload_json = ${payload}, output_blob_sha256 = NULL
             WHERE item.rowid = ${row.row_id} AND item.thread_id = ${threadId}
-              AND item.payload_json = ${row.payload_json} AND ${compactedPast}
+              AND item.payload_json = ${row.payload_json}
+              AND item.output_blob_sha256 IS ${row.output_blob_sha256} AND ${compactedPast}
               AND EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_threads AS thread
                 WHERE thread.thread_id = item.thread_id AND NOT ${protectedThread}

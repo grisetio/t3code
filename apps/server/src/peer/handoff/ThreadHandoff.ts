@@ -1,3 +1,4 @@
+import { GIT_BUNDLE_MIME_TYPE, MAX_DIRECT_HANDOFF_BUNDLE_BYTES } from "@t3tools/contracts/assets";
 import {
   CommandId,
   MessageId,
@@ -18,6 +19,7 @@ import {
   type ThreadHandoffProvisionProject,
 } from "@t3tools/contracts/orchestrationV2";
 import {
+  type HandoffMirrorBundleRef,
   OrchestratorMcpFailure,
   type OrchestratorMcpImportedMessage,
   type OrchestratorMcpImportedSender,
@@ -45,8 +47,14 @@ import * as Stream from "effect/Stream";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import {
+  isLocalLoopbackHost,
+  isSharedAddressSpaceHost,
+  isTailnetHost,
+} from "@t3tools/shared/hostClassification";
 import { projectsWithRepository } from "@t3tools/shared/repositoryProjects";
 
+import * as ServerConfig from "../../config.ts";
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import type * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import { AttachmentToolkit } from "../../mcp/toolkits/attachment/tools.ts";
@@ -61,6 +69,7 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../../serverActivation.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import { projectFolders } from "../../workspace/WorkspaceFolders.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
@@ -306,14 +315,81 @@ const onAnotherPort = (
   );
 };
 
-/** What both a move and a delegated checkout upload with. */
-export const makeBundleUpload = Effect.gen(function* () {
+const moveFailed = (error: { readonly message: string }) =>
+  new ThreadHandoffError({ reason: "failed", message: error.message });
+
+/** How a bundle gets to one linked environment, chosen before packing so the pack fits it. */
+interface BundleRoute {
+  readonly maxBundleBytes: number;
+  /** Set when the bundle goes through the Git mirror instead of straight to the other machine. */
+  readonly mirror?: {
+    readonly mirror: ServerConfig.HandoffGitMirror;
+    readonly repoSlug: string;
+  };
+}
+
+type SentBundle =
+  | { readonly attachmentId: string }
+  | {
+      readonly mirrorBundle: HandoffMirrorBundleRef;
+      readonly sha256: string;
+      readonly sizeBytes: number;
+    };
+
+/** The other machine checks its side of the route too, and refuses a large upload over a tunnel. */
+const isDirectRoute = (url: string) => {
+  const { hostname } = new URL(url);
+  return (
+    isLocalLoopbackHost(hostname) || isTailnetHost(hostname) || isSharedAddressSpaceHost(hostname)
+  );
+};
+
+export const makeBundleTransport = Effect.gen(function* () {
   const forwarding = yield* PeerForwarding.PeerForwarding;
   const links = yield* PeerLinks.PeerLinks;
   const fileSystem = yield* FileSystem.FileSystem;
   const httpClient = yield* HttpClient.HttpClient;
-  /** Uploads the bundle there through its signed upload route. */
-  return Effect.fn("ThreadHandoff.upload")(function* (
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const git = yield* HandoffGit.HandoffGit;
+
+  /**
+   * The mirror when both machines have one and it serves the repository, or else an upload. A
+   * mirror that is configured but cannot be used fails the move: a quiet detour would hide that.
+   */
+  const routeTo = Effect.fn("ThreadHandoff.routeTo")(function* (
+    environmentId: EnvironmentId,
+    repositoryKey: Effect.Effect<string | undefined>,
+  ): Effect.fn.Return<BundleRoute, ThreadHandoffError> {
+    const peer = yield* links.resolve(environmentId).pipe(Effect.mapError(moveFailed));
+    if (peer.capabilities.handoffGitMirror === true) {
+      const mirror = yield* settings.getSettings.pipe(
+        Effect.flatMap(ServerConfig.resolveHandoffGitMirror),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.mapError(moveFailed),
+      );
+      const key = mirror === undefined ? undefined : yield* repositoryKey;
+      const repoSlug = key === undefined ? undefined : HandoffGit.mirrorRepoSlug(key);
+      if (
+        mirror !== undefined &&
+        repoSlug !== undefined &&
+        (yield* git.mirrorServes(mirror, repoSlug).pipe(Effect.mapError(moveFailed)))
+      ) {
+        return {
+          maxBundleBytes: HandoffGit.MAX_MIRROR_BUNDLE_BYTES,
+          mirror: { mirror, repoSlug },
+        };
+      }
+    }
+    return {
+      maxBundleBytes:
+        peer.capabilities.largeHandoffBundles === true && isDirectRoute(peer.url)
+          ? MAX_DIRECT_HANDOFF_BUNDLE_BYTES
+          : HandoffGit.MAX_HANDOFF_BUNDLE_BYTES,
+    };
+  });
+
+  /** Uploads the bundle or folder there through its signed upload route. */
+  const upload = Effect.fn("ThreadHandoff.upload")(function* (
     scope: McpInvocationContext.McpThreadInvocationScope,
     environmentId: EnvironmentId,
     packed: Pick<HandoffGit.HandoffPackage, "bundlePath" | "bundleBytes"> & {
@@ -321,8 +397,7 @@ export const makeBundleUpload = Effect.gen(function* () {
     },
     beforeSend?: (attachmentId: string) => Effect.Effect<void, ThreadHandoffError>,
   ) {
-    const mimeType =
-      packed.snapshot === undefined ? "application/x-tar" : "application/x-git-bundle";
+    const mimeType = packed.snapshot === undefined ? "application/x-tar" : GIT_BUNDLE_MIME_TYPE;
     const prepared = yield* forwarding
       .call(scope, AttachmentToolkit.tools.t3_attachment_prepare_upload, environmentId, {
         upload: {
@@ -336,14 +411,9 @@ export const makeBundleUpload = Effect.gen(function* () {
         },
       })
       .pipe(Effect.mapError(fromRemote));
-    const resolved = yield* links
-      .resolve(environmentId)
-      .pipe(
-        Effect.mapError(
-          (error) => new ThreadHandoffError({ reason: "failed", message: error.message }),
-        ),
-      );
-    const bytes = yield* fileSystem.readFile(packed.bundlePath).pipe(
+    const resolved = yield* links.resolve(environmentId).pipe(Effect.mapError(moveFailed));
+    const body = yield* HttpBody.file(packed.bundlePath, { contentType: mimeType }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.mapError(
         (cause) =>
           new ThreadHandoffError({
@@ -357,7 +427,7 @@ export const makeBundleUpload = Effect.gen(function* () {
     const response = yield* httpClient
       .execute(
         HttpClientRequest.post(`${resolved.url}${prepared.relativeUrl}`).pipe(
-          HttpClientRequest.setBody(HttpBody.uint8Array(bytes, mimeType)),
+          HttpClientRequest.setBody(body),
         ),
       )
       .pipe(
@@ -382,7 +452,75 @@ export const makeBundleUpload = Effect.gen(function* () {
     }
     return prepared.attachmentId;
   });
+
+  const send = Effect.fn("ThreadHandoff.send")(function* (
+    scope: McpInvocationContext.McpThreadInvocationScope,
+    environmentId: EnvironmentId,
+    route: BundleRoute,
+    /** The mirror ref both machines derive for this operation. */
+    ref: string,
+    packed: Parameters<typeof upload>[2],
+  ): Effect.fn.Return<SentBundle, ThreadHandoffError> {
+    if (route.mirror === undefined)
+      return { attachmentId: yield* upload(scope, environmentId, packed) };
+    const { mirror, repoSlug } = route.mirror;
+    const mirrorBundle = { repoSlug, ref };
+    const sent = yield* git
+      .sendToMirror({ mirror, bundle: mirrorBundle, bundlePath: packed.bundlePath })
+      .pipe(Effect.mapError(moveFailed));
+    return { mirrorBundle, ...sent };
+  });
+
+  return { routeTo, upload, send };
 });
+
+// A departing move keeps where its bundle went as one id, so a retry after a restart names the same
+// bundle. The mirror's ref follows from the move, and its address is never stored with the thread.
+const mirrorTransferId = (sent: Extract<SentBundle, { readonly mirrorBundle: unknown }>) =>
+  `mirror:${sent.mirrorBundle.repoSlug}:${sent.sizeBytes}:${sent.sha256}`;
+const MIRROR_TRANSFER_ID = /^mirror:([^:]+):(\d+):([0-9a-f]{64})$/;
+
+/** Whether an import refused because the mirror no longer holds what an earlier attempt sent. */
+const lostMirrorBundle = (transferId: string, refusal: string) => {
+  const [, repoSlug] = MIRROR_TRANSFER_ID.exec(transferId) ?? [];
+  return (
+    repoSlug !== undefined &&
+    (["missing", "mismatch"] as const).some(
+      (reason) =>
+        new HandoffGit.HandoffMirrorError({ step: "fetch", repoSlug, reason }).message === refusal,
+    )
+  );
+};
+
+/** A move's bundle as the import there takes it. */
+const importedBundle = (
+  handoffId: string,
+  bundle: Extract<OrchestrationV2ThreadHandoff, { state: "departing" }>["sentBundle"],
+  subagentBranches: NonNullable<OrchestratorMcpThreadImportInput["subagentBranches"]>,
+): Pick<OrchestratorMcpThreadImportInput, "bundle" | "mirrorBundle" | "subagentBranches"> => {
+  const branches = subagentBranches.length === 0 ? {} : { subagentBranches };
+  const [, repoSlug, sizeBytes, sha256] = MIRROR_TRANSFER_ID.exec(bundle?.attachmentId ?? "") ?? [];
+  if (
+    bundle === undefined ||
+    repoSlug === undefined ||
+    sizeBytes === undefined ||
+    sha256 === undefined
+  )
+    return { ...branches, ...(bundle === undefined ? {} : { bundle }) };
+  const { branch, tip, snapshot } = bundle;
+  return {
+    mirrorBundle: {
+      repoSlug,
+      ref: HandoffGit.threadMirrorRef(handoffId),
+      sha256,
+      sizeBytes: Number(sizeBytes),
+      branch,
+      tip,
+      snapshot,
+      ...branches,
+    },
+  };
+};
 
 type MoveDestination = Pick<OrchestrationV2ThreadHandoff, "environmentId" | "label">;
 
@@ -400,7 +538,7 @@ const make = Effect.gen(function* () {
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const git = yield* HandoffGit.HandoffGit;
   const taskFolders = yield* TaskFolders.TaskFolders;
-  const upload = yield* makeBundleUpload;
+  const bundles = yield* makeBundleTransport;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
@@ -1146,7 +1284,7 @@ const make = Effect.gen(function* () {
           Effect.provideService(Path.Path, path),
         );
         // Remember a replacement before POST. Shutdown can lose the reply to a stored archive.
-        return yield* upload(
+        return yield* bundles.upload(
           scope,
           handoff.environmentId,
           archive,
@@ -1170,8 +1308,17 @@ const make = Effect.gen(function* () {
           message: "The checkout for this move is unavailable.",
         });
       }
-      const packed =
+      const route =
         asScratch || cwd === undefined || saved || recovery.upload
+          ? undefined
+          : yield* bundles.routeTo(
+              handoff.environmentId,
+              sourceRepository(thread.projectId, true).pipe(
+                Effect.map((source) => source?.canonicalKey),
+              ),
+            );
+      const packed =
+        cwd === undefined || route === undefined
           ? undefined
           : yield* git
               .pack({
@@ -1180,6 +1327,7 @@ const make = Effect.gen(function* () {
                 outDir: tempDir,
                 trackedFolders,
                 extras: requested,
+                maxBundleBytes: route.maxBundleBytes,
               })
               .pipe(
                 // A folder outside git is refused too: moving only the conversation leaves its files behind.
@@ -1198,9 +1346,16 @@ const make = Effect.gen(function* () {
           Effect.uninterruptible,
         );
       }
-      if (packed !== undefined) {
+      if (packed !== undefined && route !== undefined) {
         if (replaceBundle) uncertain = true;
-        const attachmentId = yield* upload(scope, handoff.environmentId, packed);
+        const sent = yield* bundles.send(
+          scope,
+          handoff.environmentId,
+          route,
+          HandoffGit.threadMirrorRef(handoff.handoffId),
+          packed,
+        );
+        const attachmentId = "attachmentId" in sent ? sent.attachmentId : mirrorTransferId(sent);
         const { branch, tip, snapshot, extras, lfs } = packed;
         recovery.upload = { bundle: { attachmentId, branch, tip, snapshot }, extras, lfs };
       }
@@ -1244,7 +1399,7 @@ const make = Effect.gen(function* () {
         handoff,
         subagentReports(subagents, extras),
       );
-      const importArgs = {
+      const threadArgs = {
         source: {
           environmentId: hereId,
           threadId,
@@ -1257,8 +1412,10 @@ const make = Effect.gen(function* () {
         interactionMode: thread.interactionMode,
         messages: messagesToMove(true),
         continuationPrompt: promptWith(lfsNotice),
-        ...(subagentBranches.length === 0 ? {} : { subagentBranches }),
-        ...(bundle === undefined ? {} : { bundle }),
+      };
+      const importArgs = {
+        ...threadArgs,
+        ...importedBundle(handoff.handoffId, bundle, subagentBranches),
       };
       const optional: Pick<OrchestratorMcpThreadImportInput, "group" | "pin" | "messageContext"> = {
         ...(thread.group ? { group: thread.group } : {}),
@@ -1317,8 +1474,12 @@ const make = Effect.gen(function* () {
                 if (!bundle) return yield* failure;
                 const probe = yield* Effect.result(
                   importWith({
-                    ...importArgs,
-                    bundle: { ...bundle, attachmentId: "confirm-only" },
+                    ...threadArgs,
+                    ...importedBundle(
+                      handoff.handoffId,
+                      { ...bundle, attachmentId: "confirm-only" },
+                      subagentBranches,
+                    ),
                   }),
                 );
                 if (probe._tag === "Success") return probe.success;
@@ -1416,7 +1577,9 @@ const make = Effect.gen(function* () {
           ? reply.failure.message ===
             "The file must be a pending upload from t3_attachment_prepare_upload."
           : reply.failure.message === UPLOAD_OWNER_REFUSAL ||
-            reply.failure.message === "The upload was not found. Upload it again.")
+            reply.failure.message === "The upload was not found. Upload it again." ||
+            // One just sent is gone only when the two machines use different mirrors.
+            (packed === undefined && lostMirrorBundle(bundle.attachmentId, reply.failure.message)))
       ) {
         delete recovery.upload;
         // Only a confirmed miss lets a missing checkout end the move. A second
@@ -1469,7 +1632,9 @@ const make = Effect.gen(function* () {
     const original = handoff.sentBundle?.attachmentId;
     const rebuilt = recovery.upload?.bundle.attachmentId;
     if (original && rebuilt && original !== rebuilt) {
-      for (const attachmentId of result.success.created ? [original] : [original, rebuilt]) {
+      const superseded = result.success.created ? [original] : [original, rebuilt];
+      // The import there takes its own bundle off the mirror.
+      for (const attachmentId of superseded.filter((id) => !MIRROR_TRANSFER_ID.test(id))) {
         yield* forwarding
           .call(scope, AttachmentToolkit.tools.t3_attachment_discard, handoff.environmentId, {
             attachmentId,

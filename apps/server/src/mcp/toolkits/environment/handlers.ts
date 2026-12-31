@@ -24,6 +24,8 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
 import { EnvironmentToolkit } from "./tools.ts";
 import * as HostCapabilities from "../../../environment/HostCapabilities.ts";
+import { assertNotLinked } from "../../linkOrigin.ts";
+import * as EnvironmentRouter from "../../../routing/EnvironmentRouterService.ts";
 
 function cutInstructions(text: string, limit: number) {
   const kept = graphemePrefixByCodePoints(text, limit);
@@ -323,6 +325,20 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         hostCapabilities: yield* hostCapabilities.get,
         ...(current.environmentTags.length === 0 ? {} : { tags: current.environmentTags }),
       };
+    }),
+  ),
+  t3_environment_choose: McpToolAccess.reads((requirements) =>
+    Effect.gen(function* () {
+      const caller = yield* access;
+      yield* assertNotLinked(caller, "use this environment's links");
+      const router = yield* EnvironmentRouter.EnvironmentRouter;
+      return yield* router.choose(requirements).pipe(
+        Effect.catchTags({
+          EnvironmentRouteProjectNotFoundError: ({ message }) => Effect.fail(invalid(message)),
+          EnvironmentRoutingError: ({ message }) =>
+            Effect.fail(new OrchestratorMcpFailure({ code: "orchestration_error", message })),
+        }),
+      );
     }),
   ),
   t3_environment_preferences_update: McpToolAccess.writesEnvironment((patch, check) =>

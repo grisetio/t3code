@@ -124,7 +124,6 @@ import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
-import * as PeerClientPairingHttp from "./peer/http.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as HandoffGit from "./peer/handoff/HandoffGit.ts";
 import * as HandoffImport from "./peer/handoff/HandoffImport.ts";
@@ -300,6 +299,10 @@ import { manageTailscaleServe } from "@t3tools/tailscale";
 import * as ServerActivation from "./serverActivation.ts";
 import * as DelegatedCheckoutService from "./peer/DelegatedCheckoutService.ts";
 import * as HostCapabilities from "./environment/HostCapabilities.ts";
+import * as PeerHttp from "./peer/http.ts";
+import * as EnvironmentRouter from "./routing/EnvironmentRouterService.ts";
+import * as ArbiterAdmission from "./arbiter/ArbiterAdmissionService.ts";
+import * as ArbiterHttp from "./arbiter/http.ts";
 
 // Escaped MCP handoff provenance can exceed find-my-way's 100-character segment default.
 const HTTP_ROUTER_CONFIG = {
@@ -1009,6 +1012,8 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
 );
 
 const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
+  // One instance for startup, the arbiter's routes, routing and clients: opens are announced in it.
+  Layer.provideMerge(ArbiterAdmission.layer),
   Layer.provideMerge(layerUsage),
   Layer.provideMerge(layerBackground),
   // The same layer the event sink uses; memoized, subscriptions and batch ranking share it.
@@ -1068,7 +1073,12 @@ const layerMakeRoutes = Layer.mergeAll(
         ),
       ),
       Layer.provide(McpOAuthHttp.layer.pipe(Layer.provide(McpOAuth.layer))),
-      Layer.provide(PeerClientPairingHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
+      Layer.provide(
+        Layer.merge(PeerHttp.layer, PeerHttp.layerRouting).pipe(
+          Layer.provide(PeerClientPairing.layerIssuer),
+        ),
+      ),
+      Layer.provide(ArbiterHttp.layer),
       Layer.provide(CloudHttp.layer),
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(PullRequestHttp.layer),
@@ -1162,10 +1172,18 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(PreviewBrowser.layer),
   // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
   Layer.provide(
-    Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(
-      Layer.provideMerge(PeerMcpClient.layer),
-      Layer.provideMerge(PeerLinks.layer),
-    ),
+    Layer.mergeAll(
+      PeerForwarding.layer,
+      PeerThreadRelay.layer,
+      PeerClientPairing.layer,
+      Layer.unwrap(
+        Effect.map(ServerConfig.ServerConfig, ({ arbiterStatusUrl }) =>
+          EnvironmentRouter.layerWithOptions({
+            arbiterStatusUrl: Effect.succeed(arbiterStatusUrl),
+          }),
+        ),
+      ),
+    ).pipe(Layer.provideMerge(PeerMcpClient.layer), Layer.provideMerge(PeerLinks.layer)),
   ),
   // Grouped because `.pipe` is only typed up to 20 steps.
   Layer.provide(

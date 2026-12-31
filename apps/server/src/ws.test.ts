@@ -21,7 +21,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
+  AuthEnvironmentMaintainScope,
   AuthEnvironmentScope,
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   type AuthAccessStreamEvent,
@@ -97,6 +99,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -130,6 +133,7 @@ import {
   applyThreadStreamItem,
   initialThreadStreamState,
 } from "../../../packages/client-runtime/src/state/threadStream.ts";
+import * as ArbiterAdmission from "./arbiter/ArbiterAdmissionService.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as HostCapabilities from "./environment/HostCapabilities.ts";
@@ -149,6 +153,7 @@ import * as Keybindings from "./keybindings.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as RpcInstrumentation from "./observability/RpcInstrumentation.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
+import * as EnvironmentRouter from "./routing/EnvironmentRouterService.ts";
 import * as SecretResolver from "./secrets/SecretResolver.ts";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
 import * as ServerSettings from "./serverSettings.ts";
@@ -474,6 +479,7 @@ const makeLayerConfigSources = () => {
       }),
     ),
     HostCapabilities.layerTest(testHostCapabilities),
+    ArbiterAdmission.layer.pipe(Layer.provide(FetchHttpClient.layer)),
     Layer.succeed(
       RemoteOpenTargets.RemoteOpenTargets,
       RemoteOpenTargets.RemoteOpenTargets.of({
@@ -2214,6 +2220,146 @@ it.effect(
 
       yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
     }).pipe(Effect.provide(Layer.fresh(layerConfigSources))),
+);
+
+it.effect("only a client that asks for it hears that admission moved", () =>
+  Effect.gen(function* () {
+    const arbiter = yield* ArbiterAdmission.ArbiterAdmissionService;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const older = yield* Queue.unbounded<ServerConfigStreamEvent>();
+    const current = yield* Queue.unbounded<ServerConfigStreamEvent>();
+    const olderId = RpcMessage.RequestId("older");
+    const currentId = RpcMessage.RequestId("current");
+    const server = yield* RpcServer.makeNoSerialization(RpcGroup.make(WsSubscribeServerConfigRpc), {
+      ...WS_RPC_SERVER_OPTIONS,
+      onFromServer: (response) =>
+        response._tag === "Chunk"
+          ? Queue.offerAll(response.requestId === olderId ? older : current, response.values)
+          : Effect.void,
+    }).pipe(
+      Effect.provide(
+        makeServerConfigRpcLayer("admission-test").pipe(
+          Layer.provide(layerServerConfigRpcServices("admission-test")),
+        ),
+      ),
+    );
+    const next = (events: Queue.Queue<ServerConfigStreamEvent>, requestId: typeof olderId) =>
+      Queue.take(events).pipe(
+        Effect.tap(() => server.write(0, { _tag: "Ack", requestId })),
+        Effect.map((event) => ({ type: event.type, payload: "payload" in event && event.payload })),
+      );
+    for (const [id, payload] of [
+      [olderId, {}],
+      [currentId, { arbiterAdmission: true }],
+    ] as const) {
+      yield* server.write(0, {
+        _tag: "Request",
+        id,
+        tag: WS_METHODS.subscribeServerConfig,
+        payload,
+        headers: Headers.empty,
+      });
+    }
+    assert.equal((yield* next(older, olderId)).type, "snapshot");
+    assert.equal((yield* next(current, currentId)).type, "snapshot");
+    assert.deepEqual(yield* next(current, currentId), {
+      type: "arbiterAdmissionUpdated",
+      payload: { acceptingTurns: true, draining: false, generation: 0 },
+    });
+
+    yield* arbiter.close(4);
+    assert.deepEqual(yield* next(current, currentId), {
+      type: "arbiterAdmissionUpdated",
+      payload: { acceptingTurns: false, draining: true, generation: 4 },
+    });
+    // An event an older client cannot decode would end its connection. Its next one is this.
+    yield* settings.updateSettings({ defaultAutoPull: true });
+    assert.equal((yield* next(older, olderId)).type, "settingsUpdated");
+  }).pipe(Effect.scoped, Effect.provide(Layer.fresh(layerConfigSources))),
+);
+
+const environmentRoutingRpcs = pickWsRpcs([
+  WS_METHODS.environmentRouteChoose,
+  WS_METHODS.arbiterStatus,
+  WS_METHODS.arbiterReopen,
+]);
+
+it.effect(
+  "a client routes, reads the drain, and reopens only with the scope and confirmation",
+  () =>
+    Effect.gen(function* () {
+      const arbiter = yield* ArbiterAdmission.ArbiterAdmissionService;
+      const asked: Array<unknown> = [];
+      const decision = {
+        selected: {
+          environmentId: EnvironmentId.make("box"),
+          projectId: null,
+          needsClone: true,
+          score: 3,
+        },
+        candidates: [],
+      };
+      const layerRouter = Layer.succeed(
+        EnvironmentRouter.EnvironmentRouter,
+        EnvironmentRouter.EnvironmentRouter.of({
+          localState: Effect.die("No linked environment asks here"),
+          choose: (input) => {
+            asked.push(input);
+            return input.projectId === undefined
+              ? Effect.succeed(decision)
+              : Effect.fail(
+                  new EnvironmentRouter.EnvironmentRouteProjectNotFoundError({
+                    projectId: input.projectId,
+                  }),
+                );
+          },
+        }),
+      );
+      const connect = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+        RpcTest.makeClient(environmentRoutingRpcs).pipe(
+          Effect.provide(
+            Ws.layerEnvironmentRoutingWsRpc.pipe(
+              Layer.provide(layerRouter),
+              Layer.merge(RpcAuthorization.layer(scopes)),
+            ),
+          ),
+        );
+      const operator = yield* connect([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]);
+      const maintainer = yield* connect([AuthEnvironmentMaintainScope]);
+
+      const request = { weights: { box: 100 }, allowCloneOnDemand: true };
+      assert.deepEqual(yield* operator[WS_METHODS.environmentRouteChoose](request), decision);
+      assert.deepEqual(asked, [request]);
+      assert.include(
+        yield* Effect.flip(
+          operator[WS_METHODS.environmentRouteChoose]({ projectId: ProjectId.make("gone") }),
+        ),
+        { _tag: "EnvironmentRouteError", reason: "project-not-found" },
+      );
+
+      yield* arbiter.close(2);
+      assert.deepEqual(yield* operator[WS_METHODS.arbiterStatus]({}), {
+        acceptingTurns: false,
+        draining: true,
+        generation: 2,
+        state: "closed",
+        source: "arbiter",
+        activeTurns: 0,
+      });
+      const confirmed = { confirmRelinquishArbiter: true };
+      assert.include(yield* Effect.flip(operator[WS_METHODS.arbiterReopen](confirmed)), {
+        _tag: "EnvironmentAuthorizationError",
+      });
+      assert.include(
+        yield* Effect.flip(
+          maintainer[WS_METHODS.arbiterReopen]({ confirmRelinquishArbiter: false }),
+        ),
+        { _tag: "ArbiterError", reason: "unconfirmed" },
+      );
+      assert.equal((yield* arbiter.current).state, "closed");
+      yield* maintainer[WS_METHODS.arbiterReopen](confirmed);
+      assert.deepInclude(yield* arbiter.current, { state: "open", source: "manual_break_glass" });
+    }).pipe(Effect.scoped, Effect.provide(Layer.fresh(layerConfigSources))),
 );
 
 it.effect("access changes made while the snapshot loads reach the client after it", () =>

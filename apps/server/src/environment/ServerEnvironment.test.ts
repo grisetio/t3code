@@ -193,6 +193,69 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
       expect(descriptor.capabilities.voiceTranscription).toBe(host.supported);
     }),
   );
+  it.effect("advertises a handoff Git mirror only when moves can use it, and never names it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      const tokenFile = `${baseDir}/mirror-token`;
+      yield* fs.writeFileString(tokenFile, "file-token\n");
+      const url = "https://mirror.test/git";
+      const token = "mirror-token";
+      const hostUrl = { T3CODE_HANDOFF_GIT_MIRROR_URL: url };
+      for (const [settings, environment, advertised] of [
+        [{}, {}, false],
+        [{ handoffGitMirrorUrl: url }, {}, true],
+        [{ handoffGitMirrorUrl: url, handoffGitMirrorToken: token }, {}, true],
+        [{ handoffGitMirrorUrl: "http://mirror.test/git" }, {}, true],
+        // A token never crosses the network in the clear.
+        [
+          { handoffGitMirrorUrl: "http://mirror.test/git", handoffGitMirrorToken: token },
+          {},
+          false,
+        ],
+        [
+          { handoffGitMirrorUrl: "http://127.0.0.1.mirror.test/git", handoffGitMirrorToken: token },
+          {},
+          false,
+        ],
+        ...["127.0.0.1", "localhost", "[::1]"].map(
+          (host) =>
+            [
+              { handoffGitMirrorUrl: `http://${host}:8443/git`, handoffGitMirrorToken: token },
+              {},
+              true,
+            ] as const,
+        ),
+        [{ handoffGitMirrorUrl: "https://me:secret@mirror.test/git" }, {}, false],
+        [{ handoffGitMirrorUrl: "file:///srv/git" }, {}, false],
+        // The host's token goes only to the address the host itself names.
+        [{ handoffGitMirrorUrl: url }, { T3CODE_HANDOFF_GIT_MIRROR_TOKEN: token }, false],
+        [{}, { ...hostUrl, T3CODE_HANDOFF_GIT_MIRROR_TOKEN: token }, true],
+        [{}, { ...hostUrl, T3CODE_HANDOFF_GIT_MIRROR_TOKEN_FILE: tokenFile }, true],
+        [{}, { ...hostUrl, T3CODE_HANDOFF_GIT_MIRROR_TOKEN_FILE: `${tokenFile}-gone` }, false],
+      ] as const) {
+        const descriptor = yield* Effect.gen(function* () {
+          const environmentService = yield* ServerEnvironment.ServerEnvironment;
+          return yield* environmentService.getDescriptor;
+        }).pipe(
+          Effect.provide(
+            ServerEnvironment.layer.pipe(
+              Layer.provide(layerEmptySecretStore),
+              Layer.provide(ServerSettings.layerTest(settings)),
+              Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+              Layer.fresh,
+            ),
+          ),
+          Effect.provideService(HostProcess.Environment, environment),
+        );
+        const { handoffGitMirror, largeHandoffBundles } = descriptor.capabilities;
+        const name = JSON.stringify([settings, environment]);
+        expect(handoffGitMirror, name).toBe(advertised ? true : undefined);
+        expect(largeHandoffBundles).toBe(true);
+        expect(JSON.stringify(descriptor)).not.toMatch(/mirror\.test|mirror-token|file-token/);
+      }
+    }),
+  );
   it.effect.each([
     { name: "missing", content: undefined },
     { name: "empty", content: "" },

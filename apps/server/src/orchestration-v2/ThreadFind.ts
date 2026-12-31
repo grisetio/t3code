@@ -29,13 +29,14 @@ import { extractedTextPath } from "../attachmentPaths.ts";
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { JAVASCRIPT_TRIM_WHITESPACE } from "./deferredCommandMessage.ts";
-import { decodeTurnItemPayload } from "./TurnItemPayload.ts";
+import { decodeTurnItemPayload, type StoredTurnItemPayload } from "./TurnItemPayload.ts";
 import { opensWindowsDrivePaths } from "../workspace/hostDrivePath.ts";
 import {
   ProjectionStoreReadError,
   ProjectionStoreThreadNotFoundError,
   type ProjectionStoreV2Error,
 } from "./ProjectionStore.ts";
+import * as ToolOutputBlobStore from "../persistence/ToolOutputBlobStore.ts";
 
 interface FindRow {
   readonly position: number;
@@ -44,7 +45,7 @@ interface FindRow {
   readonly sourceItemId: TurnItemId;
 }
 interface FindPayload extends FindRow {
-  readonly payload: string;
+  readonly payload: StoredTurnItemPayload;
   readonly entryId: string;
   readonly runId: OrchestrationV2TurnItem["runId"];
   readonly type: OrchestrationV2TurnItem["type"];
@@ -373,16 +374,18 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
     const sources = yield* encodeSources(
       rows.map((row) => ({ threadId: row.sourceThreadId, id: row.sourceItemId })),
     ).pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
-    const payloads = yield* sql<{
-      thread_id: string;
-      turn_item_id: string;
-      payload_json: string;
-      entry_id: string;
-      run_id: OrchestrationV2TurnItem["runId"];
-      item_type: OrchestrationV2TurnItem["type"];
-      empty_text: number | null;
-    }>`
+    const payloads = yield* sql<
+      StoredTurnItemPayload & {
+        thread_id: string;
+        turn_item_id: string;
+        entry_id: string;
+        run_id: OrchestrationV2TurnItem["runId"];
+        item_type: OrchestrationV2TurnItem["type"];
+        empty_text: number | null;
+      }
+    >`
       SELECT item.thread_id, item.turn_item_id, item.payload_json,
+        ${sql.literal(ToolOutputBlobStore.selectToolOutput("item"))},
         COALESCE(json_extract(item.payload_json, '$.messageId'), item.turn_item_id) AS entry_id,
         json_extract(item.payload_json, '$.runId') AS run_id,
         json_extract(item.payload_json, '$.type') AS item_type,
@@ -391,6 +394,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       JOIN json_each(${sources}) AS wanted
         ON item.thread_id = json_extract(wanted.value, '$.threadId')
           AND item.turn_item_id = json_extract(wanted.value, '$.id')
+      ${sql.literal(ToolOutputBlobStore.joinToolOutput("item"))}
     `.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })));
     const byThread = new Map<string, Map<string, (typeof payloads)[number]>>();
     for (const row of payloads) {
@@ -404,7 +408,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         ? Effect.fail(new ProjectionStoreReadError({ threadId }))
         : Effect.succeed({
             ...row,
-            payload: payload.payload_json,
+            payload,
             entryId: payload.entry_id,
             runId: payload.run_id,
             type: payload.item_type,
@@ -509,17 +513,21 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       const index = yield* readIndex(threadId);
       const sourceThreadIds = [...new Set([threadId, ...index.map((row) => row.sourceThreadId)])];
       // Only fetch output for likely visuals. The full payload can include the entire HTML source.
-      const renders = yield* sql<{
-        thread_id: ThreadId;
-        turn_item_id: TurnItemId;
-        run_id: FindDocument["runId"];
-        toolName: string;
-        output: string | null;
-      }>`
+      const renders = yield* sql<
+        ToolOutputBlobStore.ToolOutputColumns & {
+          thread_id: ThreadId;
+          turn_item_id: TurnItemId;
+          run_id: FindDocument["runId"];
+          toolName: string;
+          output: string | null;
+        }
+      >`
         SELECT thread_id, turn_item_id, run_id,
           json_extract(payload_json, '$.toolName') AS toolName,
-          payload_json -> '$.output' AS output
-        FROM orchestration_v2_projection_turn_items
+          payload_json -> '$.output' AS output,
+          ${sql.literal(ToolOutputBlobStore.selectToolOutput("item"))}
+        FROM orchestration_v2_projection_turn_items AS item
+        ${sql.literal(ToolOutputBlobStore.joinToolOutput("item"))}
         WHERE thread_id IN (SELECT value FROM json_each(${yield* encodeThreadIds(sourceThreadIds)}))
           AND type = 'dynamic_tool' AND status = 'completed'
           AND inline_work_output = 1
@@ -655,10 +663,13 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         );
         if (fileSystem && config && data.visuals?.length) {
           for (const visual of data.visuals) {
-            const page = htmlRenderFromToolItem({
-              toolName: visual.toolName,
-              output: Option.getOrUndefined(decodeOutput(visual.output)),
-            });
+            const inline = { output: Option.getOrUndefined(decodeOutput(visual.output)) };
+            const { output } = (yield* ToolOutputBlobStore.readToolOutput(inline, visual).pipe(
+              Effect.mapError(
+                (cause) => new ProjectionStoreReadError({ threadId: visual.thread_id, cause }),
+              ),
+            )) as typeof inline;
+            const page = htmlRenderFromToolItem({ toolName: visual.toolName, output });
             if (!page) continue;
             const path = resolveAttachmentPathById({
               attachmentsDir: config.attachmentsDir,

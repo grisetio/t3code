@@ -1579,6 +1579,14 @@ export function createServerEnvironmentAtoms<R, E>(
       ).pipe(Atom.withLabel("environment-data:server:workflows:about-everywhere")),
   );
 
+  const arbiterStatus = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:server:arbiter-status",
+    tag: WS_METHODS.arbiterStatus,
+    idleTtlMs: 0,
+    staleTimeMs: 5_000,
+    refreshIntervalMs: 5_000,
+  });
+
   return {
     configValueAtom,
     skillMentionsAtom,
@@ -1747,6 +1755,23 @@ export function createServerEnvironmentAtoms<R, E>(
       staleTimeMs: 5_000,
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
+    }),
+    /** Asks this environment, and it the ones it links to, which should take a new run. */
+    routeChoice: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:route-choice",
+      idleTtlMs: 0,
+      staleTimeMs: 5_000,
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.environmentRouteChoose>) =>
+        request(WS_METHODS.environmentRouteChoose, input).pipe(Effect.timeout("8 seconds")),
+    }),
+    /** Mount it only while `arbiterAdmission` reports a drain: it follows the runs left to finish. */
+    arbiterStatus,
+    reopenArbiter: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:reopen-arbiter",
+      tag: WS_METHODS.arbiterReopen,
+      concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
+      onSettled: ({ environmentId }, registry) =>
+        Effect.sync(() => registry.refresh(arbiterStatus({ environmentId, input: {} }))),
     }),
     /** The same snapshot, refreshed while a thread's details card shows machine load. */
     liveHostResources: createEnvironmentQueryAtomFamily(runtime, {

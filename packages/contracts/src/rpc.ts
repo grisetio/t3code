@@ -43,6 +43,12 @@ import {
   PeerLinkThreadReadError,
   PeerLinkBackInput,
   PeerLinkBackResult,
+  ArbiterError,
+  ArbiterReopenInput,
+  ArbiterStatus,
+  EnvironmentRouteDecision,
+  EnvironmentRouteError,
+  EnvironmentRouteInput,
 } from "./peerLink.ts";
 import {
   ChatGptReconnectProfileInput,
@@ -699,6 +705,9 @@ export const WS_METHODS = {
   peerLinksPairClient: "peerLinks.pairClient",
   peerLinksPairLink: "peerLinks.pairLink",
   peerLinksLinkBack: "peerLinks.linkBack",
+  environmentRouteChoose: "environment.routeChoose",
+  arbiterStatus: "arbiter.status",
+  arbiterReopen: "arbiter.reopen",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1209,6 +1218,26 @@ const WsPeerLinksNamesRpc = Rpc.make(WS_METHODS.peerLinksNames, {
   payload: Schema.Struct({}),
   success: Schema.Struct({ links: Schema.Array(PeerLinkName) }),
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+/** Which of this environment and those it links to should take a run now. Moves nothing itself. */
+const WsEnvironmentRouteChooseRpc = Rpc.make(WS_METHODS.environmentRouteChoose, {
+  payload: EnvironmentRouteInput,
+  success: EnvironmentRouteDecision,
+  error: Schema.Union([EnvironmentRouteError, EnvironmentAuthorizationError]),
+});
+
+const WsArbiterStatusRpc = Rpc.make(WS_METHODS.arbiterStatus, {
+  payload: Schema.Struct({}),
+  success: ArbiterStatus,
+  error: Schema.Union([ArbiterError, EnvironmentAuthorizationError]),
+});
+
+/** Starts runs again without the host arbiter, when a person has given up on it. */
+const WsArbiterReopenRpc = Rpc.make(WS_METHODS.arbiterReopen, {
+  payload: ArbiterReopenInput,
+  success: Schema.Struct({ generation: NonNegativeInt }),
+  error: Schema.Union([ArbiterError, EnvironmentAuthorizationError]),
 });
 
 const WsPeerLinksLinkRpc = Rpc.make(WS_METHODS.peerLinksLink, {
@@ -2662,6 +2691,8 @@ export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerCon
     environmentThemes: Schema.optional(Schema.Boolean),
     usageLimitSources: Schema.optional(Schema.Boolean),
     hostPressure: Schema.optional(Schema.Boolean),
+    /** Send `arbiterAdmissionUpdated`; older clients reject the event type. */
+    arbiterAdmission: Schema.optional(Schema.Boolean),
     /** Advertise client handling before the server offers /usage-limits, or older clients send it as a prompt. */
     usageLimitsCommand: Schema.optional(Schema.Boolean),
     /** Omit per-cwd provider snapshots; the client fetches its cwd through `server.refreshProviders`. */
@@ -2996,6 +3027,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerUpdateSettingsRpc,
   WsPeerLinksListRpc,
   WsPeerLinksNamesRpc,
+  WsEnvironmentRouteChooseRpc,
+  WsArbiterStatusRpc,
+  WsArbiterReopenRpc,
   WsThreadHandoffOptionsRpc,
   WsThreadHandoffStartRpc,
   WsThreadHandoffPreviewProvisionRpc,

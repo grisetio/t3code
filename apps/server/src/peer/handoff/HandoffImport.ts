@@ -1,5 +1,6 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  type HandoffMirrorBundleRef,
   OrchestratorMcpFailure,
   type OrchestratorMcpThreadImportInput,
 } from "@t3tools/contracts/orchestratorMcp";
@@ -21,6 +22,7 @@ import {
 import * as ServerConfig from "../../config.ts";
 import type * as ThreadImportService from "../../orchestration-v2/ThreadImportService.ts";
 import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
+import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
 import * as HandoffGit from "./HandoffGit.ts";
@@ -28,7 +30,93 @@ import * as HandoffScratch from "./HandoffScratch.ts";
 
 export const UPLOAD_OWNER_REFUSAL = "Only the caller that prepared a pending upload can import it.";
 
-/** A move spends its pending upload once, only when creating the destination thread. */
+const MIRROR_CLEANUP_TIMEOUT = "20 seconds";
+
+/**
+ * This side of a bundle that waits on the Git mirror. What another machine names is fetched or
+ * deleted only when it is `ref`, the one this operation derives, in a repository `repoRoot` is of.
+ */
+export const makeMirrorReceiver = Effect.gen(function* () {
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const git = yield* HandoffGit.HandoffGit;
+  const identities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+
+  // A refusal here happens before anything is written, so the other machine may end the move.
+  const refused = (error: { readonly message: string }) =>
+    new OrchestratorMcpFailure({ code: "invalid_request", message: error.message });
+
+  const locate = Effect.fn("HandoffImport.locateMirrorBundle")(function* (
+    repoRoot: string,
+    bundle: HandoffMirrorBundleRef,
+    ref: string,
+  ) {
+    const identity = yield* identities
+      .resolve(repoRoot, { refresh: true })
+      .pipe(Effect.mapError(refused));
+    if (!HandoffGit.isMirrorBundleOf(bundle, identity, ref)) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "The bundle on the Git mirror does not belong to this work's repository.",
+      });
+    }
+    const mirror = yield* settings.getSettings.pipe(
+      Effect.flatMap(ServerConfig.resolveHandoffGitMirror),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.mapError(refused),
+    );
+    if (mirror === undefined) {
+      return yield* new OrchestratorMcpFailure({
+        code: "invalid_request",
+        message: "This environment has no handoff Git mirror. Hand off again.",
+      });
+    }
+    return mirror;
+  });
+
+  return {
+    /** Fetches the bundle to a file that lasts as long as the scope. */
+    fetch: Effect.fn("HandoffImport.fetchMirrorBundle")(function* (input: {
+      readonly repoRoot: string;
+      readonly ref: string;
+      readonly bundle: HandoffMirrorBundleRef;
+      readonly sha256: string;
+      readonly sizeBytes: number;
+    }) {
+      const mirror = yield* locate(input.repoRoot, input.bundle, input.ref);
+      const outDir = yield* fileSystem
+        .makeTempDirectoryScoped({ prefix: "t3-handoff-" })
+        .pipe(Effect.mapError(() => refused({ message: "No temp space for the bundle." })));
+      return yield* git
+        .fetchFromMirror({
+          mirror,
+          bundle: input.bundle,
+          sha256: input.sha256,
+          sizeBytes: input.sizeBytes,
+          outDir,
+        })
+        .pipe(Effect.mapError(refused));
+    }),
+    /** Deletes the ref of accepted work. The mirror expires one left behind, so a failure is only logged. */
+    discard: (repoRoot: string, bundle: HandoffMirrorBundleRef, ref: string) =>
+      locate(repoRoot, bundle, ref).pipe(
+        Effect.flatMap((mirror) => git.deleteFromMirror({ mirror, bundle })),
+        Effect.timeout(MIRROR_CLEANUP_TIMEOUT),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("handoff-import.mirror-cleanup-failed", {
+            repoSlug: bundle.repoSlug,
+            ref,
+            cause,
+          }),
+        ),
+      ),
+  };
+});
+
+/**
+ * A move's bundle is a pending upload or waits on the Git mirror. It is spent once, only when
+ * creating the destination thread.
+ */
 export class HandoffImport extends Context.Service<
   HandoffImport,
   {
@@ -51,11 +139,21 @@ export class HandoffImport extends Context.Service<
       readonly handoffId: string;
       readonly uploadOwner: string;
       readonly fenced: boolean;
-      readonly bundle: NonNullable<OrchestratorMcpThreadImportInput["bundle"]>;
+      readonly bundle: ImportedBundle;
       readonly subagentBranches?: OrchestratorMcpThreadImportInput["subagentBranches"];
     }) => Effect.Effect<ThreadImportService.ImportedWorkspace, OrchestratorMcpFailure>;
+    /** Takes an imported thread's bundle off the Git mirror. It never fails the import. */
+    readonly discardMirrorBundle: (input: {
+      readonly repoRoot: string;
+      readonly handoffId: string;
+      readonly bundle: HandoffMirrorBundleRef;
+    }) => Effect.Effect<void>;
   }
 >()("t3/peer/handoff/HandoffImport") {}
+
+type ImportedBundle =
+  | NonNullable<OrchestratorMcpThreadImportInput["bundle"]>
+  | NonNullable<OrchestratorMcpThreadImportInput["mirrorBundle"]>;
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
@@ -64,6 +162,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* HandoffGit.HandoffGit;
   const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
+  const mirror = yield* makeMirrorReceiver;
 
   const pendingUpload = Effect.fn("HandoffImport.pendingUpload")(function* (
     attachmentId: string,
@@ -115,6 +214,7 @@ const make = Effect.gen(function* () {
     if (
       input.projectId !== undefined ||
       input.bundle !== undefined ||
+      input.mirrorBundle !== undefined ||
       input.worktreePath !== undefined ||
       input.branch !== undefined ||
       input.subagentBranches !== undefined
@@ -158,10 +258,19 @@ const make = Effect.gen(function* () {
   const applyBundle: HandoffImport["Service"]["applyBundle"] = Effect.fn(
     "HandoffImport.applyBundle",
   )(function* (input) {
-    const { bundlePath, cleanupPendingUpload } = yield* pendingUpload(
-      input.bundle.attachmentId,
-      input.uploadOwner,
-    );
+    const { bundlePath, cleanupPendingUpload } =
+      "attachmentId" in input.bundle
+        ? yield* pendingUpload(input.bundle.attachmentId, input.uploadOwner)
+        : {
+            bundlePath: yield* mirror.fetch({
+              repoRoot: input.repoRoot,
+              ref: HandoffGit.threadMirrorRef(input.handoffId),
+              bundle: input.bundle,
+              sha256: input.bundle.sha256,
+              sizeBytes: input.bundle.sizeBytes,
+            }),
+            cleanupPendingUpload: Effect.void,
+          };
     return yield* Effect.gen(function* () {
       const currentSettings = yield* settings.getSettings.pipe(
         Effect.mapError(
@@ -231,9 +340,15 @@ const make = Effect.gen(function* () {
         commit: cleanupPendingUpload,
       } satisfies ThreadImportService.ImportedWorkspace;
     }).pipe(Effect.tapError(() => cleanupPendingUpload));
-  });
+  }, Effect.scoped);
 
-  return HandoffImport.of({ applyBundle, destination });
+  const discardMirrorBundle: HandoffImport["Service"]["discardMirrorBundle"] = Effect.fn(
+    "HandoffImport.discardMirrorBundle",
+  )(({ repoRoot, handoffId, bundle }) =>
+    mirror.discard(repoRoot, bundle, HandoffGit.threadMirrorRef(handoffId)),
+  );
+
+  return HandoffImport.of({ applyBundle, discardMirrorBundle, destination });
 });
 
 export const layer = Layer.effect(HandoffImport, make).pipe(

@@ -43,6 +43,10 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ElevationRunCancellation } from "../elevation/runCancellation.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { readAdmission } from "../arbiter/ArbiterAdmissionService.ts";
+import { environmentDrainingCause } from "./EventSink.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
@@ -215,8 +219,9 @@ export const layerExecutor: Layer.Layer<
             }).pipe(
               Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
               Effect.provideService(ServerSettings.ServerSettingsService, settings),
-              Effect.tapError(() =>
-                willRetry
+              Effect.tapError((cause) =>
+                // A drain only postpones the continuation, so its parent keeps waiting for it.
+                willRetry || environmentDrainingCause(cause) !== undefined
                   ? Effect.void
                   : threads.recoverDelegatedTask(effect.threadId, { sourceRunId }),
               ),
@@ -853,6 +858,8 @@ const retryWhile =
 const retryWhileLocked = retryWhile(isLocked);
 const retryWhileLockedOrFull = retryWhile(isLockedOrFull);
 
+const DRAINING_POLL_INTERVAL = Duration.seconds(1);
+
 type ClaimFilter = Omit<
   Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]>[0],
   "workerId"
@@ -880,6 +887,8 @@ export class OrchestrationEffectWorkerV2 extends Context.Service<
 export interface OrchestrationEffectWorkerOptions {
   readonly workerId?: string;
   readonly maxAttempts?: number;
+  /** Whether the host arbiter's fence is closed. `layer` reads the stored one; absent, it is open. */
+  readonly admissionClosed?: Effect.Effect<boolean, SqlError.SqlError>;
 }
 
 export const layerWithOptions = (
@@ -896,6 +905,7 @@ export const layerWithOptions = (
       const executor = yield* OrchestrationEffectExecutorV2;
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+      const admissionClosed = options.admissionClosed ?? Effect.succeed(false);
       const wasCancelled = (effectId: string) =>
         outbox.get(effectId).pipe(
           Effect.map(
@@ -991,7 +1001,13 @@ export const layerWithOptions = (
       // The worker probes for work repeatedly, including when the outbox is empty.
       const runOnce = Effect.fnUntraced(
         function* ({ launchSlot, ...filter }: ClaimFilter = {}) {
-          const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
+          // A claim spends an attempt, and a closed fence refuses every continuation's start, so
+          // they stay pending until admission reopens.
+          const excludeRestartContinuations =
+            filter.excludeRestartContinuations === true || (yield* admissionClosed);
+          const claimExit = yield* Effect.exit(
+            outbox.claimNext({ workerId, ...filter, excludeRestartContinuations }),
+          );
           yield* increment(orchestrationEffectClaimsTotal, {
             result: Exit.isFailure(claimExit)
               ? "error"
@@ -1073,9 +1089,12 @@ export const layerWithOptions = (
           }
 
           const error = Cause.pretty(exit.cause);
+          // Admission closed after the claim. That says nothing about the effect, so it never fails it.
+          const draining = environmentDrainingCause(Cause.squash(exit.cause)) !== undefined;
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
+          const log = draining ? Effect.logInfo : Effect.logWarning;
           if (effect.request.type !== "provider-runtime.continue") {
-            yield* Effect.logWarning("Orchestration effect execution failed", {
+            yield* log("Orchestration effect execution failed", {
               effectId: effect.id,
               effectType: effect.request.type,
               attemptCount: effect.attemptCount,
@@ -1084,21 +1103,22 @@ export const layerWithOptions = (
             });
           } else if (!Cause.hasInterruptsOnly(exit.cause)) {
             const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-            yield* Effect.logWarning("orchestration-v2.restart-continuation.failed", {
+            yield* log("orchestration-v2.restart-continuation.failed", {
               effectId: effect.id,
               threadId: effect.threadId,
               sourceRunId: effect.request.sourceRunId,
               errorTag:
                 failure?.cause == null ? causeErrorTag(exit.cause) : errorTag(failure.cause),
               attemptCount: effect.attemptCount,
-              willRetry: effect.attemptCount < maxAttempts,
+              willRetry: draining || effect.attemptCount < maxAttempts,
             });
           }
           const updated = nonRetryable
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : effect.attemptCount >= maxAttempts &&
+            : !draining &&
+                effect.attemptCount >= maxAttempts &&
                 (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause))
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
@@ -1138,7 +1158,17 @@ export const layerWithOptions = (
         // Idle workers poll this; a span per poll would bury useful traces.
         nextClaimableAt: Effect.fnUntraced(
           function* (input) {
-            return yield* outbox.nextClaimableAt(input);
+            const next = yield* outbox.nextClaimableAt(input);
+            const now = yield* DateTime.now;
+            if (
+              Option.isNone(next) ||
+              DateTime.isGreaterThan(next.value, now) ||
+              !(yield* admissionClosed)
+            )
+              return next;
+            // A continuation the fence holds stays due all through the drain. Reopening wakes the
+            // workers, so this poll only covers a wakeup that got lost.
+            return Option.some(DateTime.addDuration(now, DRAINING_POLL_INTERVAL));
           },
           Effect.mapError(
             (cause) =>
@@ -1159,7 +1189,16 @@ export const layerWithOptions = (
     }),
   );
 
-export const layer = layerWithOptions();
+export const layer = Layer.unwrap(
+  Effect.map(SqlClient.SqlClient, (sql) =>
+    layerWithOptions({
+      admissionClosed: readAdmission(sql).pipe(
+        NodeSqliteClient.readOnly,
+        Effect.map(({ state }) => state === "closed"),
+      ),
+    }),
+  ),
+);
 
 export interface OrchestrationEffectLaneOptions {
   readonly concurrency: number;

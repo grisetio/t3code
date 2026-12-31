@@ -6,7 +6,7 @@ import { mSource, type M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentProject } from "./models.ts";
-import { chooseLoadBalancedEnvironment } from "../load-balancing.ts";
+import { chooseLoadBalancedEnvironment, planLoadBalancing } from "../load-balancing.ts";
 import { projectHasReadyProvider, resolveNewThreadProject } from "./newThreadProject.ts";
 import {
   buildProjectGroups,
@@ -19,6 +19,7 @@ import {
   selectGroupProjectPerEnvironment,
   type ProjectGroupingSettings,
 } from "./projectGrouping.ts";
+import type { EnvironmentRouteRejection } from "@t3tools/contracts/peerLink";
 
 const environmentId = EnvironmentId.make("environment");
 
@@ -40,6 +41,16 @@ describe("load balancing shared project machines", () => {
     ];
     expect(chooseLoadBalancedEnvironment(candidates, now)).toBe("preferred");
     expect(chooseLoadBalancedEnvironment(candidates.slice(0, 2), now)).toBe("idle");
+    // A dual-use machine that is often offline still wins on free capacity.
+    expect(
+      chooseLoadBalancedEnvironment(
+        [
+          { ...candidates[0]!, alwaysOn: true },
+          { ...candidates[1]!, alwaysOn: false },
+        ],
+        now,
+      ),
+    ).toBe("idle");
   });
 
   it("rejects stale, unknown, excluded and saturated machines", () => {
@@ -72,6 +83,51 @@ describe("load balancing shared project machines", () => {
         now,
       ),
     ).toBeNull();
+  });
+
+  const here = EnvironmentId.make("here");
+  const there = EnvironmentId.make("there");
+  const bare = EnvironmentId.make("bare");
+  const answer = (
+    environmentId: EnvironmentId,
+    score: number,
+    rejections: ReadonlyArray<EnvironmentRouteRejection> = [],
+  ) => ({ environmentId, projectId: null, needsClone: environmentId === bare, score, rejections });
+
+  it.each([
+    { name: "an older server", candidates: null, choice: null, compare: [here, there] },
+    {
+      name: "a machine that must clone first",
+      candidates: [answer(here, 1), answer(there, 2), answer(bare, 3)],
+      choice: { environmentId: bare, needsClone: true },
+      compare: [],
+    },
+    {
+      name: "a machine this client cannot clone to",
+      candidates: [answer(here, 1), answer(there, 2), answer(EnvironmentId.make("unknown"), 3)],
+      choice: { environmentId: there, needsClone: false },
+      compare: [],
+    },
+    {
+      name: "a machine the server cannot reach but this client can",
+      candidates: [answer(here, 1), answer(there, 0, ["unreachable"])],
+      choice: { environmentId: here, needsClone: false },
+      compare: [here, there],
+    },
+    {
+      name: "a draining machine",
+      candidates: [answer(here, 5, ["draining"]), answer(there, 0, ["routing-unsupported"])],
+      choice: null,
+      compare: [there],
+    },
+  ])("plans around $name", ({ candidates, choice, compare }) => {
+    expect(
+      planLoadBalancing({
+        decision: candidates && { selected: null, candidates },
+        environmentIds: [here, there],
+        cloneEnvironmentIds: [bare],
+      }),
+    ).toEqual({ choice, compare });
   });
 });
 const repositoryIdentity = {

@@ -1635,6 +1635,23 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     },
   ],
   [
+    "Choose\nChoosing\nChose\nan environment for new work",
+    {
+      detail: ({ status }: { status: string }) =>
+        msg`${select(
+          { status },
+          {
+            inProgress: "Choosing an environment for new work",
+            completed: "Chose an environment for new work",
+            failed: "Failed to choose an environment for new work",
+            declined: "Declined to choose an environment for new work",
+            stopped: "Stopped choosing an environment for new work",
+            other: "Choosing an environment for new work",
+          },
+        )}`,
+    },
+  ],
+  [
     "Ask to link\nAsking to link\nAsked to link\nan environment",
     {
       detail: ({ status }: { status: string }) =>

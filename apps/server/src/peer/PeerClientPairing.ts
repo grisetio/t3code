@@ -78,6 +78,10 @@ export class PeerClientPairingIssuer extends Context.Service<
       | EnvironmentAuth.ServerAuthInvalidCredentialError
       | EnvironmentAuth.ServerAuthInternalError
     >;
+    /** Refuses anyone but a link, and every link while a managed policy switches them off. */
+    readonly requireLink: (
+      caller: EnvironmentAuth.McpClientSession,
+    ) => Effect.Effect<void, PeerClientPairingRefused>;
     /** What this environment says of its machine, to any link. */
     readonly metadata: (
       caller: EnvironmentAuth.McpClientSession,
@@ -214,8 +218,8 @@ const makeIssuer = Effect.gen(function* () {
     return { credential: issued.credential, expiresAt: issued.expiresAt };
   });
 
-  const metadata: PeerClientPairingIssuer["Service"]["metadata"] = Effect.fn(
-    "PeerClientPairingIssuer.metadata",
+  const requireLink: PeerClientPairingIssuer["Service"]["requireLink"] = Effect.fn(
+    "PeerClientPairingIssuer.requireLink",
   )(function* (caller) {
     if (disabled !== undefined) {
       return yield* new PeerClientPairingRefused({ reason: "disabled", message: disabled });
@@ -226,6 +230,12 @@ const makeIssuer = Effect.gen(function* () {
         message: "Only a linked environment's session may read this.",
       });
     }
+  });
+
+  const metadata: PeerClientPairingIssuer["Service"]["metadata"] = Effect.fn(
+    "PeerClientPairingIssuer.metadata",
+  )(function* (caller) {
+    yield* requireLink(caller);
     const { descriptor, capabilities, settings } = yield* Effect.all(
       {
         descriptor: environment.getDescriptor,
@@ -277,7 +287,7 @@ const makeIssuer = Effect.gen(function* () {
     );
   });
 
-  return PeerClientPairingIssuer.of({ issue, metadata, reciprocate });
+  return PeerClientPairingIssuer.of({ issue, requireLink, metadata, reciprocate });
 });
 
 export const layerIssuer = Layer.effect(PeerClientPairingIssuer, makeIssuer);

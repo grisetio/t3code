@@ -28,6 +28,22 @@ const insertDelegatedCheckout = (sql: SqlClient.SqlClient) => sql`
   VALUES ('checkout-1', 'session-1', 'launch-1', 'project-kept', '/tmp/kept', '/tmp/live-worktree',
     'head', 'settled', '2026-08-01', '2026-08-01')`;
 
+/** A command whose output `thread` stores as the blob named `sha256`. */
+const insertOffloadedOutput = Effect.fn("insertOffloadedOutput")(function* (
+  sql: SqlClient.SqlClient,
+  thread: string,
+  sha256: string,
+) {
+  yield* sql`INSERT INTO orchestration_v2_content_blobs
+    (sha256, raw_bytes, leaf_text_bytes, zstd_blob, created_at)
+    VALUES (${sha256}, 1, 1, X'00', '2026-08-01')`;
+  yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+    (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json,
+      output_blob_sha256)
+    VALUES (${`command-${thread}`}, ${thread}, ${`run-${thread}`}, 1, 'command_execution',
+      'completed', '2026-08-01', '{}', ${sha256})`;
+});
+
 const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(function* (
   baseDir: string,
   toMigrationInclusive?: number,
@@ -190,6 +206,8 @@ const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(functio
       if (toMigrationInclusive === undefined) {
         yield* insertPeerLink(sql);
         yield* insertDelegatedCheckout(sql);
+        yield* insertOffloadedOutput(sql, "stopped-thread", "blob-kept");
+        yield* insertOffloadedOutput(sql, "running-thread", "blob-dropped");
         yield* sql`UPDATE arbiter_admission_state
           SET generation = 7, state = 'closed', source = 'arbiter', pending_reconcile = 1`;
       }
@@ -248,7 +266,8 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
               (SELECT COUNT(*) FROM delegated_ephemeral_checkouts) AS checkouts`;
           const arbiter = yield* sql`
             SELECT generation, state, pending_reconcile FROM arbiter_admission_state`;
-          return { threads, events, sessions, pullRequest, project, leftovers, arbiter };
+          const blobs = yield* sql`SELECT sha256 FROM orchestration_v2_content_blobs`;
+          return { threads, events, sessions, pullRequest, project, leftovers, arbiter, blobs };
         }),
       );
       assert.deepStrictEqual(
@@ -299,6 +318,25 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
       assert.deepStrictEqual(kept.arbiter, [
         { generation: 0, state: "open", pending_reconcile: 0 },
       ]);
+      assert.deepStrictEqual(kept.blobs, [{ sha256: "blob-kept" }]);
+      const live = yield* withDatabase(
+        source,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return {
+            blobs: yield* sql`SELECT sha256 FROM orchestration_v2_content_blobs ORDER BY sha256`,
+            arbiter: yield* sql`SELECT generation, state FROM arbiter_admission_state`,
+          };
+        }),
+      );
+      assert.deepStrictEqual(
+        live,
+        {
+          blobs: [{ sha256: "blob-dropped" }, { sha256: "blob-kept" }],
+          arbiter: [{ generation: 7, state: "closed" }],
+        },
+        "only the copy is cleaned",
+      );
     }),
   );
 

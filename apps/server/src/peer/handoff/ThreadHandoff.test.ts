@@ -1,3 +1,8 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the Git mirror stand-in is a CGI host for `git http-backend`.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
+
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -23,8 +28,10 @@ import {
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerSettingsError, ServerSettingsPatch } from "@t3tools/contracts/settings";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
 import { expect, it } from "@effect/vitest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -36,7 +43,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -139,6 +148,173 @@ const makeRepos = Effect.gen(function* () {
     yield* git(repo, ["config", `url.${origin}.insteadOf`, forgeUrl]);
   }
   return { root, laptopRepo, boxRepo, origin, forgeUrl };
+});
+
+const MIRROR_TOKEN = "mirror-token-1f0c";
+
+/**
+ * The Git mirror as it runs: `git http-backend` behind one bearer token, for one known repository,
+ * with a hook that takes only `refs/handoff/*`. `refuse` answers a request with a status instead.
+ */
+const serveMirror = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-git-mirror-" });
+  const repository = path.join(root, "handoff-app.git");
+  const pushes = path.join(repository, "pushes");
+  const hook = path.join(repository, "hooks", "pre-receive");
+  yield* git(root, ["init", "--quiet", "--bare", repository]);
+  yield* git(root, ["--git-dir", repository, "config", "http.receivepack", "true"]);
+  yield* fileSystem.makeDirectory(path.dirname(hook), { recursive: true });
+  yield* fileSystem.writeFileString(
+    hook,
+    `#!/bin/sh
+while read -r old new ref; do
+  case "$ref" in refs/handoff/?*) ;; *) exit 1 ;; esac
+  case "$new" in *[!0]*) echo "put $ref" ;; *) echo "delete $ref" ;; esac >> pushes
+done
+`,
+  );
+  yield* fileSystem.chmod(hook, 0o755);
+  yield* fileSystem.writeFileString(pushes, "");
+  const requests: Array<string> = [];
+  const mirror: { refuse: (request: string) => number | undefined } = { refuse: () => undefined };
+  const server = NodeHttp.createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://mirror");
+    const line = `${request.method} ${url.pathname}${url.search}`;
+    requests.push(line);
+    const logins = request.rawHeaders.filter((name) => name.toLowerCase() === "authorization");
+    const status =
+      logins.length !== 1 || request.headers.authorization !== `Bearer ${MIRROR_TOKEN}`
+        ? 401
+        : !url.pathname.startsWith("/git/handoff-app.git/")
+          ? 404
+          : mirror.refuse(line);
+    if (status !== undefined) {
+      if (status === 401) response.setHeader("WWW-Authenticate", 'Basic realm="mirror"');
+      response.writeHead(status).end();
+      request.resume();
+      return;
+    }
+    const backend = NodeChildProcess.spawn("git", ["http-backend"], {
+      stdio: ["pipe", "pipe", "ignore"],
+      env: {
+        PATH: process.env.PATH,
+        GIT_PROJECT_ROOT: root,
+        GIT_HTTP_EXPORT_ALL: "1",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        PATH_INFO: url.pathname.slice("/git".length),
+        QUERY_STRING: url.search.slice(1),
+        REQUEST_METHOD: request.method,
+        CONTENT_TYPE: request.headers["content-type"],
+        CONTENT_LENGTH: request.headers["content-length"],
+        HTTP_CONTENT_ENCODING: request.headers["content-encoding"],
+        GIT_PROTOCOL: request.headers["git-protocol"]?.toString(),
+      },
+    });
+    // The backend can answer and leave before it has read a body it refuses.
+    backend.stdin.on("error", () => undefined);
+    request.pipe(backend.stdin);
+    let head: Buffer | undefined = Buffer.alloc(0);
+    backend.stdout.on("data", (chunk: Buffer) => {
+      if (head === undefined) return void response.write(chunk);
+      head = Buffer.concat([head, chunk]);
+      const end = head.indexOf("\r\n\r\n");
+      if (end === -1) return;
+      for (const header of head.subarray(0, end).toString("latin1").split("\r\n")) {
+        const [name = "", value = ""] = header.split(": ");
+        if (name === "Status") response.statusCode = Number.parseInt(value, 10);
+        else response.setHeader(name, value);
+      }
+      response.write(head.subarray(end + 4));
+      head = undefined;
+    });
+    backend.stdout.on("end", () => response.end());
+  });
+  yield* Effect.acquireRelease(
+    Effect.callback<void>((resume) => {
+      server.listen(0, "127.0.0.1", () => resume(Effect.void));
+    }),
+    () =>
+      Effect.callback<void>((resume) => {
+        server.close(() => resume(Effect.void));
+        server.closeAllConnections();
+      }),
+  );
+  const { port } = server.address() as NodeNet.AddressInfo;
+  return Object.assign(mirror, {
+    url: `http://127.0.0.1:${port}/git`,
+    requests,
+    /** What its hook let through, in order: `put <ref>` or `delete <ref>`. */
+    pushed: fileSystem
+      .readFileString(pushes)
+      .pipe(Effect.map((lines) => lines.split("\n").filter((line) => line !== ""))),
+    /** Drops every ref, as its expiry does. */
+    expire: git(root, ["--git-dir", repository, "for-each-ref", "--format=delete %(refname)"]).pipe(
+      Effect.flatMap((commands) =>
+        VcsProcess.VcsProcess.pipe(
+          Effect.flatMap((processes) =>
+            processes.run({
+              operation: "ThreadHandoff.test",
+              command: "git",
+              cwd: root,
+              args: ["--git-dir", repository, "update-ref", "--stdin"],
+              stdin: commands,
+            }),
+          ),
+        ),
+      ),
+    ),
+    refs: git(root, ["--git-dir", repository, "for-each-ref", "--format=%(refname)"]).pipe(
+      Effect.map((lines) => lines.trim()),
+    ),
+  });
+});
+
+/** Both machines use the same mirror, each by its own settings. */
+const shareMirror = (
+  mirror: Pick<Effect.Success<typeof serveMirror>, "url">,
+  ...machines: ReadonlyArray<{
+    readonly updateSettings: (
+      patch: ServerSettingsPatch,
+    ) => Effect.Effect<unknown, ServerSettingsError>;
+  }>
+) =>
+  Effect.forEach(
+    machines,
+    (machine) =>
+      machine.updateSettings({
+        handoffGitMirrorUrl: mirror.url,
+        handoffGitMirrorToken: MIRROR_TOKEN,
+      }),
+    { discard: true },
+  );
+
+const mirrorBox = descriptorOf("environment-box", "Box", { handoffGitMirror: true });
+const isPush = (request: string) => request.startsWith("POST") && request.endsWith("receive-pack");
+const isRead = (request: string) => request.startsWith("POST") && request.endsWith("upload-pack");
+/** Tries again at once: these tests run on the wall clock. */
+const retryAtOnce = Effect.provideService(HandoffGit.MirrorRetrySchedule, Schedule.forever);
+const LARGE_FILE_BYTES = 52 * 1024 * 1024;
+
+/** Work no compression makes smaller, so its bundle is over 50 MiB too. */
+const writeLargeFile = Effect.fn("test.writeLargeFile")(function* (repo: string) {
+  const random = yield* SecureRandom.SecureRandom;
+  const bytes = yield* random.randomBytes(LARGE_FILE_BYTES).pipe(Effect.orDie);
+  yield* (yield* FileSystem.FileSystem).writeFile(`${repo}/large.bin`, bytes);
+  return bytes;
+});
+
+/** The thread there, once the laptop's says it left. */
+const expectMoved = Effect.fn("test.expectMoved")(function* (
+  a: Effect.Success<ReturnType<typeof makeLaptop>>,
+  b: Effect.Success<ReturnType<typeof serveBox>>,
+) {
+  const { handoff } = (yield* a.orchestrator.getThreadProjection(threadId)).thread;
+  if (handoff?.state !== "departed") return yield* Effect.die(`the move is ${handoff?.state}`);
+  const { thread } = yield* b.orchestrator.getThreadProjection(handoff.threadId);
+  return { handoffId: handoff.handoffId, worktree: thread.worktreePath! };
 });
 
 const projectAt = (id: string, workspaceRoot: string): Project => ({
@@ -352,10 +528,10 @@ const serveBox = (
       ...served,
       orchestrator: Context.get(core, Orchestrator.OrchestratorV2),
       // Tools read the settings of the route that serves them, apart from the orchestrator's.
-      setProjectBase: (directory: string) =>
+      updateSettings: (patch: ServerSettingsPatch) =>
         Effect.forEach(
           [Context.get(core, ServerSettings.ServerSettingsService), served.settings],
-          (settings) => settings.updateSettings({ addProjectBaseDirectory: directory }),
+          (settings) => settings.updateSettings(patch),
           { discard: true },
         ),
       projects: Context.get(support, ProjectService.ProjectService),
@@ -541,8 +717,11 @@ const makeLaptop = (
       Layer.fresh,
     );
     const here = yield* Layer.build(layerHere);
+    // A move reads the settings of the links it goes over, apart from the orchestrator's.
+    const settings = Context.get(linking, ServerSettings.ServerSettingsService);
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
+      updateSettings: (patch: ServerSettingsPatch) => settings.updateSettings(patch),
       sink: Context.get(core, EventSink.EventSinkV2),
       orchestrator: Context.get(core, Orchestrator.OrchestratorV2),
       threads: Context.get(core, ThreadManagement.ThreadManagementService),
@@ -1135,7 +1314,102 @@ it.live.each([
   ).pipe(Effect.provide(layerTestHost)),
 );
 
-it.live("a thread whose subagents were stopped moves with their task and their work", () =>
+it.live("moves over 50 MiB through the Git mirror, then takes it off the mirror", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const mirror = yield* serveMirror;
+      const state = path.join(root, "box-state");
+      const b = yield* serveBox(boxRepo, state, turns, undefined, mirrorBox);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* shareMirror(mirror, a, b);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+      const large = yield* writeLargeFile(laptopRepo);
+
+      yield* a.handoff.start({ threadId, environmentId: box.environmentId });
+
+      const { handoffId, worktree } = yield* expectMoved(a, b);
+      const arrived = yield* fileSystem.readFile(path.join(worktree, "large.bin"));
+      expect(Buffer.compare(arrived, large)).toBe(0);
+      const ref = `refs/handoff/thread/${handoffId}/bundle`;
+      expect(yield* mirror.pushed).toEqual([`put ${ref}`, `delete ${ref}`]);
+      expect(yield* mirror.refs).toBe("");
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live.each([
+  { when: "the first import reply is lost", lost: 1 },
+  { when: "it answers 503 at first", busy: 3 },
+  { when: "it refuses to delete", keeps: true },
+  { when: "it lacks the repository, by upload", unknown: true },
+])(
+  "a thread moves through the Git mirror when $when",
+  ({ lost = 0, busy = 0, keeps = false, unknown = false }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { root, laptopRepo, boxRepo } = yield* makeRepos;
+        const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const mirror = yield* serveMirror;
+        const state = path.join(root, "box-state");
+        const b = yield* serveBox(boxRepo, state, turns, undefined, mirrorBox);
+        const a = yield* makeLaptop(laptopRepo, turns, undefined, yield* Ref.make(lost));
+        yield* shareMirror(mirror, a, b);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedThread(a, laptopRepo);
+        yield* writeWork(laptopRepo);
+        mirror.refuse = () => {
+          if (unknown) return 404;
+          if (mirror.requests.length <= busy) return 503;
+          return keeps && mirror.requests.filter(isPush).length > 1 ? 500 : undefined;
+        };
+
+        yield* a.handoff.start({ threadId, environmentId: box.environmentId });
+
+        yield* expectWorkArrived((yield* expectMoved(a, b)).worktree);
+        // One to see that the mirror answers, then two for the one fetch there.
+        expect(mirror.requests.filter(isRead)).toHaveLength(unknown ? 0 : 3);
+        expect((yield* mirror.refs) === "").toBe(!keeps);
+      }),
+    ).pipe(retryAtOnce, Effect.provide(layerTestHost)),
+);
+
+it.live("a thread stays when the Git mirror does not answer, and says so without its address", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const mirror = yield* serveMirror;
+      const state = path.join(root, "box-state");
+      const b = yield* serveBox(boxRepo, state, turns, undefined, mirrorBox);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* shareMirror(mirror, a, b);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+      mirror.refuse = () => 503;
+
+      const failure = yield* a.handoff
+        .start({ threadId, environmentId: box.environmentId })
+        .pipe(Effect.flip);
+
+      expect(failure.message).toBe(
+        "The handoff Git mirror did not answer. Check that it is running and reachable, then hand off again.",
+      );
+      expect(mirror.requests).toHaveLength(4);
+      const { handoff } = (yield* a.orchestrator.getThreadProjection(threadId)).thread;
+      expect(handoff).toMatchObject({ state: "failed", lastError: failure.message });
+      expect((yield* b.orchestrator.getShellSnapshot()).threads).toHaveLength(0);
+    }),
+  ).pipe(retryAtOnce, Effect.provide(layerTestHost)),
+);
+
+it.live("uploads over 50 MiB straight to a machine that takes it, and to no older one", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1143,8 +1417,255 @@ it.live("a thread whose subagents were stopped moves with their task and their w
       const { root, laptopRepo, boxRepo } = yield* makeRepos;
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+      const large = yield* writeLargeFile(laptopRepo);
+      const start = a.handoff.start({ threadId, environmentId: box.environmentId });
+
+      const refused = yield* start.pipe(Effect.flip);
+      expect(refused.message).toContain("over the 50 MiB a handoff to that machine carries");
+
+      yield* Ref.set(
+        b.descriptor,
+        descriptorOf("environment-box", "Box", { largeHandoffBundles: true }),
+      );
+      yield* start;
+      const { worktree } = yield* expectMoved(a, b);
+      const arrived = yield* fileSystem.readFile(path.join(worktree, "large.bin"));
+      expect(Buffer.compare(arrived, large)).toBe(0);
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("refuses what the Git mirror cannot carry or does not hold, and keeps the token out", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-git-mirror-client-" });
+      const server = yield* serveMirror;
+      const commandLines: Array<string> = [];
+      const handoff = yield* HandoffGit.HandoffGit.pipe(
+        Effect.provide(
+          HandoffGit.layer.pipe(
+            Layer.provide(
+              Layer.effect(
+                VcsProcess.VcsProcess,
+                Effect.map(VcsProcess.VcsProcess, (processes) =>
+                  VcsProcess.VcsProcess.of({
+                    ...processes,
+                    run: (input) => {
+                      commandLines.push(input.args.join(" "));
+                      return processes.run(input);
+                    },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      const mirror = { url: server.url, token: Redacted.make(MIRROR_TOKEN) };
+      const ref = "refs/handoff/thread/one/bundle";
+      const bundle = { repoSlug: "handoff-app", ref };
+      const bundlePath = path.join(root, "work.bundle");
+      yield* fileSystem.writeFileString(bundlePath, "the work");
+      const send = { mirror, bundle, bundlePath };
+      const sent = yield* handoff.sendToMirror(send);
+      const fetchInto = Effect.fn("test.fetchInto")(function* (change: object) {
+        const outDir = yield* fileSystem
+          .makeTempDirectoryScoped({ directory: root })
+          .pipe(Effect.orDie);
+        return yield* handoff.fetchFromMirror({ mirror, bundle, ...sent, outDir, ...change });
+      });
+      expect(yield* fileSystem.readFileString(yield* fetchInto({}))).toBe("the work");
+
+      expect(yield* handoff.mirrorServes(mirror, "handoff-app")).toBe(true);
+      expect(yield* handoff.mirrorServes(mirror, "another-app")).toBe(false);
+
+      const wrongToken = { ...mirror, token: Redacted.make("another-token") };
+      const otherRef = (ref: string) => ({ bundle: { ...bundle, ref } });
+      const refusesPush = (request: string) => (isPush(request) ? 413 : undefined);
+      const failures: Array<HandoffGit.HandoffGitError> = [];
+      for (const { attempt, reason, requests, refuse } of [
+        {
+          attempt: Effect.flip(handoff.sendToMirror({ ...send, mirror: wrongToken })),
+          reason: "unauthorized",
+          requests: 1,
+        },
+        {
+          attempt: Effect.flip(handoff.sendToMirror({ ...send, ...otherRef("refs/heads/main") })),
+          reason: "rejected",
+          requests: 2,
+        },
+        {
+          attempt: Effect.flip(handoff.sendToMirror({ ...send, ...otherRef(`${ref}/too-large`) })),
+          reason: "too-large",
+          requests: 2,
+          refuse: refusesPush,
+        },
+        {
+          attempt: Effect.flip(fetchInto(otherRef(`${ref}/other`))),
+          reason: "missing",
+          requests: 2,
+        },
+        {
+          attempt: Effect.flip(fetchInto({ sizeBytes: sent.sizeBytes + 1 })),
+          reason: "mismatch",
+          requests: 3,
+        },
+        {
+          attempt: Effect.flip(fetchInto({ sha256: "0".repeat(64) })),
+          reason: "mismatch",
+          requests: 3,
+        },
+      ]) {
+        server.refuse = refuse ?? (() => undefined);
+        server.requests.length = 0;
+        const failure = yield* attempt;
+        expect(failure).toMatchObject({ _tag: "HandoffMirrorError", reason });
+        // None of these passes on its own, so none is tried again.
+        expect(server.requests, reason).toHaveLength(requests);
+        failures.push(failure);
+      }
+      server.refuse = () => undefined;
+      yield* handoff.deleteFromMirror({ mirror, bundle });
+      yield* handoff.deleteFromMirror({ mirror, bundle });
+      expect(yield* server.refs).toBe("");
+
+      const seen = [...commandLines, ...failures.map((failure) => `${failure} ${failure.message}`)];
+      expect(seen.join("\n")).not.toContain(MIRROR_TOKEN);
+      expect(seen.join("\n")).not.toContain(server.url);
+    }),
+  ).pipe(retryAtOnce, Effect.provide(layerTestHost)),
+);
+
+it.effect.each([
+  { url: "http://127.0.0.1:3773", largeHandoffBundles: true, mebibytes: 256 },
+  { url: "https://box.tail0000.ts.net", largeHandoffBundles: true, mebibytes: 256 },
+  { url: "https://box.relay.example.com", largeHandoffBundles: true, mebibytes: 50 },
+  { url: "http://127.0.0.1:3773", largeHandoffBundles: false, mebibytes: 50 },
+])(
+  "packs up to $mebibytes MiB for $url, large bundles taken there: $largeHandoffBundles",
+  ({ url, largeHandoffBundles, mebibytes }) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const now = yield* DateTime.now;
+      const layerLinks = Layer.effect(
+        PeerLinks.PeerLinks,
+        Effect.map(PeerLinks.PeerLinks, (links) =>
+          PeerLinks.PeerLinks.of({
+            ...links,
+            resolve: () =>
+              Effect.succeed({
+                link: {
+                  environmentId: box.environmentId,
+                  label: box.label,
+                  urls: [url],
+                  access: "full-access",
+                  linkedAt: now,
+                  expiresAt: now,
+                  lastReachedAt: now,
+                  lastError: null,
+                },
+                url,
+                token: "unused",
+                capabilities: { repositoryIdentity: true, largeHandoffBundles },
+              }),
+          }),
+        ),
+      );
+      const bundles = yield* ThreadHandoff.makeBundleTransport.pipe(
+        Effect.provide(
+          Layer.merge(PeerForwarding.layer, HandoffGit.layer).pipe(
+            Layer.provideMerge(layerLinks),
+            Layer.provideMerge(layerLinkingEnvironment(laptop)),
+            Layer.provide(layerOrchestration("laptop", root, turns)),
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(ServerConfig.layerTest(process.cwd(), path.join(root, "state"))),
+            Layer.provideMerge(FetchHttpClient.layer),
+          ),
+        ),
+      );
+      const route = yield* bundles.routeTo(box.environmentId, Effect.undefined);
+      expect(route.maxBundleBytes).toBe(mebibytes * 1024 * 1024);
+    }).pipe(Effect.scoped, Effect.provide(layerTestHost)),
+);
+
+it.live("a retry sends its work again when the Git mirror no longer holds it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const mirror = yield* serveMirror;
+      const state = path.join(root, "box-state");
+      const b = yield* serveBox(boxRepo, state, turns, undefined, mirrorBox);
+      const a = yield* makeLaptop(laptopRepo, turns, undefined, yield* Ref.make(2));
+      yield* shareMirror(mirror, a, b);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+      yield* writeWork(laptopRepo);
+      // The import there cannot read what was sent, and its answer never arrives.
+      mirror.refuse = (request) =>
+        isRead(request) && mirror.requests.some(isPush) ? 404 : undefined;
+      yield* a.handoff.start({ threadId, environmentId: box.environmentId }).pipe(Effect.flip);
+      const before = yield* a.orchestrator.getThreadProjection(threadId);
+      expect(before.thread.handoff?.state).toBe("departing");
+      mirror.refuse = () => undefined;
+      yield* mirror.expire;
+
+      yield* a.handoff.settle(threadId);
+
+      yield* expectWorkArrived((yield* expectMoved(a, b)).worktree);
+      expect(yield* mirror.pushed).toHaveLength(3);
+    }),
+  ).pipe(retryAtOnce, Effect.provide(layerTestHost)),
+);
+
+it.live("a thread stays when the two machines use different Git mirrors", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const state = path.join(root, "box-state");
+      const b = yield* serveBox(boxRepo, state, turns, undefined, mirrorBox);
+      const a = yield* makeLaptop(laptopRepo, turns);
+      yield* shareMirror(yield* serveMirror, a);
+      yield* shareMirror(yield* serveMirror, b);
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedThread(a, laptopRepo);
+      yield* writeWork(laptopRepo);
+
+      const failure = yield* a.handoff
+        .start({ threadId, environmentId: box.environmentId })
+        .pipe(Effect.flip);
+
+      expect(failure.message).toContain("Check that both machines use the same mirror");
+      const { handoff } = (yield* a.orchestrator.getThreadProjection(threadId)).thread;
+      expect(handoff?.state).toBe("failed");
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live.each(["upload", "mirror"])("moves a stopped subagent's task and work by %s", (route) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const descriptor = route === "mirror" ? mirrorBox : box;
+      const state = path.join(root, "box-state");
+      const b = yield* serveBox(boxRepo, state, turns, undefined, descriptor);
       const releases = yield* Queue.unbounded<void>();
       const a = yield* makeLaptop(laptopRepo, turns, Queue.take(releases));
+      const mirror = yield* serveMirror;
+      yield* shareMirror(mirror, a, b);
       yield* linkTo(a.links, b, "full-access");
       const seeding = yield* seedThread(a, laptopRepo).pipe(Effect.forkScoped);
       const asked = (yield* until(a.orchestrator, threadId, (projection) =>
@@ -1286,6 +1807,7 @@ it.live("a thread whose subagents were stopped moves with their task and their w
       expect(reports?.text).toContain("(interrupted)");
       const branch = `t3code/moved/${moved.handoffId.slice(0, 8)}/1-sub-bisect`;
       expect(there.thread.movedSubagentBranches).toEqual([branch]);
+      expect(yield* mirror.pushed).toHaveLength(route === "mirror" ? 2 : 0);
       const first = (yield* Ref.get(turns)).find((turn) => turn.threadId === moved.threadId);
       expect(first?.text).toContain(`${branch} (Git LFS pointers)`);
       expect(first?.text).toContain("LFS endpoint already trusted on this machine");
@@ -2388,7 +2910,7 @@ it.live(
         const forge = yield* makeForge;
         const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-        yield* b.setProjectBase(forge.baseDirectory);
+        yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
         // What the box held when the laptop packed: nothing may be cloned for a move yet.
         const clonedBeforePack = yield* Ref.make<boolean | undefined>(undefined);
         const a = yield* makeLaptop(
@@ -2471,7 +2993,7 @@ it.live(
           limited,
         ).pipe(Effect.provideContext(secondServer));
         for (const server of [b, c]) {
-          yield* server.setProjectBase(forge.baseDirectory);
+          yield* server.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
         }
         const a = yield* makeLaptop(forge.laptopRepo, turns);
         yield* linkTo(a.links, b, "full-access");
@@ -2560,7 +3082,7 @@ it.live(
         const forge = yield* makeForge;
         const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-        yield* b.setProjectBase(forge.baseDirectory);
+        yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
         const dropped = yield* Ref.make(2);
         const a = yield* makeLaptop(forge.laptopRepo, turns, undefined, dropped, undefined, [
           projectAt("project:laptop", path.join(forge.laptopRepo, "packages", "app")),
@@ -2624,7 +3146,7 @@ it.live(
         const forge = yield* makeForge;
         const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-        yield* b.setProjectBase(forge.baseDirectory);
+        yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
         const a = yield* makeLaptop(forge.laptopRepo, turns);
         yield* linkTo(a.links, b, "full-access");
         yield* seedThread(a, forge.laptopRepo);
@@ -2673,7 +3195,7 @@ it.live("a clone of the repository already in place there is adopted as it is", 
       yield* fileSystem.writeFileString(path.join(forge.destination, "local.txt"), "mine\n");
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       const a = yield* makeLaptop(forge.laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
       yield* seedThread(a, forge.laptopRepo);
@@ -2770,7 +3292,7 @@ it.live("a fork moves to a machine without it by cloning the remote its work bui
       yield* git(forge.laptopRepo, ["push", "--quiet", "-u", "origin", "main"]);
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       const a = yield* makeLaptop(forge.laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
       yield* seedThread(a, forge.laptopRepo);
@@ -2807,7 +3329,7 @@ it.live("a clone that fails there fails the move at once, without cloning again"
       const forge = yield* makeForge;
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       const a = yield* makeLaptop(forge.laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
       yield* seedThread(a, forge.laptopRepo);
@@ -2850,7 +3372,7 @@ it.live("a move notices its repository's remote changed since the preview", () =
       const forge = yield* makeForge;
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       const a = yield* makeLaptop(forge.laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
       yield* seedThread(a, forge.laptopRepo);
@@ -2897,7 +3419,7 @@ it.live("a fork's work moves by the exact remote it was built on, port and all",
       ]);
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, []);
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       const a = yield* makeLaptop(forge.laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
       yield* seedThread(a, forge.laptopRepo);
@@ -2925,7 +3447,7 @@ it.live("a move that fails while its repository clones there lets go of that clo
         box,
         Duration.millis(200),
       );
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       const a = yield* makeLaptop(forge.laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
       yield* seedThread(a, forge.laptopRepo);
@@ -2946,7 +3468,7 @@ it.live("a move that fails while its repository clones there lets go of that clo
         Stream.runHead,
       );
       // New projects there go elsewhere now: the move, asking after its clone, fails.
-      yield* b.setProjectBase(path.join(forge.root, "elsewhere"));
+      yield* b.updateSettings({ addProjectBaseDirectory: path.join(forge.root, "elsewhere") });
       expect((yield* Fiber.join(moving)).message).toContain("Review the move again");
 
       // The box lets go of the clone no one needs now, and of everything it made for it.
@@ -2978,7 +3500,7 @@ it.live("a project a restart left without its clone there is no project to move 
       const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, [
         projectAt("project-cut-short", forge.destination),
       ]);
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       yield* fileSystem.makeDirectory(path.join(b.stateDir, "handoff-clones"), {
         recursive: true,
       });
@@ -3031,7 +3553,7 @@ it.live("a project there on another port of the repository's host is not the thr
       const b = yield* serveBox(forge.root, path.join(forge.root, "box-state"), turns, [
         projectAt("project:8443", other),
       ]);
-      yield* b.setProjectBase(forge.baseDirectory);
+      yield* b.updateSettings({ addProjectBaseDirectory: forge.baseDirectory });
       const a = yield* makeLaptop(forge.laptopRepo, turns);
       yield* linkTo(a.links, b, "full-access");
       yield* seedThread(a, forge.laptopRepo);

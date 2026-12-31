@@ -345,7 +345,9 @@ const make = Effect.gen(function* () {
             text: input.continuationPrompt,
             attachments: [],
             modelSelection: input.modelSelection,
-            dispatchMode: { type: "start_immediately" },
+            // Starts at once on this idle thread. While this machine drains it waits in the queue,
+            // so the moved thread still continues once admission reopens.
+            dispatchMode: { type: "queue_after_active" },
             createdBy: "agent",
             creationSource: "mcp",
           })

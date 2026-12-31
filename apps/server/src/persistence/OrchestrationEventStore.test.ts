@@ -19,6 +19,38 @@ const layerTest = OrchestrationEventStore.layer.pipe(
 );
 const layer = it.layer(layerTest);
 
+const itemFields = (threadId: ThreadId, id: string, now: DateTime.Utc) => ({
+  id: TurnItemId.make(id),
+  threadId,
+  runId: null,
+  nodeId: null,
+  providerThreadId: null,
+  providerTurnId: null,
+  nativeItemRef: null,
+  parentItemId: null,
+  ordinal: 1,
+  status: "running" as const,
+  title: null,
+  startedAt: now,
+  completedAt: null,
+  updatedAt: now,
+});
+
+const toolOutput = (threadId: ThreadId, id: string, output: unknown, now: DateTime.Utc) =>
+  ({
+    id: EventId.make(`event:${id}`),
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      ...itemFields(threadId, `tool:${id}`, now),
+      type: "dynamic_tool",
+      toolName: "read",
+      input: {},
+      output,
+    },
+  }) satisfies OrchestrationV2DomainEvent;
+
 layer("OrchestrationEventStore", (it) => {
   it.effect("retains only shell metadata from oversized replay and live application events", () =>
     Effect.gen(function* () {
@@ -322,6 +354,116 @@ layer("OrchestrationEventStore", (it) => {
       assert.deepEqual(applicationEvents, [...appended]);
     }),
   );
+  it.effect("stores a large tool output once, compressed, and replays it exactly", () =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const afterSequence = yield* store.latestApplicationSequence;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:tool-output");
+      const large = [{ type: "text", text: "line é 🦊 \ud800 \u0000\n".repeat(4_000) }, null, 1.5];
+      // A JSON string adds two quotes, so these sit exactly on the threshold and one byte past it.
+      const atThreshold = "x".repeat(16 * 1024 - 2);
+      const events = [
+        toolOutput(threadId, "first", large, now),
+        toolOutput(threadId, "same-output", large, now),
+        toolOutput(threadId, "at-threshold", atThreshold, now),
+        toolOutput(threadId, "past-threshold", `${atThreshold}x`, now),
+        toolOutput(threadId, "null-output", null, now),
+      ];
+      const appended = yield* store.appendAgentEvents({ events });
+
+      const rows = yield* sql<{
+        readonly offloaded: number;
+        readonly inline_type: string | null;
+        readonly raw_bytes: number | null;
+        readonly zstd_bytes: number | null;
+      }>`
+        SELECT output_blob_sha256 IS NOT NULL AS offloaded,
+          json_type(payload_json, '$.output') AS inline_type,
+          raw_bytes, length(zstd_blob) AS zstd_bytes
+        FROM orchestration_events
+        LEFT JOIN orchestration_v2_content_blobs ON sha256 = output_blob_sha256
+        WHERE stream_id = ${threadId} ORDER BY sequence
+      `;
+      assert.deepEqual(
+        rows.map((row) => [row.offloaded, row.inline_type]),
+        [
+          [1, null],
+          [1, null],
+          [0, "text"],
+          [1, null],
+          [0, "null"],
+        ],
+      );
+      const largeBytes = Buffer.byteLength(JSON.stringify(large));
+      assert.equal(rows[0]?.raw_bytes, largeBytes);
+      assert.isBelow(rows[0]?.zstd_bytes ?? Infinity, largeBytes);
+      const blobs = yield* sql`SELECT sha256 FROM orchestration_v2_content_blobs`;
+      assert.lengthOf(blobs, 2);
+
+      const replayed = yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect);
+      assert.deepEqual(replayed, appended);
+      const applicationEvents = yield* store
+        .readApplicationEvents({ afterSequence, throughSequence: appended.at(-1)!.sequence })
+        .pipe(Stream.runCollect);
+      assert.deepEqual(applicationEvents, [...appended]);
+
+      // An event from before blobs existed keeps its large output inline.
+      yield* sql`
+        UPDATE orchestration_events
+        SET output_blob_sha256 = NULL,
+          payload_json = json_set(payload_json, '$.output', json(${JSON.stringify(large)}))
+        WHERE event_id = 'event:same-output'
+      `;
+      assert.deepEqual(
+        yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect),
+        replayed,
+      );
+
+      // Replay limits must see what is sent, not what is stored.
+      const throughSequence = yield* store.latestApplicationSequence;
+      const sentBytes = largeBytes * 2 + 16 * 1024 * 2;
+      const threadStats = yield* store.getAgentReplayStats({
+        threadId,
+        afterSequence,
+        throughSequence,
+        maxEvents: events.length,
+      });
+      const applicationStats = yield* store.getReplayStats({ afterSequence, throughSequence });
+      assert.isAtLeast(threadStats.rawPayloadBytes, sentBytes);
+      assert.isAtLeast(applicationStats.rawPayloadBytes, sentBytes);
+    }),
+  );
+
+  it.effect.each([
+    ["missing", "DELETE FROM orchestration_v2_content_blobs"],
+    ["corrupt", "UPDATE orchestration_v2_content_blobs SET zstd_blob = x'00'"],
+    [
+      "mismatched",
+      `UPDATE orchestration_v2_content_blobs SET zstd_blob = (
+        SELECT zstd_blob FROM orchestration_v2_content_blobs AS other
+        WHERE other.sha256 <> orchestration_v2_content_blobs.sha256 LIMIT 1
+      )`,
+    ],
+  ] as const)("fails a replay whose tool output blob is %s", ([reason, damage]) =>
+    Effect.gen(function* () {
+      const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make(`thread:tool-output-${reason}`);
+      yield* store.appendAgentEvents({
+        events: ["a", "b"].map((letter) =>
+          toolOutput(threadId, `${reason}:${letter}`, letter.repeat(20_000), now),
+        ),
+      });
+      yield* sql.unsafe(damage);
+      const error = yield* store.readAgentEvents({ threadId }).pipe(Stream.runCollect, Effect.flip);
+      assert.isTrue(isPersistenceDecodeError(error));
+      assert.include(error.message, `ToolOutputBlob(${reason})`);
+    }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
   it.effect("measures only a bounded thread replay before decoding its payloads", () =>
     Effect.gen(function* () {
       const store = yield* OrchestrationEventStore.OrchestrationEventStore;

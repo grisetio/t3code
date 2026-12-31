@@ -18,6 +18,7 @@ import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { environmentDrainingCause } from "../orchestration-v2/EventSink.ts";
 import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -51,7 +52,8 @@ interface StoredNotice extends LaunchNotice {
 /**
  * For `notifyOnCompletion`: sends one message to the caller once the launch's first run and the
  * work it delegated end. Pending notices are stored, so a restart waits for them again. A failed
- * read or write is retried until the notice expires; a refusal drops it.
+ * read or write, or a machine paused for its host, is retried until the notice expires; any other
+ * refusal drops it.
  */
 export class LaunchNotices extends Context.Service<
   LaunchNotices,
@@ -179,10 +181,12 @@ const make = Effect.gen(function* () {
       Effect.retry({
         schedule: retryBackoff,
         // A recorded rejection comes back as OrchestratorCommandPreviouslyRejectedError and ends this.
+        // A drained machine records none, and takes the same notice once its host reopens it.
         while: (error) =>
           error._tag === "ThreadManagementProjectionLoadError" ||
           error._tag === "OrchestratorProjectionError" ||
-          error._tag === "OrchestratorDispatchError"
+          error._tag === "OrchestratorDispatchError" ||
+          environmentDrainingCause(error) !== undefined
             ? Effect.map(DateTime.now, DateTime.isLessThan(DateTime.makeUnsafe(notice.expiresAt)))
             : false,
       }),

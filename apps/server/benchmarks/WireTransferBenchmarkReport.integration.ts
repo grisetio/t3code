@@ -186,7 +186,7 @@ const SCENARIO_CEILINGS: Readonly<
     "command-output-stream": { totalWireBytes: 6_100, totalDecodedBytes: 5_900 },
     "ws-control-and-activity-tx": { totalWireBytes: 4_700, totalDecodedBytes: 4_600 },
     "shell-resume-check": { totalWireBytes: 500, totalDecodedBytes: 100 },
-    "config-reconnect-unchanged": { totalWireBytes: 1_550, totalDecodedBytes: 1_550 },
+    "config-reconnect-unchanged": { totalWireBytes: 1_600, totalDecodedBytes: 1_550 },
     "resume-idle-thread": { totalWireBytes: 750, totalDecodedBytes: 750 },
     "resume-short-turn": { totalWireBytes: 12_200, totalDecodedBytes: 12_200 },
     "terminal-burst-and-reattach": { totalWireBytes: 26_500, totalDecodedBytes: 26_000 },

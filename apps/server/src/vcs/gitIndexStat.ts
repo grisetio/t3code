@@ -6,14 +6,17 @@ export const IN_PROCESS_INDEX_MAX_BYTES = 16 * 1024 * 1024;
 // Two-index path comparison runs on the event loop; larger pairs fall back to Git.
 export const IN_PROCESS_INDEX_DIFF_MAX_BYTES = 1024 * 1024;
 
-/** What Git compares in an index entry's stat data. Numbers are already truncated to 32 bits. */
+/**
+ * What Git compares in an index entry's stat data. Numbers are already truncated to 32 bits. `ino`
+ * is not, as two files on a volume with 64-bit inodes, such as XFS, can share the lower half.
+ */
 export interface IndexEntryStat {
   readonly ctimeSeconds: number;
   readonly ctimeNanoseconds: number;
   readonly mtimeSeconds: number;
   readonly mtimeNanoseconds: number;
   readonly dev: number;
-  readonly ino: number;
+  readonly ino: bigint;
   readonly uid: number;
   readonly gid: number;
   readonly size: number;
@@ -422,7 +425,7 @@ export function restatIndex(
     view.setUint32(offset + 8, stat.mtimeSeconds);
     view.setUint32(offset + 12, stat.mtimeNanoseconds);
     view.setUint32(offset + 16, stat.dev);
-    view.setUint32(offset + 20, stat.ino);
+    view.setUint32(offset + 20, Number(stat.ino & U32));
     view.setUint32(offset + 28, stat.uid);
     view.setUint32(offset + 32, stat.gid);
     view.setUint32(offset + 36, stat.size);
@@ -439,7 +442,7 @@ export function restatIndex(
 const U32 = 0xffff_ffffn;
 const BILLION = 1_000_000_000n;
 
-/** Converts a bigint `lstat` result the way Git does: each field truncated to 32 bits. */
+/** Converts a bigint `lstat` result the way Git does: each field but `ino` truncated to 32 bits. */
 export function indexEntryStat(stat: {
   readonly ctimeNs: bigint;
   readonly mtimeNs: bigint;
@@ -457,7 +460,7 @@ export function indexEntryStat(stat: {
     mtimeSeconds: Number((stat.mtimeNs / BILLION) & U32),
     mtimeNanoseconds: Number(stat.mtimeNs % BILLION),
     dev: Number(stat.dev & U32),
-    ino: Number(stat.ino & U32),
+    ino: stat.ino,
     uid: Number(stat.uid & U32),
     gid: Number(stat.gid & U32),
     size: Number(stat.size & U32),

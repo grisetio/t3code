@@ -21,6 +21,7 @@ import {
   RuntimeRequestId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -40,6 +41,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -89,6 +92,9 @@ import {
   threadCreatedEvent,
   turnItemUpdatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
+import { ToolOutputBlobError } from "../persistence/ToolOutputBlobStore.ts";
+import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
 
 declare module "node:sqlite" {
   interface StatementSync {
@@ -110,6 +116,7 @@ const modelSelection = {
 } satisfies ModelSelection;
 const driver = ProviderDriverKind.make("codex");
 const providerInstanceId = modelSelection.instanceId;
+const isProjectionStoreReadError = Schema.is(ProjectionStore.ProjectionStoreReadError);
 const encodeUnknownJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const traceSqlStatements = () => {
@@ -378,7 +385,7 @@ it.effect.each([
 );
 
 // Items of excluded runs between the cursor and the next visible row are rejected on the index.
-// Only rows that qualify read the table, and then only for their payload.
+// Only rows that qualify read the table, and then only for their payload and where its output is.
 it.effect("rejects side chat digest rows of excluded runs without reading the table", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -434,7 +441,7 @@ it.effect("rejects side chat digest rows of excluded runs without reading the ta
           .filter((op) => op.opcode === "Column" && cursors.has(op.p1))
           .map((op) => columns.find((column) => column.cid === op.p2)?.name),
       );
-      assert.deepEqual([...tableReads], ["payload_json"]);
+      assert.sameMembers([...tableReads], ["payload_json", "output_blob_sha256"]);
     }
   }).pipe(Effect.provide(layerTest)),
 );
@@ -1364,7 +1371,7 @@ it.effect("command reads narrow records and prompts without compaction", () =>
     const promptPlan = yield* queryPlan(
       trace.statements.find(
         (query) =>
-          query.includes("SELECT payload_json") &&
+          query.includes(".payload_json") &&
           query.includes("FROM orchestration_v2_projection_turn_items") &&
           query.includes("type = 'user_message'"),
       ),
@@ -4320,6 +4327,351 @@ it.effect("a fork's bounded snapshot pages into an inherited turn longer than a 
       recent.projection.visibleTurnItems[0]!.item.ordinal - 1,
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a tool output stored as a blob reads like one stored inline", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const threadId = yield* addRolledBackRecoveryCandidate("tool-output-blob");
+    const attachmentId = `${threadId.replaceAll(":", "-")}-0b9f6c1e-3c1d-4f7a-9d2e-5a6b7c8d9e0f`;
+    // Only the output holds the marker the attachment and inline-work reads look for.
+    const output = {
+      structuredContent: { htmlRender: { attachmentId, title: "Page", height: 300 } },
+      content: [{ type: "text", text: "é 🦊\n".repeat(20_000) }],
+    };
+    const textBytes = [attachmentId, "Page", "text", output.content[0]!.text].reduce(
+      (sum, text) => sum + Buffer.byteLength(text),
+      0,
+    );
+    const item = {
+      id: TurnItemId.make("item:tool-output-blob"),
+      threadId,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      type: "dynamic_tool" as const,
+      toolName: "mcp__t3-code__html_render",
+      input: {},
+      output,
+      status: "running" as const,
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+    };
+    let revision = 0;
+    const update = (payload: OrchestrationV2TurnItem): OrchestrationV2DomainEvent => ({
+      id: EventId.make(`event:tool-output-blob:${revision++}`),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload,
+    });
+    const stored = sql<{
+      readonly payload_json: string;
+      readonly output_blob_sha256: string | null;
+      readonly inline_work_output: number;
+    }>`
+      SELECT payload_json, output_blob_sha256, inline_work_output
+      FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${item.id}
+    `.pipe(Effect.map((rows) => rows[0]!));
+    const readItem = store
+      .getThreadProjection(threadId)
+      .pipe(Effect.map(({ turnItems }) => turnItems.find((entry) => entry.id === item.id)));
+    const reads = Effect.gen(function* () {
+      assert.deepEqual(yield* readItem, item);
+      assert.deepEqual(yield* store.getThreadAttachmentIds(threadId), [attachmentId]);
+      // A limit the full output exceeds and the compressed one does not still gets a floor.
+      assert.equal(yield* store.getTranscriptByteFloor(threadId, textBytes - 1), textBytes);
+      assert.equal((yield* stored).inline_work_output, 1);
+    });
+
+    yield* sink.write({ events: [update(item)] });
+    const offloaded = yield* stored;
+    assert.isNotNull(offloaded.output_blob_sha256);
+    assert.notProperty(JSON.parse(offloaded.payload_json), "output");
+    yield* reads;
+    // The event and its projection row name one blob.
+    assert.lengthOf(yield* sql`SELECT sha256 FROM orchestration_v2_content_blobs`, 1);
+
+    // A compare-and-write sees a changed output even though the inline payload is the same.
+    const completed = { ...item, status: "completed" as const, completedAt: now };
+    const writeIfUnchanged = (expected: OrchestrationV2TurnItem, next: OrchestrationV2TurnItem) =>
+      sink
+        .writeIfTurnItemUnchanged({ expected, events: [update(next)] })
+        .pipe(Effect.map((result) => result.committed));
+    assert.isFalse(
+      yield* writeIfUnchanged({ ...item, output: { ...output, more: true } }, completed),
+    );
+    assert.isTrue(yield* writeIfUnchanged(item, completed));
+
+    // A row from before blobs existed keeps its large output inline.
+    yield* sql`
+      UPDATE orchestration_v2_projection_turn_items
+      SET output_blob_sha256 = NULL, payload_json = ${yield* ProjectionStore.encodeTurnItemPayload(item)}
+      WHERE turn_item_id = ${item.id}
+    `;
+    yield* reads;
+    assert.isFalse(yield* writeIfUnchanged(completed, completed));
+    assert.isTrue(yield* writeIfUnchanged(item, completed));
+    assert.isNotNull((yield* stored).output_blob_sha256);
+
+    yield* sink.write({ events: [update({ ...item, output: "short" })] });
+    assert.isNull((yield* stored).output_blob_sha256);
+    assert.deepEqual(yield* readItem, { ...item, output: "short" });
+
+    yield* sink.write({ events: [update(item)] });
+    yield* sql`DELETE FROM orchestration_v2_content_blobs`;
+    let error: unknown = yield* readItem.pipe(Effect.flip);
+    while (isProjectionStoreReadError(error)) error = error.cause;
+    assert.instanceOf(error, ToolOutputBlobError);
+  }).pipe(
+    Effect.provide(
+      EventSink.layer.pipe(Layer.provideMerge(Layer.provideMerge(EventStore.layer, layerTest))),
+    ),
+  ),
+);
+
+it.effect("every reader answers the same for tool outputs stored as blobs and inline", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const providerThreadId = ProviderThreadId.make("provider-thread:readers");
+    const work = ThreadId.make("thread:readers");
+    const fork = ThreadId.make("thread:readers-fork");
+    const reported = ThreadId.make("thread:readers-reported");
+    const silent = ThreadId.make("thread:readers-silent");
+    const long = (text: string) => `${"é 🦊 line\n".repeat(3_000)}${text}`;
+    const page = (threadId: ThreadId) => ({
+      structuredContent: {
+        htmlRender: {
+          attachmentId: `${threadId.replaceAll(":", "-")}-0b9f6c1e-3c1d-4f7a-9d2e-5a6b7c8d9e0f`,
+          title: "Page",
+          height: 300,
+        },
+      },
+      content: [{ type: "text", text: long("rendered") }],
+    });
+    const conversation = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      ordinal: number,
+      status: "completed" | "running",
+      { scheduled = false, shown = page(threadId) as unknown } = {},
+    ) {
+      const runId = RunId.make(`run:${threadId}:${ordinal}`);
+      const messageId = MessageId.make(`message:${runId}`);
+      const row = { runId, providerThreadId, status };
+      const item = (name: string) => TurnItemId.make(`item:${runId}:${name}`);
+      const prompt = makeMessage(threadId, messageId, now, {
+        role: "user",
+        runId,
+        text: `prompt ${ordinal}`,
+        ...(scheduled ? { scheduledTaskId: ScheduledTaskId.make("task:readers") } : {}),
+      });
+      yield* sink.write({
+        events: [
+          messageUpdatedEvent(`event:${messageId}`, prompt),
+          runEvent(
+            `event:${runId}`,
+            "run.created",
+            makeRun(threadId, runId, now, {
+              ordinal,
+              status,
+              providerThreadId,
+              userMessageId: messageId,
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${item("prompt")}`,
+            makeTurnItem(threadId, item("prompt"), now, {
+              ...row,
+              status: "completed",
+              type: "user_message",
+              messageId,
+              createdBy: "user",
+              creationSource: "web",
+              inputIntent: "turn_start",
+              text: prompt.text,
+              attachments: [],
+              ordinal: ordinal * 10,
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${item("command")}`,
+            makeTurnItem(threadId, item("command"), now, {
+              ...row,
+              type: "command_execution",
+              input: "make",
+              output: long("exited with exit code 2"),
+              ordinal: ordinal * 10 + 1,
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${item("tool")}`,
+            makeDynamicToolItem(threadId, item("tool"), now, {
+              ...row,
+              output: { rows: [{ text: long("tool") }] },
+              ordinal: ordinal * 10 + 2,
+            }),
+          ),
+          turnItemUpdatedEvent(
+            `event:${item("page")}`,
+            makeDynamicToolItem(threadId, item("page"), now, {
+              ...row,
+              status: "completed",
+              toolName: "mcp__t3-code__html_render",
+              output: shown,
+              ordinal: ordinal * 10 + 3,
+            }),
+          ),
+        ],
+      });
+      return runId;
+    });
+    yield* sink.write({
+      events: [
+        threadCreatedEvent("event:readers", makeThread(work, now)),
+        threadCreatedEvent("event:readers-reported", makeThread(reported, now)),
+        threadCreatedEvent("event:readers-silent", makeThread(silent, now)),
+        providerThreadUpdatedEvent(
+          "event:readers-provider-thread",
+          makeProviderThread(work, providerThreadId, now),
+        ),
+      ],
+    });
+    const firstRun = yield* conversation(work, 1, "completed");
+    const liveRun = yield* conversation(work, 2, "running");
+    // Only what their blobs hold tells the scheduled run that rendered a page from the quiet one.
+    yield* conversation(reported, 1, "completed", { scheduled: true });
+    yield* conversation(silent, 1, "completed", {
+      scheduled: true,
+      shown: { [MCP_APP_OUTPUT_KEY]: { uri: "ui://chart" }, content: long("chart") },
+    });
+    yield* sink.write({
+      events: [
+        threadCreatedEvent(
+          "event:readers-fork",
+          makeThread(fork, now, {
+            forkedFrom: { type: "run", threadId: work, runId: firstRun },
+            lineage: { parentThreadId: work, relationshipToParent: "fork", rootThreadId: work },
+          }),
+        ),
+      ],
+    });
+    const lastItem = TurnItemId.make(`item:${liveRun}:page`);
+    const cursorAt = (sourceItemId: TurnItemId, position: number) =>
+      encodeThreadHistoryCursor({
+        snapshotSequence: 0,
+        sourceThreadId: work,
+        sourceItemId,
+        position,
+        inclusive: true,
+      });
+    const newest = cursorAt(lastItem, 7);
+    const outputBytes = (item: OrchestrationV2TurnItem) =>
+      "output" in item ? encodeUnknownJsonString(item.output).length : 0;
+    const readers = {
+      projection: store.getThreadProjection(work),
+      forkProjection: store.getThreadProjection(fork),
+      snapshot: store.getThreadSnapshot(work),
+      window: store.getThreadSnapshotWindow(work, { rowLimit: 50 }),
+      deferredWindow: store.getThreadSnapshotWindow(work, { rowLimit: 50, deferWork: true }),
+      forkWindow: store.getThreadSnapshotWindow(fork, { rowLimit: 50 }),
+      records: store.getThreadRecords(work, ["turnItems"]),
+      history: store.getThreadHistoryPage(work, newest),
+      deferredHistory: store.getThreadHistoryPage(work, newest, undefined, false, "deferred"),
+      workHistory: store.getThreadHistoryPage(
+        work,
+        cursorAt(TurnItemId.make(`item:${firstRun}:page`), 3),
+        `item:${firstRun}:command`,
+        false,
+        "work",
+      ),
+      activity: store.getTimelinePage(work, { limit: 20, view: "activity" }),
+      item: store.getTurnItem({ threadId: work, itemId: lastItem }),
+      tail: store.getTurnItemTail(work, {
+        runIds: [firstRun, liveRun],
+        types: ["command_execution", "dynamic_tool"],
+        limit: 10,
+      }),
+      attachments: store.getThreadAttachmentIds(work),
+      transcriptFloor: store.getTranscriptByteFloor(work, 150_000),
+      turnStart: store.getTurnStartContext(work, liveRun),
+      turnStartHistory: store.getTurnStartHistory(work),
+      turnStartCost: store.sumTurnStartHistory(work, outputBytes),
+      switchHistory: store.getProviderSwitchHistory(work),
+      handoffItems: store.getHandoffItems(work),
+      boundedHandoffItems: store.getBoundedHandoffItems(work),
+      pullRequestContext: store.getPullRequestThreadContext(work),
+      recovery: store.getRuntimeRecoveryProjection(work),
+      unreadable: store.getUnreadableThreadIds(),
+      shell: store.getThreadShell(silent),
+      shells: store.getShellSnapshot(),
+      settlement: store.getSettlementCandidates(),
+    } satisfies Record<string, Effect.Effect<unknown, ProjectionStore.ProjectionStoreV2Error>>;
+    const readAll = Effect.forEach(Object.entries(readers), ([name, read]) =>
+      Effect.exit<unknown, ProjectionStore.ProjectionStoreV2Error, never>(read).pipe(
+        Effect.map((exit) => [name, Exit.isSuccess(exit) ? exit.value : "failed"] as const),
+      ),
+    ).pipe(Effect.map((entries) => Object.fromEntries(entries)));
+
+    const offloaded = yield* readAll;
+    assert.deepEqual(
+      Object.keys(offloaded).filter((name) => offloaded[name] === "failed"),
+      [],
+    );
+    assert.deepEqual(
+      (yield* readers.shells).threads
+        .filter((shell) => shell.latestRunQuiet)
+        .map((shell) => shell.id),
+      [silent],
+    );
+    assert.isAbove(yield* readers.transcriptFloor, 150_000);
+    const threads = yield* Effect.forEach([work, reported, silent], store.getThreadProjection);
+    const turnItems = threads.flatMap((thread) => thread.turnItems);
+    assert.lengthOf(
+      yield* sql`SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE output_blob_sha256 IS NOT NULL`,
+      12,
+    );
+
+    // An output without its blob is unreadable, so an answer that changes did read it.
+    const kept = yield* sql`SELECT * FROM orchestration_v2_content_blobs`;
+    yield* sql`DELETE FROM orchestration_v2_content_blobs`;
+    const lost = yield* readAll;
+    assert.deepEqual(
+      Object.keys(readers).filter((name) => Equal.equals(lost[name], offloaded[name])),
+      [],
+    );
+    for (const blob of kept) {
+      yield* sql`INSERT INTO orchestration_v2_content_blobs ${sql.insert(blob)}`;
+    }
+    assert.deepEqual(yield* readAll, offloaded);
+
+    for (const item of turnItems) {
+      yield* sql`
+        UPDATE orchestration_v2_projection_turn_items
+        SET output_blob_sha256 = NULL,
+          payload_json = ${yield* ProjectionStore.encodeTurnItemPayload(item)}
+        WHERE turn_item_id = ${item.id}
+      `;
+    }
+    yield* sql`DELETE FROM orchestration_v2_content_blobs`;
+    assert.deepEqual(yield* readAll, offloaded);
+  }).pipe(
+    Effect.provide(
+      EventSink.layer.pipe(Layer.provideMerge(Layer.provideMerge(EventStore.layer, layerTest))),
+    ),
+  ),
 );
 
 it.effect("a long turn opens with its prompt, then a gap, then its latest rows", () =>
@@ -15644,7 +15996,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             // The window read found each row; its size and payload are read by that rowid,
             // not by a second seek through the text key.
             for (const select of [
-              "octet_length(item.payload_json) AS bytes",
+              "octet_length(item.payload_json) + COALESCE(ob.raw_bytes, 0) AS bytes",
               "SELECT item.thread_id, item.turn_item_id, item.payload_json",
             ]) {
               const rowQuery = traced.statements.find((statement) => statement.includes(select));
