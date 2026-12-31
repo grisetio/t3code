@@ -718,18 +718,20 @@ const visibleT3Tools = (options: {
 /**
  * T3's Claude Code options for an eval thread: its system prompt append and its hooks. `device` and
  * `browser` say whether the thread holds the `device` and `preview` capabilities, as agent device
- * and browser access decide.
+ * and browser access decide. `subagent` marks a delegated child.
  */
 const claudeQueryOptions = (
   model: Model,
   device = true,
   browser = true,
   agentFeedback: AgentFeedbackMode = defaultAgentFeedback,
+  subagent = false,
 ) => {
-  // Refs whose text follows a capability read its flag; older ones ignore it.
+  // Refs whose text follows a capability or thread role read its flag; older ones ignore it.
   const input: Parameters<typeof makeClaudeQueryOptions>[0] & {
     readonly deviceToolsAvailable?: boolean;
     readonly browserToolsAvailable?: boolean;
+    readonly subagent?: boolean;
   } = {
     modelSelection: { instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER), model },
     nativeThreadId: "mcp-tool-use-eval",
@@ -741,18 +743,20 @@ const claudeQueryOptions = (
     browserToolsAvailable: browser,
     // The evals serve every toolkit, the Home Screen widgets behind their flag included.
     homeWidgetsAvailable: true,
+    subagent,
   };
   return makeClaudeQueryOptions(input);
 };
 
-/** Text T3 appends to Claude Code's system prompt. Delegated children get the same text. */
+/** Text T3 appends to Claude Code's system prompt. Delegated children also get the child-only rule. */
 export const t3SystemAppend = (
   model: Model,
   device = true,
   browser = true,
   agentFeedback: AgentFeedbackMode = defaultAgentFeedback,
+  subagent = false,
 ) => {
-  const { systemPrompt } = claudeQueryOptions(model, device, browser, agentFeedback);
+  const { systemPrompt } = claudeQueryOptions(model, device, browser, agentFeedback, subagent);
   if (isRecord(systemPrompt) && systemPrompt.type === "preset" && systemPrompt.append) {
     return systemPrompt.append;
   }
@@ -883,7 +887,13 @@ export const buildBase = (
     options.nativeSubagent || options.outsideClient
       ? ""
       : forArm(
-          t3SystemAppend(model, options.deviceAccess, options.browserAccess, options.agentFeedback),
+          t3SystemAppend(
+            model,
+            options.deviceAccess,
+            options.browserAccess,
+            options.agentFeedback,
+            options.subagent,
+          ),
           options.arm,
         );
   const modelLine = `You are powered by the model named ${MODELS[model]}. The exact model ID is ${model}.`;
@@ -997,6 +1007,7 @@ const buildCodexBase = (
       browser: options.browserAccess ?? true,
       device: options.deviceAccess ?? true,
       homeWidgets: true,
+      subagent: options.subagent === true,
     },
   );
   input.push(

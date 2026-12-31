@@ -907,6 +907,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         : piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
     const instructions =
       orchestration +
+      (env(piMcpConfig.SUBAGENT_ENV) === "1" ? "\n\n" + piMcpConfig.SUBAGENT_INSTRUCTIONS : "") +
       "\n\n" +
       piMcpConfig.PULL_REQUEST_LINKING_INSTRUCTIONS +
       (deviceApproval ? "\n\n" + piMcpConfig.DEVICE_APPROVAL_INSTRUCTIONS : "") +

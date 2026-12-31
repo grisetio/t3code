@@ -18,6 +18,7 @@ import {
   isCompactionCommandMessage,
   isDelegatedAppThread,
   isDeliveredProviderTurn,
+  messageThreadRole,
   parseGoalCommand,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
@@ -2242,6 +2243,7 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
+      const threadRole = messageThreadRole(projection.thread);
       const slashCommand = isSlashCommandMessage(providerMessage);
       const goalDriver =
         session.driver === "codex" ||
@@ -2273,6 +2275,7 @@ export const layer: Layer.Layer<
         attempts: projection.attempts,
         providerMessage: promptMessage,
         manualResume,
+        threadRole,
         session,
       }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
@@ -2607,7 +2610,7 @@ export const layer: Layer.Layer<
                 (!acceptedNatively && !nativeHandoffItemIds.has(item.id))
               )
                 return 0;
-              const historical = historicalMessage(item);
+              const historical = historicalMessage(item, { threadRole });
               const nativeAttachments =
                 item.type === "user_message" && acceptedNatively
                   ? attachmentTokenAllowance(item.attachments)
@@ -2685,6 +2688,7 @@ export const layer: Layer.Layer<
               : [
                   yield* contextHandoffService.prepareProviderHandoff({
                     threadId: projection.thread.id,
+                    threadRole,
                     targetRunId: run.id,
                     transferId: null,
                     fromProviderThreadIds: [providerThread.id],
@@ -2780,6 +2784,7 @@ export const layer: Layer.Layer<
           const createdAt = yield* DateTime.now;
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
+            threadRole,
             targetRunId: run.id,
             transferId,
             fromProviderThreadIds: [providerThread.id],
@@ -3015,6 +3020,7 @@ export const layer: Layer.Layer<
           const createdAt = yield* DateTime.now;
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
+            threadRole,
             targetRunId: run.id,
             transferId: nativeForkTransfer.id,
             fromProviderThreadIds: [sourceProviderThread.id],

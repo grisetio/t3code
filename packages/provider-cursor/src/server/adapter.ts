@@ -28,6 +28,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
+  isDelegatedAppThread,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   defaultInstanceIdForDriver,
@@ -3106,6 +3107,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           mcpServers: Record<string, McpServerConfig> | undefined,
           hasDeviceTools: boolean,
           hasBrowserTools: boolean,
+          subagent: boolean,
           delivered: {
             readonly orchestration: boolean;
             readonly device: boolean;
@@ -3138,6 +3140,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             browserInstructionsDelivered: delivered.browser,
             providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
             deviceApproval: deviceApproval.enabled(),
+            subagent,
             providerInstructionsDelivered: delivered.backgroundWait,
           });
           const userText =
@@ -3305,6 +3308,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                         mcpServers,
                         hasDeviceTools,
                         hasBrowserTools,
+                        isDelegatedAppThread(turnInput.appThread) || mcpSession?.subagent === true,
                         delivered,
                         dropped?.text,
                       );

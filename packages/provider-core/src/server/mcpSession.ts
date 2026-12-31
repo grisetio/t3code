@@ -62,6 +62,7 @@ export interface McpCommandHost {
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  /** A delegated child; top-level threads, including MCP-launched ones, leave it unset. */
   readonly subagent?: boolean;
   readonly providerSessionId: string;
   readonly providerInstanceId: ProviderInstanceId;

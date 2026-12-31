@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  T3_CODE_SUBAGENT_INSTRUCTIONS,
   t3CodeOrchestrationInstructions,
   t3CodeOrchestrationSections,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -22,6 +23,7 @@ export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 export const T3_PI_DEVICE_APPROVAL_ENV = "T3_PI_DEVICE_APPROVAL";
+export const T3_PI_SUBAGENT_ENV = "T3_PI_SUBAGENT";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 // Tells the extension how much of the next prompt is handed-off history: "<history length> <prompt length>".
 export const PI_T3_INLINE_CONTEXT_COMMAND = "t3-inline-context";
@@ -113,6 +115,7 @@ export const piMcpConfig = {
   EXTENSION_PATH_ENV: T3_PI_MCP_EXTENSION_PATH_ENV,
   BROWSER_TOOLS_ENV: T3_MCP_BROWSER_TOOLS_ENV,
   DEVICE_APPROVAL_ENV: T3_PI_DEVICE_APPROVAL_ENV,
+  SUBAGENT_ENV: T3_PI_SUBAGENT_ENV,
   BROWSER_INSTRUCTIONS: T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
   ORCHESTRATION_INSTRUCTIONS: T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
   DELEGATE_ONLY_INSTRUCTIONS: t3CodeOrchestrationSections({ nativeSubagents: "none" }).join("\n\n"),
@@ -123,6 +126,7 @@ export const piMcpConfig = {
     nativeSubagents: "none",
     deviceApproval: true,
   }).join("\n\n"),
+  SUBAGENT_INSTRUCTIONS: T3_CODE_SUBAGENT_INSTRUCTIONS,
   PULL_REQUEST_LINKING_INSTRUCTIONS,
   DEVICE_APPROVAL_INSTRUCTIONS,
   SERVICE_TIER_COMMAND: PI_T3_SERVICE_TIER_COMMAND,

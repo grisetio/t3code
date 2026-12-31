@@ -2327,6 +2327,7 @@ export const makeCopilotAdapter = Effect.fn("makeCopilotAdapter")(function* (
               mcp?.capabilities?.has("device") === true,
               mcp?.capabilities?.has("preview") === true,
               deviceApproval.enabled(),
+              mcp?.subagent === true,
             ),
             mcp === undefined ? undefined : BACKGROUND_WAIT_INSTRUCTIONS,
             buildRuntimeInstructions({

@@ -88,6 +88,7 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
       const handoff = yield* service.prepareLegacyImport({
+        threadRole: "top-level",
         threadId: ThreadId.make("thread:legacy-context"),
         targetRunId: RunId.make("run:first-v2"),
         toProviderThreadId: ProviderThreadId.make("provider-thread:first-v2"),
@@ -115,6 +116,7 @@ it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
     Effect.gen(function* () {
       const service = yield* ContextHandoffService.ContextHandoffServiceV2;
       const handoff = yield* service.prepareLegacyImport({
+        threadRole: "top-level",
         threadId: ThreadId.make("thread:legacy-context"),
         targetRunId: RunId.make("run:first-v2"),
         toProviderThreadId: ProviderThreadId.make("provider-thread:first-v2"),
@@ -180,6 +182,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
         { ...reply, context: { version: 1, records: [response, removed] } as const },
       ];
       const handoff = yield* service.prepareProviderHandoff({
+        threadRole: "top-level",
         threadId: ThreadId.make("thread:legacy-context"),
         targetRunId: RunId.make("run:handoff"),
         transferId: null,
@@ -193,6 +196,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
         items,
       });
       const mergeBack = yield* service.prepareForkDelta({
+        threadRole: "top-level",
         sourceThreadId: ThreadId.make("thread:legacy-context"),
         targetThreadId: ThreadId.make("thread:parent"),
         targetRunId: RunId.make("run:merge-back"),
@@ -262,6 +266,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
           },
         ];
         const handoff = yield* service.prepareProviderHandoff({
+          threadRole: "top-level",
           threadId: ThreadId.make("thread:legacy-context"),
           targetRunId: RunId.make("run:handoff-thread-context"),
           transferId: null,
@@ -275,6 +280,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
           items,
         });
         const mergeBack = yield* service.prepareForkDelta({
+          threadRole: "top-level",
           sourceThreadId: ThreadId.make("thread:legacy-context"),
           targetThreadId: ThreadId.make("thread:parent"),
           targetRunId: RunId.make("run:merge-back-thread-context"),
@@ -384,6 +390,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
       const items = [{ ...commented, context: { version: 1, records } as const }];
       const createdAt = DateTime.makeUnsafe("2026-01-02T00:00:00.000Z");
       const route = {
+        threadRole: "top-level" as const,
         targetRunId: RunId.make("run:handoff-comments"),
         transferId: null,
         fromProviderThreadIds: [ProviderThreadId.make("provider-thread:source")],

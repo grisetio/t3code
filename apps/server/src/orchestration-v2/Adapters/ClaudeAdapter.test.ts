@@ -53,6 +53,7 @@ import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_CODE_SUBAGENT_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -8456,10 +8457,11 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
   );
 
   it.effect.each(["root", "mcp", "subagent", "remote"] as const)(
-    "asks Claude for prompt suggestions only on user-driven threads (%s)",
+    "asks Claude for prompt suggestions and omits the child-only rule only on user-driven threads (%s)",
     (lineage) =>
       Effect.gen(function* () {
         const h = yield* makeClaudeHarness({ promptSuggestions: Effect.succeed(true) });
+        yield* (yield* McpProviderSessions.McpProviderSessions).set(makeMcpSession(h.threadId));
         const parentThreadId = ThreadId.make("thread-claude-suggestion-parent");
         const offered = lineage === "root" || lineage === "mcp";
         const turn = yield* h.startTurn("Add a subtract function.", {
@@ -8485,7 +8487,12 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
                   : {},
         });
         yield* h.finishTurn();
-        assert.equal(h.claude.latestOptions()?.promptSuggestions, offered);
+        const options = h.claude.latestOptions();
+        assert.equal(options?.promptSuggestions, offered);
+        const append =
+          (options?.systemPrompt as { readonly append?: string } | undefined)?.append ?? "";
+        assert.include(append, "orchestrator_capabilities");
+        assert.equal(append.includes(T3_CODE_SUBAGENT_INSTRUCTIONS), !offered);
         if (!offered) return;
         yield* h.claude.emit(F.promptSuggestion("  add tests for subtract\n"));
         const suggestion = yield* h.harness.awaitEventOf("prompt_suggestion.updated");

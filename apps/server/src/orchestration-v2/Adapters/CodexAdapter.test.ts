@@ -57,6 +57,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_CODE_SUBAGENT_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -270,6 +271,24 @@ describe("CodexAdapter runtime policy", () => {
           }
         }
       }),
+  );
+
+  it.effect("sends the child-only rule only to delegated children", () =>
+    Effect.gen(function* () {
+      for (const subagent of [undefined, false, true]) {
+        const params = yield* CodexAdapter.buildCodexTurnStartParams({
+          nativeThreadId: "native-thread-role",
+          codexInput: [{ type: "text", text: "test" }],
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          hasT3Mcp: true,
+          ...(subagent === undefined ? {} : { subagent }),
+        });
+        const orchestration = params.additionalContext?.t3_code_orchestration_01?.value ?? "";
+        assert.include(orchestration, "delegate_task");
+        assert.equal(orchestration.includes(T3_CODE_SUBAGENT_INSTRUCTIONS), subagent === true);
+      }
+    }),
   );
 
   it.effect("derives concrete Codex turn policies from every T3 runtime mode", () =>

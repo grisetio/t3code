@@ -10,7 +10,7 @@ import {
   type NodeId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { withMessageSenderNote } from "@t3tools/contracts/orchestrationV2";
+import { messageThreadRole, withMessageSenderNote } from "@t3tools/contracts/orchestrationV2";
 import type * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -436,6 +436,7 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          const threadRole = messageThreadRole(yield* projections.getThread(input.threadId));
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -455,6 +456,7 @@ export const layer: Layer.Layer<
                     text: message.text,
                     records: message.context?.records ?? [],
                   }),
+                  { threadRole },
                 ),
                 attachments: message.attachments,
                 createdBy: message.createdBy,

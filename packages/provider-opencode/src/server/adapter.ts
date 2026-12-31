@@ -1351,6 +1351,7 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
         const hasT3Mcp = mcpSession !== undefined && !connection.external;
         const hasDeviceTools = mcpSession?.capabilities?.has("device") === true;
         const hasBrowserTools = mcpSession?.capabilities?.has("preview") === true;
+        const subagent = mcpSession?.subagent === true;
         if (hasT3Mcp) {
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
             client.mcp.add({
@@ -4093,6 +4094,7 @@ export const makeOpenCodeAdapter = Effect.fn("makeOpenCodeAdapter")(function* (
               hasDeviceTools,
               hasBrowserTools,
               deviceApproval.enabled(),
+              subagent,
             ),
             buildRuntimeInstructions({
               harness: "OpenCode",

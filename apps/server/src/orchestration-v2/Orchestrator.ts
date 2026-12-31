@@ -67,6 +67,7 @@ import {
   latestResultCompletedAt,
   isDeliveredProviderTurn,
   isDelegatedAppThread,
+  messageThreadRole,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   OrchestrationV2Command,
@@ -3843,6 +3844,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? null
           : yield* contextHandoffService
               .prepareProviderHandoff({
+                threadRole: messageThreadRole(projection.thread),
                 threadId,
                 targetRunId: queuedRun.id,
                 transferId,
@@ -3898,6 +3900,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         latestCompletedRun === undefined && needsFullContext && legacyImportItems.length > 0
           ? yield* contextHandoffService
               .prepareLegacyImport({
+                threadRole: messageThreadRole(projection.thread),
                 threadId,
                 targetRunId: queuedRun.id,
                 toProviderThreadId: queuedProviderThread.id,
@@ -8885,6 +8888,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       restartHandoff = yield* contextHandoffService
         .prepareProviderHandoff({
+          threadRole: messageThreadRole(input.projection.thread),
           threadId: input.command.threadId,
           targetRunId: targetRun.id,
           transferId,
@@ -10969,6 +10973,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       })
         ? yield* contextHandoffService
             .prepareLegacyImport({
+              threadRole: messageThreadRole(projection.thread),
               threadId: command.threadId,
               targetRunId: runId,
               toProviderThreadId: providerThreadId,
@@ -11549,6 +11554,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? null
         : yield* contextHandoffService
             .prepareProviderHandoff({
+              threadRole: messageThreadRole(projection.thread),
               threadId: command.threadId,
               targetRunId: runId,
               transferId: pendingForkTransfer.id,
@@ -11709,6 +11715,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? null
         : yield* contextHandoffService
             .prepareProviderHandoff({
+              threadRole: messageThreadRole(projection.thread),
               threadId: command.threadId,
               targetRunId: runId,
               transferId: providerSwitchTransferId,
@@ -11759,6 +11766,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       legacyImportItems.length > 0
         ? yield* contextHandoffService
             .prepareLegacyImport({
+              threadRole: messageThreadRole(projection.thread),
               threadId: command.threadId,
               targetRunId: runId,
               toProviderThreadId: ensuredProviderThread.id,
@@ -11864,6 +11872,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? null
         : yield* contextHandoffService
             .prepareForkDelta({
+              threadRole: messageThreadRole(projection.thread),
               sourceThreadId: pendingMergeBackTransfer.sourceThreadId,
               targetThreadId: command.threadId,
               targetRunId: runId,

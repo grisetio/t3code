@@ -31,6 +31,7 @@ import {
   type OrchestrationV2UserInputQuestion,
   type OrchestrationV2WebSearchResult,
   parseGoalCommand,
+  isDelegatedAppThread,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
@@ -12382,6 +12383,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...(toolExposure === undefined ? {} : { toolExposure }),
             deviceApproval: deviceApproval.enabled(),
             nativeSubagents: flavor.nativeSubagents ?? "generic",
+            subagent: isDelegatedAppThread(turnInput.appThread) || mcpSession?.subagent === true,
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined

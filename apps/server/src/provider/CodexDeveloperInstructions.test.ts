@@ -10,7 +10,7 @@ describe("buildCodexAdditionalContext", () => {
   it("keeps every entry within Codex's per-entry cap with browser and device tools", () => {
     const context = buildCodexAdditionalContext(
       { model: "custom-model", modelName: "Custom 🦊 Model", reasoningEffort: "xhigh" },
-      { browser: true, device: true },
+      { browser: true, device: true, subagent: true },
     );
 
     for (const [key, entry] of Object.entries(context)) {
@@ -44,5 +44,24 @@ describe("buildCodexAdditionalContext", () => {
       /Use `delegate_task` for subagents, including when the child uses your provider and model\./,
     );
     NodeAssert.doesNotMatch(shared, /spawn_agent|native tool/);
+  });
+
+  it("gives the child-only rule to delegated children and never to top-level threads", () => {
+    const text = (subagent?: boolean) =>
+      Object.values(
+        buildCodexAdditionalContext(
+          { model: "gpt-6.1-sol" },
+          { browser: true, device: true, ...(subagent === undefined ? {} : { subagent }) },
+        ),
+      )
+        .map((entry) => entry.value)
+        .join("\n");
+    for (const topLevel of [text(), text(false)]) {
+      NodeAssert.doesNotMatch(topLevel, /Subagent or child|data to your parent/);
+    }
+    NodeAssert.match(
+      text(true),
+      /Subagent or child: do the work yourself\. .*never call `html_render` \(return file paths or data to your parent\)\./,
+    );
   });
 });

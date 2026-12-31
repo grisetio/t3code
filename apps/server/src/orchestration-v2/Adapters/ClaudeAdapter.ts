@@ -3174,6 +3174,8 @@ export function makeClaudeQueryOptions(input: {
    * CLAUDE_CODE_ENABLE_CFC=1. Claude Code still lets user and managed settings turn it off.
    */
   readonly claudeInChrome?: boolean;
+  /** A delegated child; top-level threads never get the child-only rule. */
+  readonly subagent?: boolean;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -3346,6 +3348,7 @@ export function makeClaudeQueryOptions(input: {
                 nativeSubagents,
                 widgetRouting: input.homeWidgetsAvailable === true,
                 deviceApproval: input.deviceApproval,
+                subagent: input.subagent,
               }) +
               CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
@@ -17636,6 +17639,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               yield* Effect.serviceOption(FeatureFlags.FeatureFlags),
               (flags) => flags.homeWidgets,
             ),
+            subagent: isDelegatedAppThread(turnInput.appThread) || mcpSession?.subagent === true,
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}
