@@ -196,21 +196,33 @@ mod tests {
 
         // /nix/store layout: sticky + group-writable (1775), regular 0444 file.
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1775)).unwrap();
-        assert_eq!(check_path(&link, &policy, Kind::File), Err(Unsafe::Writable));
+        assert_eq!(
+            check_path(&link, &policy, Kind::File),
+            Err(Unsafe::Writable)
+        );
         assert_eq!(check_store_backed_file(&link, &policy), Ok(()));
 
         // Non-sticky group-writable dir (0775) is rejected.
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o775)).unwrap();
-        assert_eq!(check_store_backed_file(&link, &policy), Err(Unsafe::Writable));
+        assert_eq!(
+            check_store_backed_file(&link, &policy),
+            Err(Unsafe::Writable)
+        );
 
         // World-writable sticky dir like /tmp (1777) is rejected.
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1777)).unwrap();
-        assert_eq!(check_store_backed_file(&link, &policy), Err(Unsafe::Writable));
+        assert_eq!(
+            check_store_backed_file(&link, &policy),
+            Err(Unsafe::Writable)
+        );
 
         // Group-writable target file inside a sticky dir is rejected.
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1775)).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o664)).unwrap();
-        assert_eq!(check_store_backed_file(&link, &policy), Err(Unsafe::Writable));
+        assert_eq!(
+            check_store_backed_file(&link, &policy),
+            Err(Unsafe::Writable)
+        );
 
         // Relative paths and non-owner policies are rejected.
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();

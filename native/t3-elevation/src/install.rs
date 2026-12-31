@@ -2210,7 +2210,8 @@ mod tests {
             linux_pam_ok(nixos).as_deref(),
             Some("/nix/store/xyz-t3-elevation/lib/pam_t3_elevation.so")
         );
-        let gated = "auth [success=done ignore=ignore default=die] /x/pam_t3_elevation.so mode=gate\n";
+        let gated =
+            "auth [success=done ignore=ignore default=die] /x/pam_t3_elevation.so mode=gate\n";
         assert_eq!(linux_pam_ok(gated), None);
         assert!(includes_service(FEDORA_SUDO_I, "sudo"));
         assert!(!includes_service(ARCH_SUDO_I, "sudo"));
