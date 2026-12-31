@@ -25,6 +25,8 @@ import {
   OrchestratorMcpFailure,
   OrchestratorMcpListScheduledTasksInput,
   OrchestratorMcpListScheduledTasksResult,
+  OrchestratorMcpProviderUsageInput,
+  OrchestratorMcpProviderUsageResult,
   OrchestratorMcpSaveScheduledTaskInput,
   OrchestratorMcpScheduleTaskResult,
   OrchestratorMcpTaskCancelInput,
@@ -93,6 +95,20 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   dependencies,
 })
   .annotate(Tool.Title, "Get orchestration capabilities")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const ProviderUsageTool = Tool.make("t3_provider_usage", {
+  description:
+    "Read provider quota limits and pace to route work. `band`: surplus (spend it), normal, tight, exhausted, unmetered (local) or unknown. Cached unless `refresh`.",
+  parameters: OrchestratorMcpProviderUsageInput,
+  success: OrchestratorMcpProviderUsageResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Read provider usage limits")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
@@ -404,6 +420,7 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
 
 export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
+  ProviderUsageTool,
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,

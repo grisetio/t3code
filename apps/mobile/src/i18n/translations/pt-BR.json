@@ -3378,6 +3378,8 @@
   "527bcefa90d24de5": [["count", "plural", { "one": ["Tentou usar os controles do dispositivo ", ["count"], " vez"], "other": ["Tentou usar os controles do dispositivo ", ["count"], " vezes"] }]],
   "44ffe89f0d8b4186": [["count", "plural", { "one": ["Verificou os recursos de orquestração ", ["count"], " vez"], "other": ["Verificou os recursos de orquestração ", ["count"], " vezes"] }]],
   "6bf6b4a1004d24fa": [["count", "plural", { "one": ["Tentou verificar os recursos de orquestração ", ["count"], " vez"], "other": ["Tentou verificar os recursos de orquestração ", ["count"], " vezes"] }]],
+  "0406193b5e70cf95": [["count", "plural", { "one": ["Verificou os limites de uso dos provedores ", ["count"], " vez"], "other": ["Verificou os limites de uso dos provedores ", ["count"], " vezes"] }]],
+  "c3487e6d03465b4b": [["count", "plural", { "one": ["Tentou verificar os limites de uso dos provedores ", ["count"], " vez"], "other": ["Tentou verificar os limites de uso dos provedores ", ["count"], " vezes"] }]],
   "53f35f1717b3e5fa": [["count", "plural", { "one": ["Leu ", ["count"], " thread"], "other": ["Leu ", ["count"], " threads"] }]],
   "ad6fe1d968fa5d25": [["count", "plural", { "one": ["Tentou ler ", ["count"], " thread"], "other": ["Tentou ler ", ["count"], " threads"] }]],
   "5266106ddeaa19ff": [["count", "plural", { "one": ["Leu threads ", ["count"], " vez"], "other": ["Leu threads ", ["count"], " vezes"] }]],
@@ -4451,6 +4453,20 @@
       }
     ]
   ],
+  "6eaa3b88613b2f6f": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Leu os limites de uso dos provedores",
+        "declined": "Recusou-se a ler os limites de uso dos provedores",
+        "failed": "Falha ao ler os limites de uso dos provedores",
+        "inProgress": "Lendo os limites de uso dos provedores",
+        "other": "Lendo os limites de uso dos provedores",
+        "stopped": "Parou de ler os limites de uso dos provedores"
+      }
+    ]
+  ],
   "7c5a779c141d3cb2": [
     ["status", "select", { "completed": "Delegou uma tarefa filha", "declined": "Recusou-se a delegar uma tarefa filha", "failed": "Falha ao delegar uma tarefa filha", "inProgress": "Delegando uma tarefa filha", "other": "Delegando uma tarefa filha", "stopped": "Parou de delegar uma tarefa filha" }]
   ],
@@ -5373,6 +5389,7 @@
   "05c2fd21900a554a": "Desvincular uma issue",
   "659c3e2a86becef7": "Verificar as issues vinculadas",
   "355f11d151598dc4": "Obter os recursos de orquestração",
+  "71f6da9c95b33d2a": "Ler os limites de uso dos provedores",
   "11cedd35683a1ec6": "Delegar uma tarefa filha",
   "0c5899baa4bdea45": "Obter o status da tarefa delegada",
   "0d9ec0d04adbe50c": "Cancelar uma tarefa delegada",

@@ -1,8 +1,14 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+  UsageLimitSourceSnapshot,
+} from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -21,6 +27,7 @@ import {
   paceRemainingPercent,
   usageLimitDisplayPercent,
   resolveNewThreadModelSelection,
+  summarizeProviderUsage,
   unshownFailedHubAccounts,
 } from "./usageLimits.ts";
 
@@ -1359,5 +1366,432 @@ describe("external usage links", () => {
     const presentations = managed({ status });
     expect(collectExternalUsageLinks(presentations)).toHaveLength(links);
     expect(collectLimitNotices(presentations)).toHaveLength(notices);
+  });
+});
+
+describe("provider usage for agents", () => {
+  const checkedAt = "2026-09-03T11:55:00.000Z";
+  const HOUR = 60;
+  const DAY = 24 * HOUR;
+  const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+  /** A window spent `used` percent, `elapsed` percent of the way to its reset. */
+  function timed(
+    id: string,
+    mins: number,
+    used: number,
+    elapsed: number,
+    overrides: Partial<ServerProviderUsageWindow> = {},
+  ): ServerProviderUsageWindow {
+    const left = mins * 60_000 * (1 - elapsed / 100);
+    return {
+      id,
+      kind: mins > DAY ? "weekly" : "session",
+      label: id,
+      usedPercent: used,
+      windowDurationMins: mins,
+      resetsAt: iso(now + left),
+      ...overrides,
+    };
+  }
+  const session = (used: number, elapsed: number, overrides?: Partial<ServerProviderUsageWindow>) =>
+    timed("five_hour", 5 * HOUR, used, elapsed, overrides);
+  const weekly = (used: number, elapsed: number, overrides?: Partial<ServerProviderUsageWindow>) =>
+    timed("seven_day", 7 * DAY, used, elapsed, overrides);
+  const expired = (used: number) => session(used, 0, { resetsAt: iso(now - 1_000) });
+
+  const claude = (overrides: Partial<ServerProvider> = {}) =>
+    provider({
+      instanceId: ProviderInstanceId.make("claude"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      ...overrides,
+    });
+  const metered = (
+    driver: string,
+    windows: readonly ServerProviderUsageWindow[],
+    limits: Partial<ServerProviderUsageLimits> = {},
+  ) =>
+    provider({
+      driver: ProviderDriverKind.make(driver),
+      usageLimits: { checkedAt, windows, ...limits },
+    });
+  const summarize = (
+    entry: ServerProvider,
+    options: Omit<Parameters<typeof summarizeProviderUsage>[1], "now"> = {},
+  ) => summarizeProviderUsage(entry, { now, ...options });
+  const verdict = ({ exhausted, surplus, band }: ReturnType<typeof summarize>) => ({
+    exhausted,
+    surplus,
+    band,
+  });
+  const bandOf = (driver: string, ...windows: readonly ServerProviderUsageWindow[]) =>
+    verdict(summarize(metered(driver, windows)));
+
+  const surplus = { exhausted: false, surplus: true, band: "surplus" };
+  const normal = { exhausted: false, surplus: false, band: "normal" };
+  const tight = { exhausted: false, surplus: false, band: "tight" };
+  const exhausted = { exhausted: true, surplus: false, band: "exhausted" };
+  const unknown = { exhausted: false, surplus: false, band: "unknown" };
+
+  it.each([
+    ["15 points under pace", [session(35, 50)], surplus],
+    ["just short of 15 points under pace", [session(35.1, 50)], normal],
+    ["80% used", [session(80, 96)], tight],
+    ["just short of 80% used, on pace", [session(79.96, 80)], normal],
+    ["half used and ahead of pace", [session(50, 40)], tight],
+    ["ahead of pace with most of it left", [session(49.9, 40)], normal],
+    ["99.6% used", [session(99.6, 99)], tight],
+    ["spent", [session(100, 50)], exhausted],
+    ["spent where extra usage is allowed", [session(100, 50, { overageAllowed: true })], tight],
+    // The tighter window decides, because it stops the work first.
+    ["tight session, spare week", [session(85, 90), weekly(20, 70)], tight],
+    ["session ahead of pace, spare week", [session(40, 10), weekly(20, 70)], normal],
+    ["session on pace, spare week", [session(10, 10), weekly(20, 70)], surplus],
+    ["no reset clock", [session(5, 0, { resetsAt: undefined })], normal],
+    // A window past its reset holds the previous period's numbers.
+    ["spent, then reset", [expired(100)], unknown],
+    ["barely used, then reset", [expired(1)], unknown],
+    ["reset session, tight week", [expired(1), weekly(90, 95)], tight],
+  ] as const)("reads a plan with %s", (_name, windows, expected) => {
+    expect(bandOf("claudeAgent", ...windows)).toEqual(expected);
+  });
+
+  it("reports shares that add up to 100 and never rounds a window up to spent", () => {
+    const { windows } = summarize(
+      metered("claudeAgent", [
+        session(99.6, 90),
+        weekly(99.97, 50, { overageAllowed: true }),
+        timed("seven_day_opus", 7 * DAY, 33.333, 50),
+        session(12, 0, { id: "clockless", resetsAt: "soon" }),
+        { ...expired(40), id: "expired" },
+      ]),
+    );
+    expect(windows).toEqual([
+      {
+        id: "five_hour",
+        kind: "session",
+        label: "five_hour",
+        usedPercent: 99.6,
+        remainingPercent: 0.4,
+        elapsedPercent: 90,
+        paceRemainingPercent: 10,
+        pace: "ahead",
+        resetsAt: "2026-09-03T12:30:00.000Z",
+        resetsInMs: 30 * 60_000,
+      },
+      expect.objectContaining({ usedPercent: 99.9, remainingPercent: 0.1, overageAllowed: true }),
+      expect.objectContaining({ usedPercent: 33.3, remainingPercent: 66.7, scoped: true }),
+      expect.objectContaining({
+        usedPercent: 12,
+        remainingPercent: 88,
+        elapsedPercent: null,
+        paceRemainingPercent: null,
+        pace: null,
+        resetsAt: null,
+        resetsInMs: null,
+      }),
+      expect.objectContaining({ resetsInMs: 0 }),
+    ]);
+  });
+
+  it("keeps exact milliseconds in the last minute before a reset", () => {
+    const resetsAt = iso(now + 12_345);
+    expect(summarize(metered("codex", [session(5, 0, { resetsAt })])).windows).toMatchObject([
+      { resetsAt, resetsInMs: 12_345 },
+    ]);
+  });
+
+  it("lets only account-wide windows decide a provider's band", () => {
+    const monthlySpend = {
+      id: "monthly_spend",
+      kind: "monthly",
+      label: "Monthly spend",
+      usedPercent: 100,
+    } as const;
+    const opus = timed("seven_day_opus", 7 * DAY, 100, 50);
+    const entry = summarize(metered("claudeAgent", [session(10, 50), opus, monthlySpend]));
+    expect(verdict(entry)).toEqual(surplus);
+    expect(entry.windows.map(({ id, scoped }) => [id, scoped])).toEqual([
+      ["five_hour", undefined],
+      ["seven_day_opus", true],
+      ["monthly_spend", undefined],
+    ]);
+    // Alone, the spend cap is the account's limit.
+    expect(bandOf("claudeAgent", monthlySpend)).toEqual(exhausted);
+    expect(bandOf("claudeAgent", opus)).toEqual(unknown);
+
+    // Credits are spent only after a seat's plan windows.
+    const credits = { ...monthlySpend, id: "individual" };
+    const primary = session(10, 50, { id: "primary" });
+    expect(bandOf("codex", primary, credits)).toEqual(surplus);
+    expect(bandOf("codex", credits)).toEqual(exhausted);
+
+    const budget = { ...monthlySpend, id: "budget_1", providerIds: ["console"] };
+    expect(bandOf("opencode", budget, session(10, 50, { id: "go_rolling" }))).toEqual(unknown);
+    // A spent OpenCode Go allowance alone does not block non-Go models.
+    const spentGo = summarize(metered("opencode", [session(100, 50, { id: "go_rolling" })]));
+    expect(verdict(spentGo)).toEqual(unknown);
+    expect(spentGo.windows).toMatchObject([{ id: "go_rolling", scoped: true, usedPercent: 100 }]);
+    expect(bandOf("opencode", session(100, 50, { id: "go_rolling" }), session(10, 50))).toEqual(
+      surplus,
+    );
+  });
+
+  const spare = { used: 20, elapsed: 60 };
+  const spent = { used: 100, elapsed: 60 };
+  const onPace = { used: 10, elapsed: 10 };
+  const early = { used: 30, elapsed: 10 };
+  it.each([
+    ["spare, spent", spare, spent, tight, "surplus", "exhausted"],
+    ["spent, spare", spent, spare, tight, "exhausted", "surplus"],
+    ["spent, spent", spent, spent, exhausted, "exhausted", "exhausted"],
+    ["spare, spare", spare, spare, surplus, "surplus", "surplus"],
+    ["spare, on pace", spare, onPace, surplus, "surplus", "normal"],
+    ["spare, ahead of pace", spare, early, normal, "surplus", "normal"],
+  ] as const)(
+    "judges Antigravity's pools apart when Gemini and 3p are %s",
+    (_name, gemini, thirdParty, expected, geminiBand, thirdPartyBand) => {
+      const entry = summarize(
+        metered("antigravity", [
+          timed("3p-weekly", 7 * DAY, thirdParty.used, thirdParty.elapsed),
+          timed("gemini-5h", 5 * HOUR, 10, 10),
+          timed("gemini-weekly", 7 * DAY, gemini.used, gemini.elapsed),
+        ]),
+      );
+      expect(verdict(entry)).toEqual(expected);
+      expect(entry.pools).toMatchObject([
+        { id: "gemini", band: geminiBand, windowIds: ["gemini-5h", "gemini-weekly"] },
+        { id: "3p", band: thirdPartyBand, windowIds: ["3p-weekly"] },
+      ]);
+      expect(entry.windows.map(({ id, pool }) => [id, pool])).toEqual([
+        ["gemini-5h", "gemini"],
+        ["gemini-weekly", "gemini"],
+        ["3p-weekly", "3p"],
+      ]);
+    },
+  );
+
+  it("omits pools for a provider with only one", () => {
+    const entry = summarize(
+      metered("antigravity", [
+        timed("gemini-weekly", 7 * DAY, spent.used, spent.elapsed),
+        expired(5),
+      ]),
+    );
+    expect(verdict(entry)).toEqual(exhausted);
+    expect(entry).not.toHaveProperty("pools");
+    expect(entry.windows[0]).not.toHaveProperty("pool");
+  });
+
+  it.each([
+    ["spare, spent", spare, spent, tight, "surplus", "exhausted"],
+    // Cursor's own models fall back to the other allowance, so theirs runs out last.
+    ["spent, spare", spent, spare, tight, "tight", "surplus"],
+    ["spent, spent", spent, spent, exhausted, "exhausted", "exhausted"],
+  ] as const)(
+    "judges Cursor's pools apart when auto and API are %s",
+    (_name, auto, api, expected, autoBand, apiBand) => {
+      const entry = summarize(
+        metered("cursor", [
+          timed("apiPercentUsed", 30 * DAY, api.used, api.elapsed),
+          timed("autoPercentUsed", 30 * DAY, auto.used, auto.elapsed),
+          timed("totalPercentUsed", 30 * DAY, 100, 60),
+        ]),
+      );
+      expect(verdict(entry)).toEqual(expected);
+      expect(entry.pools).toMatchObject([
+        { id: "auto", band: autoBand, windowIds: ["autoPercentUsed"] },
+        { id: "api", band: apiBand, windowIds: ["apiPercentUsed"] },
+      ]);
+      expect(entry.windows.map(({ id }) => id)).toEqual(["apiPercentUsed", "autoPercentUsed"]);
+    },
+  );
+
+  it("shows a Cursor total once when the auto allowance repeats it", () => {
+    const auto = timed("autoPercentUsed", 30 * DAY, 100, 60);
+    const total = { ...auto, id: "totalPercentUsed" };
+    const repeated = summarize(metered("cursor", [auto, total]));
+    expect(repeated.windows.map(({ id }) => id)).toEqual(["autoPercentUsed"]);
+    expect(verdict(repeated)).toEqual(exhausted);
+    const distinct = summarize(metered("cursor", [auto, { ...total, usedPercent: 40 }]));
+    expect(distinct.windows).toHaveLength(2);
+    expect(verdict(distinct)).toEqual(tight);
+  });
+
+  it("withholds a surplus once the last probe is five hours old", () => {
+    const spareWeek = metered("claudeAgent", [weekly(20, 70)]);
+    const probedAgo = (ms: number) => summarize(spareWeek, { probeCheckedAt: iso(now - ms) });
+    const maxAge = 5 * 60 * 60_000;
+    expect(verdict(probedAgo(maxAge - 1))).toEqual(surplus);
+    // The display timestamp is minutes old here: a token tick moved it without a probe.
+    expect(probedAgo(maxAge)).toMatchObject({ ...unknown, checkedAt: "2026-09-03T07:00:00.000Z" });
+    const old = { probeCheckedAt: iso(now - maxAge) };
+    expect(verdict(summarize(metered("claudeAgent", [weekly(90, 95)]), old))).toEqual(tight);
+  });
+
+  const LOCAL = "http://127.0.0.1:8080";
+  const unsupported = { checkedAt, windows: [], unavailable: { reason: "unsupported" } } as const;
+  const probeFailed = { checkedAt, windows: [], unavailable: { reason: "probeFailed" } } as const;
+  const localAuth = { status: "authenticated", type: "customEndpoint", endpoint: LOCAL } as const;
+  const unmetered = {
+    metered: false,
+    status: "unmetered",
+    exhausted: false,
+    surplus: false,
+    band: "unmetered",
+    windows: [],
+  };
+
+  it.each([undefined, unsupported, probeFailed])(
+    "reads a local endpoint as unmetered whatever its probe said: %j",
+    (usageLimits) => {
+      const entry = summarize(claude({ auth: localAuth, usageLimits }));
+      expect(entry).toMatchObject(unmetered);
+      expect(entry).not.toHaveProperty("reason");
+    },
+  );
+
+  it.each([
+    ["an API key", { type: "apiKey" }],
+    ["Bedrock", { type: "bedrock" }],
+    ["a public endpoint", { type: "customEndpoint", endpoint: "https://api.example.com" }],
+    ["an unread endpoint", { type: "customEndpoint" }],
+  ])("never reads %s as free", (_name, auth) => {
+    expect(
+      summarize(claude({ auth: { status: "authenticated", ...auth }, usageLimits: unsupported })),
+    ).toMatchObject({ metered: true, status: "unavailable", reason: "unsupported", ...unknown });
+  });
+
+  const account = (id: string, usageLimits: ServerProviderUsageLimits, driver = "claudeAgent") => ({
+    id,
+    driver: ProviderDriverKind.make(driver),
+    usageLimits,
+  });
+  const readable = { checkedAt: "2026-09-03T11:30:00.000Z", windows: [weekly(20, 70)] };
+  const hub = (overrides: Partial<UsageLimitSourceSnapshot>): UsageLimitSourceSnapshot => ({
+    id: UsageLimitSourceId.make("hub"),
+    kind: "cliproxy",
+    label: "Hub",
+    origin: LOCAL,
+    checkedAt: "2026-09-03T11:45:00.000Z",
+    accounts: [],
+    ...overrides,
+  });
+
+  it("reads the one account a private hub can route to, and refuses to pick between two", () => {
+    const behindHub = claude({ auth: localAuth, usageLimits: unsupported });
+    const through = (overrides: Partial<UsageLimitSourceSnapshot>) =>
+      summarize(behindHub, { sources: [hub(overrides)] });
+    expect(
+      through({
+        accounts: [
+          account("a", readable),
+          account("codex", readable, "codex"),
+          { ...account("disabled", readable), models: [] },
+        ],
+      }),
+    ).toMatchObject({
+      metered: true,
+      status: "ok",
+      checkedAt: readable.checkedAt,
+      ...surplus,
+      windows: [{ id: "seven_day" }],
+    });
+    const unread = { metered: true, status: "unavailable", ...unknown, windows: [] };
+    // A second routable account whose probe failed still shares traffic, so surplus must not be claimed.
+    expect(
+      through({ accounts: [account("a", readable), account("unread", probeFailed)] }),
+    ).toMatchObject({
+      ...unread,
+      reason: "hub_ambiguous",
+    });
+    expect(through({ accounts: [account("unread", probeFailed)] })).toMatchObject({
+      ...unread,
+      reason: "probe_failed",
+    });
+    expect(through({ accounts: [account("a", readable), account("b", readable)] })).toMatchObject({
+      ...unread,
+      reason: "hub_ambiguous",
+    });
+    expect(through({ error: "401 from http://127.0.0.1:8080" })).toMatchObject({
+      ...unread,
+      reason: "probe_failed",
+    });
+  });
+
+  it("reads a linked HTTP quota account only for its own instance", () => {
+    const quota = {
+      id: "team",
+      label: "Team",
+      providerInstanceId: ProviderInstanceId.make("claude"),
+      windows: [{ id: "daily", kind: "session", label: "Daily", usedPercent: 85 }],
+    } as const;
+    const sources = [hub({ kind: "http", origin: undefined, quotaAccounts: [quota] })];
+    const local = claude({ auth: localAuth });
+    expect(summarize(local, { sources })).toMatchObject({
+      metered: true,
+      status: "ok",
+      checkedAt: "2026-09-03T11:45:00.000Z",
+      ...tight,
+    });
+    const other = { ...local, instanceId: ProviderInstanceId.make("claude-local") };
+    expect(summarize(other, { sources })).toMatchObject(unmetered);
+  });
+
+  it.each([
+    ["unauthenticated", { auth: { status: "unauthenticated" } }],
+    // Signed-out CLIs report both; the agent should hear about the sign-in.
+    ["unauthenticated", { auth: { status: "unauthenticated" }, status: "error" }],
+    ["provider_error", { status: "error" }],
+    ["provider_error", { status: "disabled" }],
+    ["usage_access_required", { usageLimits: { checkedAt, windows: [], needsUsageAccess: true } }],
+    [
+      "usage_access_denied",
+      {
+        usageLimits: { checkedAt, windows: [], needsUsageAccess: true, usageAccessDenied: true },
+      },
+    ],
+    ["probe_failed", { usageLimits: probeFailed }],
+    ["unsupported", { usageLimits: unsupported }],
+    ["no_snapshot", {}],
+    ["no_snapshot", { usageLimits: { checkedAt, windows: [] } }],
+  ] as const)("says why limits are missing: %s from %j", (reason, overrides) => {
+    expect(summarize(claude(overrides))).toMatchObject({
+      metered: true,
+      status: "unavailable",
+      reason,
+      ...unknown,
+      windows: [],
+    });
+  });
+
+  it("shows the last good windows of a failed probe without judging them", () => {
+    const entry = summarize(
+      claude({ usageLimits: { ...probeFailed, windows: [session(100, 50), weekly(5, 90)] } }),
+    );
+    expect(entry).toMatchObject({ status: "unavailable", reason: "probe_failed", ...unknown });
+    expect(entry.windows.map(({ usedPercent }) => usedPercent)).toEqual([100, 5]);
+  });
+
+  it("keeps account identity, addresses, and provider messages out of what agents read", () => {
+    const secrets = ["maya@example.com", "fingerprint-1", "workspace-1", LOCAL, "raw message"];
+    const auth = { ...localAuth, email: secrets[0]!, workspaceId: secrets[2]! };
+    const limits = { checkedAt, windows: [weekly(20, 70)], credentialFingerprint: secrets[1]! };
+    const failed = {
+      ...limits,
+      unavailable: { reason: "probeFailed", message: secrets[4]! },
+      externalUsage: { label: "Usage", url: `${LOCAL}/usage` },
+    } as const;
+    const accounts = [
+      { ...account(secrets[0]!, limits), email: secrets[0]!, workspaceId: secrets[2]! },
+    ];
+    const seen = JSON.stringify([
+      summarize(claude({ auth, usageLimits: limits, message: secrets[4]! })),
+      summarize(claude({ auth, usageLimits: failed })),
+      summarize(claude({ auth, status: "error", message: secrets[4]! })),
+      summarize(claude({ auth }), { sources: [hub({ accounts })] }),
+      summarize(claude({ auth }), { sources: [hub({ error: secrets[4]! })] }),
+    ]);
+    for (const secret of secrets) expect(seen).not.toContain(secret);
   });
 });

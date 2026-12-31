@@ -395,6 +395,8 @@
   "527bcefa90d24de5": [["count", "plural", { "other": ["기기 제어 사용 ", ["count"], "회 시도함"] }]],
   "44ffe89f0d8b4186": [["count", "plural", { "other": ["오케스트레이션 기능 ", ["count"], "회 확인함"] }]],
   "6bf6b4a1004d24fa": [["count", "plural", { "other": ["오케스트레이션 기능 확인 ", ["count"], "회 시도함"] }]],
+  "0406193b5e70cf95": [["count", "plural", { "other": ["제공자 사용량 한도 ", ["count"], "회 확인함"] }]],
+  "c3487e6d03465b4b": [["count", "plural", { "other": ["제공자 사용량 한도 확인 ", ["count"], "회 시도함"] }]],
   "53f35f1717b3e5fa": [["count", "plural", { "other": ["스레드 ", ["count"], "개를 읽음"] }]],
   "ad6fe1d968fa5d25": [["count", "plural", { "other": ["스레드 ", ["count"], "개 읽기 시도함"] }]],
   "5266106ddeaa19ff": [["count", "plural", { "other": ["스레드 ", ["count"], "회 읽음"] }]],
@@ -1327,6 +1329,7 @@
   "ecf70861f67aaf40": [
     ["status", "select", { "completed": "오케스트레이션 기능 가져오기 완료", "declined": "오케스트레이션 기능 가져오기 거부됨", "failed": "오케스트레이션 기능 가져오기 실패", "inProgress": "오케스트레이션 기능 가져오기 중", "other": "오케스트레이션 기능 가져오기 중", "stopped": "오케스트레이션 기능 가져오기 중지됨" }]
   ],
+  "6eaa3b88613b2f6f": [["status", "select", { "completed": "제공자 사용량 한도 읽기 완료", "declined": "제공자 사용량 한도 읽기 거부됨", "failed": "제공자 사용량 한도 읽기 실패", "inProgress": "제공자 사용량 한도 읽기 중", "other": "제공자 사용량 한도 읽기 중", "stopped": "제공자 사용량 한도 읽기 중지됨" }]],
   "7c5a779c141d3cb2": [["status", "select", { "completed": "하위 작업 위임 완료", "declined": "하위 작업 위임 거부됨", "failed": "하위 작업 위임 실패", "inProgress": "하위 작업 위임 중", "other": "하위 작업 위임 중", "stopped": "하위 작업 위임 중지됨" }]],
   "8d48efe1a1e555b7": [
     ["status", "select", { "completed": "위임된 작업 상태 가져오기 완료", "declined": "위임된 작업 상태 가져오기 거부됨", "failed": "위임된 작업 상태 가져오기 실패", "inProgress": "위임된 작업 상태 가져오기 중", "other": "위임된 작업 상태 가져오기 중", "stopped": "위임된 작업 상태 가져오기 중지됨" }]
@@ -1730,6 +1733,7 @@
   "05c2fd21900a554a": "이슈 연결 해제",
   "659c3e2a86becef7": "연결된 이슈 확인",
   "355f11d151598dc4": "오케스트레이션 기능 가져오기",
+  "71f6da9c95b33d2a": "제공자 사용량 한도 읽기",
   "11cedd35683a1ec6": "하위 작업 위임",
   "0c5899baa4bdea45": "위임된 작업 상태 가져오기",
   "0d9ec0d04adbe50c": "위임된 작업 취소",

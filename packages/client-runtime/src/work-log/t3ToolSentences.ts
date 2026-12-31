@@ -462,6 +462,23 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     },
   ],
   [
+    "Read\nReading\nRead\nprovider usage limits",
+    {
+      detail: ({ status }: { status: string }) =>
+        msg`${select(
+          { status },
+          {
+            inProgress: "Reading provider usage limits",
+            completed: "Read provider usage limits",
+            failed: "Failed to read provider usage limits",
+            declined: "Declined to read provider usage limits",
+            stopped: "Stopped reading provider usage limits",
+            other: "Reading provider usage limits",
+          },
+        )}`,
+    },
+  ],
+  [
     "Delegate\nDelegating\nDelegated\na child task",
     {
       detail: ({ status }: { status: string }) =>

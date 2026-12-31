@@ -396,6 +396,8 @@
   "527bcefa90d24de5": [["count", "plural", { "one": ["Försökte använda enhetsstyrning ", ["count"], " gång"], "other": ["Försökte använda enhetsstyrning ", ["count"], " gånger"] }]],
   "44ffe89f0d8b4186": [["count", "plural", { "one": ["Kontrollerade orkestreringsfunktioner ", ["count"], " gång"], "other": ["Kontrollerade orkestreringsfunktioner ", ["count"], " gånger"] }]],
   "6bf6b4a1004d24fa": [["count", "plural", { "one": ["Försökte kontrollera orkestreringsfunktioner ", ["count"], " gång"], "other": ["Försökte kontrollera orkestreringsfunktioner ", ["count"], " gånger"] }]],
+  "0406193b5e70cf95": [["count", "plural", { "one": ["Kontrollerade leverantörernas användningsgränser ", ["count"], " gång"], "other": ["Kontrollerade leverantörernas användningsgränser ", ["count"], " gånger"] }]],
+  "c3487e6d03465b4b": [["count", "plural", { "one": ["Försökte kontrollera leverantörernas användningsgränser ", ["count"], " gång"], "other": ["Försökte kontrollera leverantörernas användningsgränser ", ["count"], " gånger"] }]],
   "53f35f1717b3e5fa": [["count", "plural", { "one": ["Läste ", ["count"], " tråd"], "other": ["Läste ", ["count"], " trådar"] }]],
   "ad6fe1d968fa5d25": [["count", "plural", { "one": ["Försökte läsa ", ["count"], " tråd"], "other": ["Försökte läsa ", ["count"], " trådar"] }]],
   "5266106ddeaa19ff": [["count", "plural", { "one": ["Läste trådar ", ["count"], " gång"], "other": ["Läste trådar ", ["count"], " gånger"] }]],
@@ -1466,6 +1468,20 @@
       { "completed": "Hämtade orkestreringsfunktioner", "declined": "Avböjde att hämta orkestreringsfunktioner", "failed": "Kunde inte hämta orkestreringsfunktioner", "inProgress": "Hämtar orkestreringsfunktioner", "other": "Hämtar orkestreringsfunktioner", "stopped": "Slutade hämta orkestreringsfunktioner" }
     ]
   ],
+  "6eaa3b88613b2f6f": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Läste leverantörernas användningsgränser",
+        "declined": "Avböjde att läsa leverantörernas användningsgränser",
+        "failed": "Kunde inte läsa leverantörernas användningsgränser",
+        "inProgress": "Läser leverantörernas användningsgränser",
+        "other": "Läser leverantörernas användningsgränser",
+        "stopped": "Slutade läsa leverantörernas användningsgränser"
+      }
+    ]
+  ],
   "7c5a779c141d3cb2": [
     ["status", "select", { "completed": "Delegerade en underuppgift", "declined": "Avböjde att delegera en underuppgift", "failed": "Kunde inte delegera en underuppgift", "inProgress": "Delegerar en underuppgift", "other": "Delegerar en underuppgift", "stopped": "Slutade delegera en underuppgift" }]
   ],
@@ -2158,6 +2174,7 @@
   "05c2fd21900a554a": "Ta bort länk till ett ärende",
   "659c3e2a86becef7": "Kontrollera länkade ärenden",
   "355f11d151598dc4": "Hämta orkestreringsfunktioner",
+  "71f6da9c95b33d2a": "Läs leverantörernas användningsgränser",
   "11cedd35683a1ec6": "Delegera en underuppgift",
   "0c5899baa4bdea45": "Hämta status för delegerad uppgift",
   "0d9ec0d04adbe50c": "Avbryt en delegerad uppgift",

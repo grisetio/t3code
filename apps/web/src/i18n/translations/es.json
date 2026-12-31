@@ -396,6 +396,8 @@
   "527bcefa90d24de5": [["count", "plural", { "one": ["Intentó usar los controles del dispositivo ", ["count"], " vez"], "other": ["Intentó usar los controles del dispositivo ", ["count"], " veces"] }]],
   "44ffe89f0d8b4186": [["count", "plural", { "one": ["Consultó las capacidades de orquestación ", ["count"], " vez"], "other": ["Consultó las capacidades de orquestación ", ["count"], " veces"] }]],
   "6bf6b4a1004d24fa": [["count", "plural", { "one": ["Intentó consultar las capacidades de orquestación ", ["count"], " vez"], "other": ["Intentó consultar las capacidades de orquestación ", ["count"], " veces"] }]],
+  "0406193b5e70cf95": [["count", "plural", { "one": ["Consultó los límites de uso de los proveedores ", ["count"], " vez"], "other": ["Consultó los límites de uso de los proveedores ", ["count"], " veces"] }]],
+  "c3487e6d03465b4b": [["count", "plural", { "one": ["Intentó consultar los límites de uso de los proveedores ", ["count"], " vez"], "other": ["Intentó consultar los límites de uso de los proveedores ", ["count"], " veces"] }]],
   "53f35f1717b3e5fa": [["count", "plural", { "one": ["Leyó ", ["count"], " hilo"], "other": ["Leyó ", ["count"], " hilos"] }]],
   "ad6fe1d968fa5d25": [["count", "plural", { "one": ["Intentó leer ", ["count"], " hilo"], "other": ["Intentó leer ", ["count"], " hilos"] }]],
   "5266106ddeaa19ff": [["count", "plural", { "one": ["Leyó hilos ", ["count"], " vez"], "other": ["Leyó hilos ", ["count"], " veces"] }]],
@@ -1473,6 +1475,20 @@
       }
     ]
   ],
+  "6eaa3b88613b2f6f": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Leyó los límites de uso de los proveedores",
+        "declined": "Se rechazó leer los límites de uso de los proveedores",
+        "failed": "No se pudo leer los límites de uso de los proveedores",
+        "inProgress": "Leyendo los límites de uso de los proveedores",
+        "other": "Leyendo los límites de uso de los proveedores",
+        "stopped": "Se dejó de leer los límites de uso de los proveedores"
+      }
+    ]
+  ],
   "7c5a779c141d3cb2": [["status", "select", { "completed": "Delegó una tarea hija", "declined": "Se rechazó delegar una tarea hija", "failed": "No se pudo delegar una tarea hija", "inProgress": "Delegando una tarea hija", "other": "Delegando una tarea hija", "stopped": "Se dejó de delegar una tarea hija" }]],
   "8d48efe1a1e555b7": [
     [
@@ -2389,6 +2405,7 @@
   "05c2fd21900a554a": "Desvincular una issue",
   "659c3e2a86becef7": "Comprobar las issues vinculadas",
   "355f11d151598dc4": "Obtener las capacidades de orquestación",
+  "71f6da9c95b33d2a": "Leer los límites de uso de los proveedores",
   "11cedd35683a1ec6": "Delegar una tarea hija",
   "0c5899baa4bdea45": "Obtener el estado de la tarea delegada",
   "0d9ec0d04adbe50c": "Cancelar una tarea delegada",

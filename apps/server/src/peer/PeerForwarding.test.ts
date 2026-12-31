@@ -20,7 +20,8 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpThreadListItem } from "@t3tools/contracts/orchestratorMcp";
 import { Project } from "@t3tools/contracts/project";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { SourceControlCloneRepositoryInput } from "@t3tools/contracts/sourceControl";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { expect, it } from "@effect/vitest";
@@ -55,6 +56,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
@@ -76,6 +78,21 @@ const box = descriptorOf("environment-box", "Box", {
 const boxProject = ProjectId.make("project:box");
 const boxThread = ThreadId.make("thread:box-auto");
 const boxRun = RunId.make("run:box-auto");
+
+/** Runs on the box's own hardware, so its usage reads as unmetered. */
+const boxLocalModel: ServerProvider = {
+  instanceId: ProviderInstanceId.make("box-local"),
+  driver: ProviderDriverKind.make("claudeAgent"),
+  enabled: true,
+  installed: true,
+  version: "test",
+  status: "ready",
+  auth: { status: "authenticated", type: "customEndpoint", endpoint: "http://127.0.0.1:8080" },
+  checkedAt: "2026-06-17T00:00:00.000Z",
+  models: [],
+  slashCommands: [],
+  skills: [],
+};
 
 /** What B's thread service was asked to do. */
 interface Seen {
@@ -490,6 +507,7 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       McpHttpServer.layerThreadToolkit,
     ).pipe(
       Layer.provide(DocumentText.layer),
+      Layer.provide(ProviderRegistryMock.layer([boxLocalModel])),
       Layer.provide(wrapBoxThreads(seen, linkSession)),
       Layer.provide(wrapBoxLaunches(seen)),
       Layer.provide(wrapBoxProjects(seen)),
@@ -1085,6 +1103,35 @@ it.effect("runs any tool that takes a linked environment there", () =>
       expect(own.structuredContent).toMatchObject({
         threadId: "thread:laptop-full",
         runtimeMode: "full-access",
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("reads provider usage where the call names, for threads and read-only clients", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a } = yield* setupLinked("read-only");
+      const there = { environmentId: box.environmentId };
+      const boxUsage = {
+        environmentId: box.environmentId,
+        providers: [
+          {
+            providerInstanceId: boxLocalModel.instanceId,
+            metered: false,
+            status: "unmetered",
+            band: "unmetered",
+          },
+        ],
+      };
+      const fromThread = yield* a.call("thread:laptop-full", "t3_provider_usage", there);
+      expect(fromThread.structuredContent).toMatchObject(boxUsage);
+      const fromClient = yield* a.callAsClient("t3_provider_usage", { ...there, refresh: true });
+      expect(fromClient.structuredContent).toMatchObject(boxUsage);
+      const here = yield* a.callAsClient("t3_provider_usage", {});
+      expect(here.structuredContent).toMatchObject({
+        environmentId: laptop.environmentId,
+        providers: [],
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

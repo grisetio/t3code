@@ -396,6 +396,8 @@
   "527bcefa90d24de5": [["count", "plural", { "one": ["Tentative d’utiliser les commandes de l’appareil ", ["count"], " fois"], "other": ["Tentative d’utiliser les commandes de l’appareil ", ["count"], " fois"] }]],
   "44ffe89f0d8b4186": [["count", "plural", { "one": ["Capacités d’orchestration vérifiées ", ["count"], " fois"], "other": ["Capacités d’orchestration vérifiées ", ["count"], " fois"] }]],
   "6bf6b4a1004d24fa": [["count", "plural", { "one": ["Tentative de vérifier les capacités d’orchestration ", ["count"], " fois"], "other": ["Tentative de vérifier les capacités d’orchestration ", ["count"], " fois"] }]],
+  "0406193b5e70cf95": [["count", "plural", { "one": ["Limites d’utilisation des fournisseurs vérifiées ", ["count"], " fois"], "other": ["Limites d’utilisation des fournisseurs vérifiées ", ["count"], " fois"] }]],
+  "c3487e6d03465b4b": [["count", "plural", { "one": ["Tentative de vérifier les limites d’utilisation des fournisseurs ", ["count"], " fois"], "other": ["Tentative de vérifier les limites d’utilisation des fournisseurs ", ["count"], " fois"] }]],
   "53f35f1717b3e5fa": [["count", "plural", { "one": [["count"], " fil lu"], "other": [["count"], " fils lus"] }]],
   "ad6fe1d968fa5d25": [["count", "plural", { "one": ["Tentative de lecture de ", ["count"], " fil"], "other": ["Tentative de lecture de ", ["count"], " fils"] }]],
   "5266106ddeaa19ff": [["count", "plural", { "one": ["Fils lus ", ["count"], " fois"], "other": ["Fils lus ", ["count"], " fois"] }]],
@@ -1467,6 +1469,20 @@
       }
     ]
   ],
+  "6eaa3b88613b2f6f": [
+    [
+      "status",
+      "select",
+      {
+        "completed": "Limites d’utilisation des fournisseurs lues",
+        "declined": "Refus de lire les limites d’utilisation des fournisseurs",
+        "failed": "Impossible de lire les limites d’utilisation des fournisseurs",
+        "inProgress": "Lecture des limites d’utilisation des fournisseurs",
+        "other": "Lecture des limites d’utilisation des fournisseurs",
+        "stopped": "Arrêt de la lecture des limites d’utilisation des fournisseurs"
+      }
+    ]
+  ],
   "7c5a779c141d3cb2": [
     ["status", "select", { "completed": "Tâche enfant déléguée", "declined": "Refus de déléguer une tâche enfant", "failed": "Impossible de déléguer une tâche enfant", "inProgress": "Délégation d’une tâche enfant", "other": "Délégation d’une tâche enfant", "stopped": "Arrêt de la délégation d’une tâche enfant" }]
   ],
@@ -2415,6 +2431,7 @@
   "05c2fd21900a554a": "Dissocier un ticket",
   "659c3e2a86becef7": "Vérifier les tickets associés",
   "355f11d151598dc4": "Récupérer les capacités d’orchestration",
+  "71f6da9c95b33d2a": "Lire les limites d’utilisation des fournisseurs",
   "11cedd35683a1ec6": "Déléguer une tâche enfant",
   "0c5899baa4bdea45": "Récupérer le statut d’une tâche déléguée",
   "0d9ec0d04adbe50c": "Annuler une tâche déléguée",
