@@ -21,6 +21,8 @@ pub const WITHDRAWN: &str = "t3: T3 withdrew this request before the user answer
 /// sudo-rs with "PAM error: …".
 pub const SUDO_LINES_FOLLOW: &str =
     " sudo's own error lines below are expected; don't retry with a password.";
+pub const INVALID_ENCODING: &str = "t3: not sent for approval: the command or working directory isn't valid UTF-8 (or the working directory couldn't be read), so device approval can't show it faithfully. Use valid UTF-8 arguments and directory, or ask the user in the chat to run it in their terminal.";
+pub const BAD_SIGNATURE: &str = "t3: device approval failed signature verification. Ask the user in the chat before trying again.";
 
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -28,6 +30,16 @@ fn basename(path: &str) -> &str {
 
 fn not_sent(reason: &str) -> String {
     format!("{PREFIX}not sent for approval: {reason}")
+}
+
+/// A payload over the shared limit. A script file would pass it, but the
+/// approval would then show only the path.
+pub fn too_large(payload_bytes: usize) -> String {
+    let max_kib = crate::MAX_PAYLOAD_BYTES / 1024;
+    let payload_kib = payload_bytes.div_ceil(1024);
+    not_sent(&format!(
+        "this sudo command exceeds the {max_kib} KiB device-approval payload limit ({payload_kib} KiB encoded). Shorten it or split only the privileged steps into smaller `sudo` commands; don't move it into a script file, since the approval would only show the path. If it can't be shortened, ask the user in the chat to run it in their terminal."
+    ))
 }
 
 /// A check like `sudo -n true`, `-v` or `-l` that runs nothing.

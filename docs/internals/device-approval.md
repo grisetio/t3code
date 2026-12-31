@@ -37,7 +37,7 @@ version number.
 ## Signed payload (v1)
 
 The module emits one compact JSON object, UTF-8, no BOM, no trailing newline,
-at most **16384 bytes**. Keys appear in this order, with no others (`session`
+at most **65536 bytes**. Keys appear in this order, with no others (`session`
 only when present):
 
 | Field                   | Type                                     | Meaning                                                                                                                                                                 |
@@ -121,7 +121,7 @@ only when present):
   warning only adds caution, so this is safe without a version bump.
 
 Decoding (clients, `decodeElevationPayload` in contracts) checks, in order, and
-returns the first failure: `too_large` (over 16384 bytes), `invalid_json`
+returns the first failure: `too_large` (over 65536 bytes), `invalid_json`
 (invalid UTF-8, BOM, not a single JSON object), `unsupported_version`
 (`v` ≠ 1), `unknown_kind` (neither `sudo` nor `capability`), then `invalid`
 (missing or extra keys, keys out of the order above, wrong types, bad lengths,
@@ -339,10 +339,13 @@ less certain stays `PAM_IGNORE`, so an interactive sudo never fails early.
 
 ### Messages to the agent
 
-The module writes one line to fd 2 after a deny (`t3: the user denied this
-sudo…`), an expiry or a timeout (`t3: the user didn't approve in time…`), a
-cancel or a server that goes away mid-request (`t3: T3 withdrew this
-request…`), and for each decline (all in
+The module writes one line to fd 2 after `mine` for a deny
+(`t3: the user denied this sudo…`), an expiry or a timeout (`t3: the user
+didn't approve in time…`), a cancel, a server that goes away or breaks the
+protocol mid-request (`t3: T3 withdrew this request…`), a signature that
+doesn't verify, a payload that is `too_large` (with the limit and the encoded
+size, and a hint not to hide the command in a script file the approval would
+show only by path) or has an `invalid_encoding`, and each decline (all in
 `native/t3-elevation/src/decline.rs`). Lines start with `t3: `. sudo-rs drops
 PAM conversation messages without a terminal, and agents run sudo without one,
 so the module writes to the inherited stderr rather than through PAM. "T3
@@ -376,7 +379,7 @@ the lease. T3 relays the request exactly as it relays a sudo, and can neither
 approve nor mint.
 
 The payload follows the rules of [Signed payload (v1)](#signed-payload-v1)
-(16384 bytes, compact UTF-8, exact key order, no other keys, the same time
+(65536 bytes, compact UTF-8, exact key order, no other keys, the same time
 rule) with these keys:
 
 | Field                   | Type                                                   | Meaning                                                                                    |

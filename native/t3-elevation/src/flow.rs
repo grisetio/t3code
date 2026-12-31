@@ -548,7 +548,7 @@ fn exchange(
 
     let Some(request) = describe_request(invocation, environment, user, parsed, &prepared) else {
         send_result(&mut connection, "invalid_encoding");
-        return Exchange::Decided(Outcome::Fail.into());
+        return Exchange::Decided(fail_with(decline::INVALID_ENCODING));
     };
     let servers_own =
         own_sudo && (decline::is_probe(parsed) || is_helper(&request.described.command));
@@ -581,7 +581,7 @@ fn exchange(
     }
     if bytes.len() > MAX_PAYLOAD_BYTES {
         send_result(&mut connection, "too_large");
-        return Exchange::Decided(Outcome::Fail.into());
+        return Exchange::Decided(fail_with(decline::too_large(bytes.len())));
     }
     let request = format!(
         "{{\"type\":\"request\",\"payload\":\"{}\"}}",
@@ -590,7 +590,7 @@ fn exchange(
     let seconds_left = (payload.expires_at - sys::now()).max(0) as u64;
     let deadline = Instant::now() + Duration::from_secs(seconds_left);
     if !connection.write_line(&request, deadline) {
-        return Exchange::Decided(Outcome::Fail.into());
+        return Exchange::Decided(fail_with(decline::WITHDRAWN));
     }
     let message = match connection.read_line(deadline) {
         Ok(line) => parse_message(&line),
@@ -601,7 +601,7 @@ fn exchange(
         Err(_) => return Exchange::Decided(fail_with(decline::WITHDRAWN)),
     };
     let Some(message) = message else {
-        return Exchange::Decided(Outcome::Fail.into());
+        return Exchange::Decided(fail_with(decline::WITHDRAWN));
     };
     let text = |key: &str| message.get(key).and_then(Value::as_str);
     match (text("type"), text("decision")) {
@@ -660,13 +660,13 @@ fn exchange(
                 }
                 Err(_) => {
                     send_result(&mut connection, "bad_signature");
-                    Exchange::Decided(Outcome::Fail.into())
+                    Exchange::Decided(fail_with(decline::BAD_SIGNATURE))
                 }
             }
         }
         (Some("cancel"), _) => Exchange::Decided(fail_with(decline::WITHDRAWN)),
         // Unknown types and decisions: close without a result.
-        _ => Exchange::Decided(Outcome::Fail.into()),
+        _ => Exchange::Decided(fail_with(decline::WITHDRAWN)),
     }
 }
 
@@ -1334,22 +1334,63 @@ mod tests {
     }
 
     #[test]
-    fn unrepresentable_or_huge_requests_fail_with_a_result() {
+    fn unrepresentable_or_huge_requests_fail_with_a_result_and_a_notice() {
         let setup = setup();
         let mut invocation = setup.invocation(&["sudo", "id"]);
         invocation.argv.push(vec![0xff, 0xfe]);
-        let (outcome, exchange) = setup.run(Mode::Approve, &invocation);
-        assert_eq!(
-            (outcome, exchange.result.as_deref()),
-            (Outcome::Fail, Some("invalid_encoding"))
-        );
-
         let big = "x".repeat(MAX_PAYLOAD_BYTES);
-        let (outcome, exchange) =
-            setup.run(Mode::Approve, &setup.invocation(&["sudo", "echo", &big]));
+        for (invocation, result) in [
+            (invocation, "invalid_encoding"),
+            (setup.invocation(&["sudo", "echo", &big]), "too_large"),
+        ] {
+            let (decision, exchange) = setup.run_decision(Mode::Approve, &invocation);
+            assert_eq!(decision.outcome, Outcome::Fail, "{result}");
+            assert_eq!(exchange.result.as_deref(), Some(result));
+            assert_eq!(exchange.payload, None, "{result}");
+            let notice = decision.notice.unwrap();
+            assert!(
+                notice.starts_with(decline::PREFIX)
+                    && notice.ends_with(decline::SUDO_LINES_FOLLOW)
+                    && !notice.contains('\n'),
+                "{notice}"
+            );
+            if result == "too_large" {
+                assert!(
+                    notice.contains("64 KiB") && notice.contains("KiB encoded"),
+                    "{notice}"
+                );
+            }
+        }
+    }
+
+    /// A script inlined with `sh -c` appears twice in the payload, so one of
+    /// about 12 KiB went over the old 16 KiB limit.
+    #[test]
+    fn a_long_inline_script_is_sent_whole() {
+        let setup = setup();
+        let mut script = String::new();
+        for line in 0.. {
+            let next = format!("install -m 0644 /dev/null /etc/t3-test/{line}.conf\n");
+            if script.len() + next.len() > 12_680 {
+                break;
+            }
+            script.push_str(&next);
+        }
+        script.push_str(&"#".repeat(12_680 - script.len()));
+        let (outcome, exchange) = setup.run(
+            Mode::Approve,
+            &setup.invocation(&["sudo", "/bin/sh", "-c", &script]),
+        );
+        assert_eq!(outcome, Outcome::Approved);
+        assert_eq!(exchange.result.as_deref(), Some("approved"));
+        let payload = exchange.payload.unwrap();
         assert_eq!(
-            (outcome, exchange.result.as_deref()),
-            (Outcome::Fail, Some("too_large"))
+            payload["argv"],
+            serde_json::json!(["sudo", "/bin/sh", "-c", script])
+        );
+        assert_eq!(
+            payload["command"]["argv"],
+            serde_json::json!(["/bin/sh", "-c", script])
         );
     }
 
@@ -1358,6 +1399,9 @@ mod tests {
         let setup = setup();
         let (decision, _) = setup.run_decision(Mode::Deny, &setup.invocation(&["sudo", "id"]));
         assert_eq!(decision, fail_with(decline::DENIED));
+        let (decision, _) =
+            setup.run_decision(Mode::BadSignature, &setup.invocation(&["sudo", "id"]));
+        assert_eq!(decision, fail_with(decline::BAD_SIGNATURE));
         let mut setup = setup;
         setup.environment.window_override = Some(1);
         let (decision, _) = setup.run_decision(Mode::Expire, &setup.invocation(&["sudo", "id"]));
