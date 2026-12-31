@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Device approval copy (fork) builds sentences from parts and stays English until it is rewritten for translation. */
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   decodeElevationBase64Url,
   decodeElevationPayload,
@@ -14,15 +15,18 @@ import {
   type ElevationRequestSeries,
   type ElevationStatus,
   type ElevationWarning,
-  type EnvironmentId,
-  type ExecutionEnvironmentPlatformOs,
-  type OrchestrationV2ElevationRequestFailure,
-  type OrchestrationV2ProjectedTurnItem,
-  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts/elevation";
+import type { ExecutionEnvironmentPlatformOs } from "@t3tools/contracts/environment";
+import type {
+  OrchestrationV2ElevationRequestFailure,
+  OrchestrationV2ProjectedTurnItem,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import {
   type ProviderDriverKind,
-  type ServerProvider,
   defaultInstanceIdForDriver,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Result from "effect/Result";
 
 import { elevationCommandDisplay, type ElevationCommandDisplay } from "./elevationCommand.ts";

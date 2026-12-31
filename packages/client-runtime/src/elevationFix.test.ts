@@ -1,4 +1,4 @@
-import type { ElevationCheck, ElevationStatus } from "@t3tools/contracts";
+import type { ElevationCheck, ElevationStatus } from "@t3tools/contracts/elevation";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 

@@ -1,10 +1,6 @@
-import type {
-  DesktopBridge,
-  DesktopDeviceApprovalState,
-  ElevationKeyId,
-  ElevationSignedResponse,
-  EnvironmentId,
-} from "@t3tools/contracts";
+import type { DesktopBridge, DesktopDeviceApprovalState } from "@t3tools/contracts/ipc";
+import type { ElevationKeyId, ElevationSignedResponse } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { createMacApproverSource, deviceApprovalErrorMessage } from "./elevationApproverMac";

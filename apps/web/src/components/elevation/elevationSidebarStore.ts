@@ -1,5 +1,6 @@
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
-import type { ElevationRequestId, EnvironmentId } from "@t3tools/contracts";
+import type { ElevationRequestId } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { create } from "zustand";
 
 export interface ElevationSidebarTarget {

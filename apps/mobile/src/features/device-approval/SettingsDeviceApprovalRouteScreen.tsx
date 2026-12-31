@@ -33,13 +33,13 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   ELEVATION_SYNCED_PASSKEYS_SETTING,
-  resolveEnvironmentMachineKind,
   type ElevationApproverKind,
   type ElevationCheck,
   type ElevationDevice,
   type ElevationStatus,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Result from "effect/Result";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, View } from "react-native";

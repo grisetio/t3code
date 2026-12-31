@@ -1,10 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import {
-  ElevationRequestId,
-  EnvironmentId,
-  ThreadId,
-  type ElevationPendingRequest,
-} from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ElevationRequestId, type ElevationPendingRequest } from "@t3tools/contracts/elevation";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

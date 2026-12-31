@@ -1,12 +1,19 @@
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { McpSchema } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
+import * as ServerConfig from "../../../config.ts";
 import * as HtmlRender from "../../../htmlRender/HtmlRender.ts";
+import * as ThreadViewers from "../../../orchestration-v2/ThreadViewers.ts";
+import * as PreviewBrowser from "../../../preview/PreviewBrowser.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
@@ -30,6 +37,23 @@ const threadCaller = (subagent?: boolean): McpInvocationContext.McpThreadCaller 
   providerInstanceId: ProviderInstanceId.make("codex"),
   ...(subagent !== undefined ? { subagent } : {}),
 });
+
+const layerHtml = HtmlRender.layer.pipe(
+  Layer.provide(ThreadViewers.layer),
+  Layer.provide(McpProviderSessions.layer),
+  Layer.provide(
+    Layer.succeed(
+      PreviewBrowser.PreviewBrowser,
+      PreviewBrowser.PreviewBrowser.of({
+        executable: Effect.succeed("no-browser-is-opened"),
+        installed: Effect.succeedNone,
+      }),
+    ),
+  ),
+  Layer.provideMerge(liveThreadsLayer),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-html-handlers-" })),
+  Layer.provideMerge(NodeServices.layer),
+);
 
 describe("HtmlRenderToolkit subagent guard", () => {
   it.effect("hides html_render from delegated subagents while keeping html_preview visible", () =>
@@ -67,44 +91,41 @@ describe("HtmlRenderToolkit subagent guard", () => {
     "refuses direct html_render calls from delegated subagents and allows top-level threads",
     () =>
       Effect.gen(function* () {
-        let published = 0;
-        const htmlRenderLayer = Layer.mock(HtmlRender.HtmlRender)({
-          publish: () =>
-            Effect.sync(() => {
-              published += 1;
-              return { attachmentId: "att:1", title: "Chart", height: 320 };
-            }),
-        });
-        const baseLayer = Layer.mergeAll(liveThreadsLayer, htmlRenderLayer);
-        yield* Effect.gen(function* () {
-          const toolkit = yield* HtmlRenderToolkit.pipe(
-            Effect.provide(McpToolAccess.HandlersLayer.layer(HtmlHandlers.layerRender)),
+        const toolkit = yield* HtmlRenderToolkit.pipe(
+          Effect.provide(McpToolAccess.HandlersLayer.layer(HtmlHandlers.layerRender)),
+        );
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const published = fileSystem.exists(attachmentsDir).pipe(
+          Effect.andThen((exists) =>
+            exists ? fileSystem.readDirectory(attachmentsDir) : Effect.succeed([]),
+          ),
+          Effect.map((files) => files.length > 0),
+        );
+        const runRender = (scope: McpInvocationContext.McpInvocationScope) =>
+          toolkit.handle("html_render", { html: "<p>hi</p>", title: "Chart", height: 320 }).pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((results) => results.at(-1)!),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
           );
-          const runRender = (scope: McpInvocationContext.McpInvocationScope) =>
-            toolkit.handle("html_render", { html: "<p>hi</p>", title: "Chart", height: 320 }).pipe(
-              Stream.unwrap,
-              Stream.runCollect,
-              Effect.map((results) => results.at(-1)!),
-              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-            );
 
-          const childResult = yield* runRender(makeScope(threadCaller(true)));
-          expect(childResult).toMatchObject({
-            isFailure: true,
-            result: {
-              code: "invalid_request",
-              message: expect.stringContaining("not user-facing"),
-            },
-          });
-          assert.equal(published, 0);
+        const childResult = yield* runRender(makeScope(threadCaller(true)));
+        expect(childResult).toMatchObject({
+          isFailure: true,
+          result: {
+            code: "invalid_request",
+            message: expect.stringContaining("not user-facing"),
+          },
+        });
+        assert.isFalse(yield* published);
 
-          const topResult = yield* runRender(makeScope(threadCaller(false)));
-          expect(topResult).toMatchObject({
-            isFailure: false,
-            result: { htmlRender: { attachmentId: "att:1" } },
-          });
-          assert.equal(published, 1);
-        }).pipe(Effect.provide(baseLayer));
-      }),
+        const topResult = yield* runRender(makeScope(threadCaller(false)));
+        expect(topResult).toMatchObject({
+          isFailure: false,
+          result: { htmlRender: { title: "Chart", height: 320 } },
+        });
+        assert.isTrue(yield* published);
+      }).pipe(Effect.provide(layerHtml)),
   );
 });

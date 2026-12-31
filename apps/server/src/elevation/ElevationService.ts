@@ -11,16 +11,13 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { CommandId, type RunId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
-  CommandId,
-  type RunId,
   decodeElevationBase64Url,
   decodeElevationPayload,
   ELEVATION_HELPER_INSTALL_PATH,
   ElevationError,
   ElevationRequestId,
-  ProviderDriverKind,
-  TurnItemId,
   type ElevationCheck,
   type ElevationDevice,
   type ElevationEndedRequest,
@@ -44,12 +41,15 @@ import {
   type ElevationSetPolicyInput,
   type ElevationStatus,
   type ElevationUninstallInput,
-  type OrchestrationV2ElevationChanges,
-  type OrchestrationV2ElevationRequestFailure,
-  type OrchestrationV2ElevationResolvedBy,
-  type OrchestrationV2InternalCommand,
-  type OrchestrationV2ProviderRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import type {
+  OrchestrationV2ElevationChanges,
+  OrchestrationV2ElevationRequestFailure,
+  OrchestrationV2ElevationResolvedBy,
+  OrchestrationV2InternalCommand,
+  OrchestrationV2ProviderRef,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { DeviceApprovalInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ProviderProcesses } from "@t3tools/shared/ProviderProcesses";

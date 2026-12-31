@@ -1,5 +1,6 @@
 import { elevationKeyAlias } from "@t3tools/client-runtime/elevation";
-import type { ElevationEnrollmentDevice, EnvironmentId } from "@t3tools/contracts";
+import type { ElevationEnrollmentDevice } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import * as ExpoCrypto from "expo-crypto";

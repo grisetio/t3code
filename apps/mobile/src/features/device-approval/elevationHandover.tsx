@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { elevationCommandRowKey } from "@t3tools/client-runtime/elevation";
-import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import * as Atom from "effect/reactivity/Atom";
 import { useEffect, useState, type ReactNode } from "react";
 import { Animated as NativeAnimated, useAnimatedValue } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";

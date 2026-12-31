@@ -2,7 +2,7 @@
 // them through the app's own useAtomCommand; only the RPC behind each command is replaced.
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
 import * as Effect from "effect/Effect";
-import { Atom } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
 import { vi } from "vite-plus/test";
 
 import { elevation, type ElevationAtoms } from "../src/state/elevation";

@@ -1,5 +1,5 @@
 import { decodeElevationRequestPayload } from "@t3tools/client-runtime/elevation";
-import { ElevationRequestId } from "@t3tools/contracts";
+import { ElevationRequestId } from "@t3tools/contracts/elevation";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import { describe, expect, it } from "vite-plus/test";

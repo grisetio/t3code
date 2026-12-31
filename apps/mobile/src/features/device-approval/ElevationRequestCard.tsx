@@ -9,11 +9,9 @@ import {
   type ElevationRequestItem,
 } from "@t3tools/client-runtime/elevation";
 import { turnItemOutputText } from "@t3tools/client-runtime/work-log/item-detail";
-import {
-  escapeElevationDisplayText,
-  type EnvironmentId,
-  type OrchestrationV2ProjectedTurnItem,
-} from "@t3tools/contracts";
+import { escapeElevationDisplayText } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {

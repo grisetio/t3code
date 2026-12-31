@@ -1,5 +1,5 @@
 import { ELEVATION_CANT_APPROVE_HERE } from "@t3tools/client-runtime/elevation";
-import type { ElevationPayloadKind } from "@t3tools/contracts";
+import type { ElevationPayloadKind } from "@t3tools/contracts/elevation";
 import * as Schema from "effect/Schema";
 import { requireOptionalNativeModule } from "expo";
 import { Platform } from "react-native";

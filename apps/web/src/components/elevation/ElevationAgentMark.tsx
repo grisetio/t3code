@@ -1,7 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 import { elevationAgent } from "@t3tools/client-runtime/elevation";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentId, ProviderDriverKind, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 
 import {
   applyProviderInstanceSettings,

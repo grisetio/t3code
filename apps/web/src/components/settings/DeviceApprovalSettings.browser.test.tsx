@@ -1,5 +1,5 @@
 import { elevationPasswordWords } from "@t3tools/client-runtime/elevation";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

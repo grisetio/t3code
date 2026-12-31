@@ -1,4 +1,7 @@
-import { escapeElevationDisplayText, type ElevationSudoPayload } from "@t3tools/contracts";
+import {
+  escapeElevationDisplayText,
+  type ElevationSudoPayload,
+} from "@t3tools/contracts/elevation";
 
 // The command line an approval card shows, from the signed payload only: with `session.command`,
 // the signed command string and the other sudos it covers; otherwise the signed argv.

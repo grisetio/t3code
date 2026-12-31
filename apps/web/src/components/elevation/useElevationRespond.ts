@@ -3,7 +3,8 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { ElevationRespondInput, EnvironmentId } from "@t3tools/contracts";
+import type { ElevationRespondInput } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useState } from "react";
 
 import { useElevationAtoms } from "../../state/elevation";

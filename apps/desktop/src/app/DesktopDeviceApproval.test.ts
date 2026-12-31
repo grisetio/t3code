@@ -1,13 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   elevationKeyIdFromSpkiSha256,
   type ElevationCapabilityPayload,
   type ElevationPayload,
   type ElevationSudoPayload,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
 import * as Digest from "effect/crypto/Digest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

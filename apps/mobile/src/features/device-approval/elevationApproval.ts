@@ -4,7 +4,7 @@ import type {
   ElevationPayloadKind,
   ElevationRequestId,
   ElevationRespondInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import type { DeviceApprovalKeyRecord } from "./deviceApprovalKeys";

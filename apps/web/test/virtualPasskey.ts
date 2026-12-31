@@ -3,8 +3,8 @@ import {
   decodeElevationPayload,
   elevationSignedMessage,
   type ElevationSignedResponse,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Base64Url from "effect/encoding/Base64Url";
 import { commands } from "vite-plus/test/browser";
 

@@ -7,7 +7,8 @@ import {
   elevationRequestListedApart,
 } from "@t3tools/client-runtime/elevation";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
-import type { ElevationEndedRequest, EnvironmentId } from "@t3tools/contracts";
+import type { ElevationEndedRequest } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Result from "effect/Result";
 import { LaptopIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";

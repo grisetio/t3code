@@ -11,11 +11,15 @@ import {
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/client-runtime/state/thread-execution";
-import type { OrchestrationV2Subagent, ServerProvider } from "@t3tools/contracts";
+import {
+  orchestrationV2SubagentDisplayStatus,
+  type OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { resolveSelectableModel } from "@t3tools/shared/model";
-import { msg } from "gt-react-native";
+import { mSource, msg } from "gt-react-native";
 
-import { m, type MessageResolver } from "../../i18n/messages";
+import type { MessageResolver } from "../../i18n/messages";
 
 export type SubagentRowTone = "working" | "approval" | "completed" | "failed" | "stopped";
 
@@ -74,10 +78,17 @@ function rowStatusLabel(
 export function resolveSubagentRowPresentation(
   subagent: Pick<
     OrchestrationV2Subagent,
-    "title" | "prompt" | "status" | "progress" | "result" | "childThreadId" | "remoteChild"
+    | "title"
+    | "prompt"
+    | "status"
+    | "parked"
+    | "progress"
+    | "result"
+    | "childThreadId"
+    | "remoteChild"
   >,
   canOpenRemote = false,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
   /** Its thread, or one below it, waits on an approval: the same words as the thread's pill. */
   needsApproval = false,
 ): SubagentRowPresentation {
@@ -88,7 +99,7 @@ export function resolveSubagentRowPresentation(
     detail: subagentCardPreview(subagent),
     statusLabel: approval
       ? resolve(msg("Needs approval"))
-      : rowStatusLabel(subagent.status, resolve),
+      : rowStatusLabel(orchestrationV2SubagentDisplayStatus(subagent), resolve),
     tone: approval ? "approval" : rowTone(subagent.status),
     live,
     canOpenThread:
@@ -119,7 +130,7 @@ function railTone(members: ReadonlyArray<RuntimeSubagent>): WorkflowRailTone {
 
 export function workflowRail(
   group: SubagentWorkflowGroup,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ): ReadonlyArray<WorkflowRailItem> {
   const items = group.phases.map((phase) => ({
     key: String(phase.index),
@@ -168,7 +179,7 @@ function capitalize(value: string): string {
 export function workflowMemberMetadata(
   member: Pick<RuntimeSubagent, "model" | "effort" | "speed">,
   provider: Pick<ServerProvider, "driver" | "models"> | undefined,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ) {
   const model = member.model?.trim()
     ? resolveSubagentMetadata({ model: member.model, provider }, resolve).modelLabel

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import { NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 
 import { attribute, sudoProgram, type LiveRun } from "./attribution.ts";
 import type { ChainEntry } from "./protocol.ts";

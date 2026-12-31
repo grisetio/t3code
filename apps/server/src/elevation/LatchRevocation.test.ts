@@ -5,7 +5,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
-import { ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -30,6 +31,8 @@ const fakeLatchd = Effect.fn("test.fakeLatchd")(function* (
   const received = yield* Queue.unbounded<Record<string, unknown>>();
   const server = NodeNet.createServer((socket) => {
     let buffer = "";
+    // Ending a test interrupts requests still waiting on a reply, which resets their sockets.
+    socket.on("error", () => {});
     socket.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
       const end = buffer.indexOf("\n");

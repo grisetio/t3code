@@ -19,7 +19,7 @@ import {
   type ElevationPayload,
   type ElevationPayloadKind,
   type ElevationSignedResponse,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

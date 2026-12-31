@@ -1,6 +1,7 @@
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
-import type { ElevationEndedRequest, EnvironmentId, ElevationRequestId } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import type { ElevationEndedRequest, ElevationRequestId } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import * as Atom from "effect/reactivity/Atom";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 

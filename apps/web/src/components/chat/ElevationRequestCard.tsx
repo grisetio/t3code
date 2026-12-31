@@ -13,7 +13,8 @@ import {
 } from "@t3tools/client-runtime/elevation";
 import type { ElevationCommandDisplay } from "@t3tools/client-runtime/elevation-command";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { EnvironmentId, OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import * as Result from "effect/Result";
 import { CheckIcon, ClockIcon, MinusIcon, ShieldIcon, XIcon } from "lucide-react";
 import {

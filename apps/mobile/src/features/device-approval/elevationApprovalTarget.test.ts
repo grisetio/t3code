@@ -1,5 +1,6 @@
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
-import { ElevationRequestId, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { ElevationRequestId } from "@t3tools/contracts/elevation";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
 import { describe, expect, it } from "vite-plus/test";

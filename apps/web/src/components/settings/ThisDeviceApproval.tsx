@@ -22,8 +22,8 @@ import {
   type ElevationEnrollmentDevice,
   type ElevationSignedResponse,
   type ElevationStatus,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Result from "effect/Result";
 import { CheckIcon, GlobeIcon, LaptopIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";

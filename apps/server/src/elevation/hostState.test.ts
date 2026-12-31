@@ -9,7 +9,7 @@ import {
   decodeElevationPayload,
   type ElevationKeyId,
   type ElevationSignedResponse,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
 import capabilityVectorsJson from "../../../../packages/contracts/test-vectors/capability-approval.json" with { type: "json" };
 import vectorsJson from "../../../../packages/contracts/test-vectors/device-approval.json" with { type: "json" };
 import * as Effect from "effect/Effect";

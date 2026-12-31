@@ -1,3 +1,5 @@
+import { parseActiveThreadPath } from "../keyboard/hardwareKeyboardCommands";
+
 function dataFromNotificationResponse(response: unknown): Record<string, unknown> | null {
   if (typeof response !== "object" || response === null) {
     return null;
@@ -73,23 +75,10 @@ function normalizeThreadDeepLink(value: string): string | null {
   }
 }
 
-/**
- * The open thread in the form deep links and pushes use. React Navigation's path leaves RFC 3986
- * pchars such as `:` and `@` unencoded, so the segments are decoded and encoded again.
- */
+/** Encoded like the links in alerts; navigation paths leave characters such as `:` plain. */
 export function threadDeepLinkOnScreen(pathname: string): string | null {
-  const match = /^\/threads\/([^/]+)\/([^/]+)(?:\/|$)/.exec(pathname);
-  if (!match?.[1] || !match[2]) {
-    return null;
-  }
-  try {
-    return encodeThreadDeepLink({
-      environmentId: decodeURIComponent(match[1]),
-      threadId: decodeURIComponent(match[2]),
-    });
-  } catch {
-    return null;
-  }
+  const thread = parseActiveThreadPath(pathname);
+  return thread && encodeThreadDeepLink(thread);
 }
 
 export function extractAgentNotificationDeepLink(response: unknown): string | null {

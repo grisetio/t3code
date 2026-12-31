@@ -1,4 +1,4 @@
-import { elevationComparisonCode } from "@t3tools/contracts";
+import { elevationComparisonCode } from "@t3tools/contracts/elevation";
 import * as ExpoCrypto from "expo-crypto";
 import { useEffect, useState } from "react";
 

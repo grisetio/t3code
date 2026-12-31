@@ -2,13 +2,12 @@ import {
   decodeElevationBase64Url,
   decodeElevationPayload,
   elevationKeyIdFromSpkiSha256,
-  type DesktopDeviceApprovalState,
-  type DesktopTouchIdUnavailable,
   type ElevationPayload,
   type ElevationPayloadKind,
   type ElevationSignedResponse,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import type { DesktopDeviceApprovalState, DesktopTouchIdUnavailable } from "@t3tools/contracts/ipc";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";

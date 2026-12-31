@@ -17,9 +17,8 @@ import type {
   ElevationPendingRequest,
   ElevationRequestId,
   ElevationRequestSeries,
-  EnvironmentId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   CheckIcon,
   ChevronRightIcon,

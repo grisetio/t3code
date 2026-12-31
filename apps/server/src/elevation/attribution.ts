@@ -4,7 +4,7 @@
  * the same uid as every agent, and the phone's signature is what authorizes.
  */
 import type { ProviderProcess } from "@t3tools/shared/ProviderProcesses";
-import type { NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import type { NodeId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 
 import type { Hello } from "./protocol.ts";
 

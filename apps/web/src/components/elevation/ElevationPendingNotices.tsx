@@ -7,7 +7,7 @@ import {
 } from "@t3tools/client-runtime/elevation";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import * as Result from "effect/Result";
 import { useEffect, useRef } from "react";

@@ -1,4 +1,5 @@
-import { OrchestrationV2TurnItemJson, hasUnknownUnionTag } from "@t3tools/contracts";
+import { hasUnknownUnionTag } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2TurnItemJson } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -15,7 +16,7 @@ const decodeTurnItemJsonSync = Schema.decodeUnknownSync(OrchestrationV2TurnItemJ
 const isUnknownTurnItemJson = hasUnknownUnionTag(OrchestrationV2TurnItemJson.members, "type");
 const warnedUnknownTurnItemTypes = new Set<string>();
 
-const unknownTurnItem = (payload: string) => {
+const unknownTurnItem = (payload: string | undefined) => {
   const parsed = parseJson(payload);
   return Option.isSome(parsed) && isUnknownTurnItemJson(parsed.value)
     ? (parsed.value as Record<string, unknown>)
@@ -39,9 +40,9 @@ const asNotice = (raw: Record<string, unknown>) => {
 /**
  * Rows written by a newer server can carry item types this one lacks; one such row must not make
  * the whole thread unreadable. It reads as a notice that keeps the row's place, and the stored row
- * is left as is. Malformed rows of known types still fail.
+ * is left as is. Malformed rows of known types still fail, and so does a missing payload.
  */
-export const decodeTurnItemPayload = Effect.fnUntraced(function* (payload: string) {
+export const decodeTurnItemPayload = Effect.fnUntraced(function* (payload: string | undefined) {
   const raw = unknownTurnItem(payload);
   if (raw === undefined) return yield* decodeKnownTurnItemPayload(payload);
   const unknownType = String(raw.type);
@@ -56,7 +57,7 @@ export const decodeTurnItemPayload = Effect.fnUntraced(function* (payload: strin
 });
 
 /** `decodeTurnItemPayload` for synchronous loops: it throws instead of failing and does not log. */
-export const decodeTurnItemPayloadSync = (payload: string) => {
+export const decodeTurnItemPayloadSync = (payload: string | undefined) => {
   const raw = unknownTurnItem(payload);
   return raw === undefined
     ? decodeKnownTurnItemPayloadSync(payload)

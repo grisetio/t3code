@@ -32,13 +32,10 @@ import {
   uniqueElevationApproverLabel,
   elevationSudoApproval,
 } from "./elevation.ts";
-import {
-  ElevationError,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  type OrchestrationV2ProjectedTurnItem,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { ElevationError } from "@t3tools/contracts/elevation";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 
 const NEW_DEVICE_SPKI =
   "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUadYCDOJjqGxg8vXNQpAmQeMbvHB4Y6XDNdoMDXyXn0BEFInErC1p8_wgWhUhphKlOaDHtrEbnNg-p2DSnqBoQ";

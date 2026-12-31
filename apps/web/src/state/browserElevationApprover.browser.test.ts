@@ -1,8 +1,8 @@
 import {
   decodeElevationBase64Url,
   elevationWebauthnRegistrationRefusal,
-  EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 import { commands } from "vite-plus/test/browser";
 

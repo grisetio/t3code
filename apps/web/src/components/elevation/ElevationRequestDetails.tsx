@@ -1,7 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Device approval copy (fork) builds sentences from parts and stays English until it is rewritten for translation. */
 import { sha256 } from "@noble/hashes/sha2";
 import type { ElevationRequestFact, ElevationWarningView } from "@t3tools/client-runtime/elevation";
-import { elevationComparisonCode } from "@t3tools/contracts";
+import { elevationComparisonCode } from "@t3tools/contracts/elevation";
 import { TriangleAlertIcon } from "lucide-react";
 
 /** Module warnings, then Runs as and Directory where they differ from the default. */

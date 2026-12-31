@@ -7,15 +7,15 @@ import {
   elevationComparisonCode,
   ElevationKeyId,
   ElevationRequestId,
-  EnvironmentId,
   isElevationUnattestedDevice,
   type ElevationDevice,
   type ElevationStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { AtomRegistry } from "effect/reactivity";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -141,6 +141,13 @@ function pendingRequest(
   };
 }
 
+const chromeOnMac = () =>
+  vi
+    .spyOn(navigator, "userAgent", "get")
+    .mockReturnValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+    );
+
 describe("ThisDeviceApproval", () => {
   it("starts setup once when a card asked for it", async () => {
     const registry = setup();
@@ -157,6 +164,7 @@ describe("ThisDeviceApproval", () => {
   });
 
   it("sets this browser up when a phone confirms the same code", async () => {
+    using _browser = chromeOnMac();
     const registry = setup();
     await using _authenticator = await virtualAuthenticator(environmentId);
     const enrolled = deferredReply<ElevationStatus>();
@@ -189,6 +197,7 @@ describe("ThisDeviceApproval", () => {
   });
 
   it("turns approval on with the machine's password when nothing approves yet", async () => {
+    using _browser = chromeOnMac();
     const registry = setup();
     await using _authenticator = await virtualAuthenticator(environmentId);
     fake.replies.install.mockReturnValue(Effect.succeed({ type: "installed", status: off }));

@@ -1,11 +1,5 @@
-import {
-  ElevationKeyId,
-  ElevationRequestId,
-  EnvironmentId,
-  RunId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+import { ElevationKeyId, ElevationRequestId } from "@t3tools/contracts/elevation";
+import { EnvironmentId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { ElevationRequestItem } from "@t3tools/client-runtime/elevation";
 import * as DateTime from "effect/DateTime";
 import * as Base64Url from "effect/encoding/Base64Url";

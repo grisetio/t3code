@@ -7,7 +7,8 @@ import {
   type DeviceApprovalHandoffPurpose,
 } from "@t3tools/client-runtime/elevation-fix";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
-import type { ElevationCheck, ElevationStatus, EnvironmentId } from "@t3tools/contracts";
+import type { ElevationCheck, ElevationStatus } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";

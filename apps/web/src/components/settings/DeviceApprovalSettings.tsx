@@ -31,8 +31,8 @@ import {
   type ElevationCheck,
   type ElevationDevice,
   type ElevationStatus,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   CheckIcon,
   ChevronDownIcon,

@@ -3,8 +3,8 @@ import type {
   ElevationKeyId,
   ElevationSignedResponse,
   ElevationWebauthnEnrollment,
-  EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useSyncExternalStore } from "react";
 
 import { browserElevationApproverSource } from "./browserElevationApprover";

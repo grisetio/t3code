@@ -2,7 +2,7 @@
  * The NDJSON protocol between the PAM module and the server
  * (docs/internals/device-approval.md, "Socket protocol").
  */
-import { ElevationBase64Url, type ElevationSignedResponse } from "@t3tools/contracts";
+import { ElevationBase64Url, type ElevationSignedResponse } from "@t3tools/contracts/elevation";
 import * as Schema from "effect/Schema";
 
 const MAX_LINE_BYTES = 262144;

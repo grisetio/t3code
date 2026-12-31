@@ -3,8 +3,8 @@ import type {
   DesktopBridge,
   DesktopDeviceApprovalState,
   DesktopTouchIdUnavailable,
-  EnvironmentId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/ipc";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Base64Url from "effect/encoding/Base64Url";
 
 import { randomUUID } from "../lib/utils";

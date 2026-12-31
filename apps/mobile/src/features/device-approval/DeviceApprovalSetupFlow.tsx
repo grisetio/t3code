@@ -8,7 +8,8 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import type { PendingElevationRequest } from "@t3tools/client-runtime/state/elevation";
-import type { ElevationStatus, EnvironmentId } from "@t3tools/contracts";
+import type { ElevationStatus } from "@t3tools/contracts/elevation";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Result from "effect/Result";
 import * as Clipboard from "expo-clipboard";
 import { useEffect, useRef, useState, type ReactNode } from "react";
