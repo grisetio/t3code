@@ -479,22 +479,31 @@ describe("GitHubCredentials with latch", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("leases through latch when the login a rule picks is signed out too", () =>
+  it.effect.each([
+    {
+      name: "a host account",
+      hosts: { "github.com": { account: "work" } },
+    },
+    {
+      name: "an owner rule",
+      hosts: { "github.com": { owners: { acme: "work" } } },
+      repository: "acme/web",
+    },
+    {
+      name: "a repository rule",
+      hosts: { "github.com": { repositories: { "acme/web": "docs" } } },
+      repository: "acme/web",
+    },
+  ])("does not fall back to latch when $name is configured", (scenario) =>
     Effect.gen(function* () {
-      yield* withLatch(grant);
-      const { layer } = harness(
-        { "github.com": { account: "work", repositories: { "acme/web": "docs" } } },
-        [],
-        {},
-        "personal",
-        "signed-out",
-      );
-      const credential = yield* Effect.gen(function* () {
+      const latchd = yield* withLatch(grant);
+      const { layer } = harness(scenario.hosts, [], {}, "personal", "signed-out");
+      const error = yield* Effect.gen(function* () {
         const credentials = yield* GitHubCredentials.GitHubCredentials;
-        return yield* credentials.get("github.com", "acme/web");
+        return yield* Effect.flip(credentials.get("github.com", scenario.repository));
       }).pipe(Effect.provide(layer));
-      expect(credential.source).toBe("latch");
-      expect(credential.ruled).toBeUndefined();
+      expect(error._tag).toBe("GitHubNotSignedInError");
+      expect(latchd.requests).toEqual([]);
     }).pipe(Effect.scoped),
   );
 

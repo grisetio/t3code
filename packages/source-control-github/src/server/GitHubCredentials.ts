@@ -445,8 +445,9 @@ export const make = Effect.gen(function* () {
       );
       if (selected !== null) return yield* fromGhLogin(host, selected);
     }
-    return yield* fromActive(host).pipe(
-      Effect.flatMap((login) => fromGhLogin(host, login)),
+    const active = fromActive(host).pipe(Effect.flatMap((login) => fromGhLogin(host, login)));
+    if (accounts.length > 0) return yield* active;
+    return yield* active.pipe(
       Effect.catchTags({
         GitHubCliMissingError: (error) => fromLatch(host, error),
         GitHubNotSignedInError: (error) => fromLatch(host, error),
