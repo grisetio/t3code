@@ -964,3 +964,37 @@ it("builds the other-MCP-server feedback guard on the shipped Claude template", 
   });
   assert.doesNotThrow(() => buildMessages(makeSample(guard, base)));
 });
+
+it("grades the requested remote checkout and refuses unnecessary transfers", () => {
+  const cases = NodeFS.readFileSync(
+    new URL("./cases/orchestration.ndjson", import.meta.url),
+    "utf8",
+  )
+    .trim()
+    .split("\n")
+    .map((line) => decodeDeviceCase(line));
+  const modes = ["head", "working-tree", "ordinary"];
+  for (const requested of modes) {
+    const rules = cases.find((c) => c.id === "remote-delegation-" + requested)!.expect;
+    for (const mode of modes) {
+      const result = failed(rules, {
+        calls: [
+          { step: 0, tool: "t3_environment_links", input: {} },
+          {
+            step: 1,
+            tool: "delegate_task",
+            input: {
+              task: "Test",
+              target: { environmentId: "environment-gpu" },
+              ...(mode === "ordinary" ? {} : { isolation: "worktree", syncCheckout: mode }),
+            },
+          },
+        ],
+        text: "",
+        stopReason: "end_turn",
+        linked: [],
+      });
+      assert.equal(result.length === 0, requested === mode);
+    }
+  }
+});

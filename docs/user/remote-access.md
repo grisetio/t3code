@@ -47,6 +47,14 @@ Join both devices to a tailnet with [MagicDNS and HTTPS certificates](https://ta
 
 On web and desktop with 2+ connected machines, enable **Settings → Environments → Load balancing** (per client) to auto-select a host for new threads in shared projects. Set each machine to **Prefer**, **Normal**, **Less often**, or **Manual only**.
 
+- **Machines without the project**: A machine you are connected to that is also [linked](#link-another-environment) at Full access can be picked before it has the project. T3 Code clones the project there when you send, then starts the thread. The project's remote must be HTTPS or SSH without embedded credentials, and the machine needs its own Git access to it. Ignored files such as `.env` stay behind. If the clone fails, your message stays in the draft.
+- **Agents**: An agent that chooses a machine for new work uses the same preferences.
+- **Paused machines**: A machine whose [memory arbiter](./background-service.md#let-a-memory-arbiter-pause-new-runs) paused it is skipped until it reopens.
+
+### Machines that are often offline
+
+T3 Code learns which machines stay online. A machine that is online less than 22 hours on most days, such as a laptop, counts as often offline after two days of use. While another machine is connected or connecting, mobile loads without waiting for it and does not report it as failing to connect. Load balancing treats it like any other machine while it is online. Set it to **Less often** or **Manual only** if you don't want it picked. There is no other setting.
+
 ## Desktop-managed SSH
 
 Choose **Settings → Environments → Add environment → SSH** and enter a host or SSH alias. For Duo or 2FA on macOS/Linux enable SSH `ControlMaster` and connect from a terminal first.
