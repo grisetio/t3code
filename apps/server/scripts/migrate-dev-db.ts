@@ -225,6 +225,8 @@ const CLEARED_TABLES: ReadonlyArray<string> = [
   "auth_sessions",
   "auth_pairing_links",
   "peer_environment_links",
+  // Startup recovery removes these worktrees, and a copy names the live server's.
+  "delegated_ephemeral_checkouts",
 ];
 
 const PROVIDER_SESSIONS_TABLE = "orchestration_v2_projection_provider_sessions";
@@ -426,6 +428,10 @@ export const dropResumableFamilies = Effect.fn("dropResumableDevDbFamilies")(fun
   yield* ensureNotInUse(target);
   return yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    // An older checkout seeded copies with the live server's delegated worktrees, or without the table.
+    const checkouts = yield* sql`SELECT 1 FROM sqlite_master
+      WHERE type = 'table' AND name = 'delegated_ephemeral_checkouts'`;
+    if (checkouts.length > 0) yield* sql`DELETE FROM delegated_ephemeral_checkouts`;
     const resumable = yield* resumableThreadIds();
     if (resumable.length > 0) {
       yield* sql`CREATE TEMP TABLE resumable_families (thread_id TEXT PRIMARY KEY)`;
@@ -570,6 +576,10 @@ const pruneSnapshot = Effect.fn("pruneDevDbSnapshot")(function* (input: RunMigra
         WHERE EXISTS (
           SELECT 1 FROM json_each(scripts_json) AS script
           WHERE json_extract(script.value, '$.runOnSettle') IS NOT NULL)`;
+      // A copy taken while the host arbiter drained the live server has no arbiter to reopen it.
+      yield* sql`INSERT OR REPLACE INTO arbiter_admission_state
+        (id, generation, state, source, pending_reconcile, updated_at_unix_ms)
+        VALUES (1, 0, 'open', 'default', 0, 0)`;
       for (const table of CLEARED_TABLES) {
         yield* sql`DELETE FROM ${sql(table)}`;
       }

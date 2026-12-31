@@ -13,6 +13,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { forkMigrationManifest } from "./forkMigrations.ts";
 import { BUILD_MIGRATION_HEAD, migrationManifest, runMigrations } from "./Migrations.ts";
 import * as SqlitePersistence from "./Sqlite.ts";
 
@@ -178,36 +179,74 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("layerCliConfig",
     }).pipe(Effect.provide(layerT3Home)),
   );
 
-  it.effect("refuses a migration committed only in the WAL without checkpointing it", () =>
+  it.effect.each([
+    ["effect_sql_migrations", BUILD_MIGRATION_HEAD + 1],
+    ["t3_fork_migrations", forkMigrationManifest.length + 1],
+  ] as const)(
+    "refuses a row of %s committed only in the WAL without checkpointing it",
+    ([ledger, futureId]) =>
+      Effect.gen(function* () {
+        const { dbPath } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* migrateTo();
+        // Save a crash snapshot before closing the last connection checkpoints the WAL.
+        const { main, wal } = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA journal_mode = WAL`;
+          const main = yield* fs.readFile(dbPath);
+          yield* sql`INSERT INTO ${sql(ledger)} (migration_id, name)
+          VALUES (${futureId}, 'FutureInWal')`;
+          return { main, wal: yield* fs.readFile(`${dbPath}-wal`) };
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+        yield* fs.writeFile(dbPath, main);
+        yield* fs.writeFile(`${dbPath}-wal`, wal);
+
+        const recorded = makeRecordingSqliteClientLayer();
+        const failure = yield* Effect.void.pipe(
+          Effect.provide(SqlitePersistence.layerCliConfig.pipe(Layer.provide(recorded.layer))),
+          Effect.flip,
+        );
+        assert.include(failure.message, "FutureInWal");
+        expect(recorded.opened).toContainEqual(
+          expect.objectContaining({ filename: dbPath, readonly: true }),
+        );
+        expect(recorded.opened.some((config) => !config.readonly)).toBe(false);
+        assert.deepEqual(yield* fs.readFile(dbPath), main);
+        assert.deepEqual(yield* fs.readFile(`${dbPath}-wal`), wal);
+      }).pipe(Effect.provide(layerT3Home)),
+  );
+
+  it.effect("adds only the fork's schema to an upstream T3 home, once no server owns it", () =>
     Effect.gen(function* () {
       const { dbPath } = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      yield* migrateTo();
-      // Save a crash snapshot before closing the last connection checkpoints the WAL.
-      const { main, wal } = yield* Effect.gen(function* () {
+      // A partial target leaves the fork's steps out, as an upstream build does.
+      yield* migrateTo(BUILD_MIGRATION_HEAD);
+      const forkLedger = Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`PRAGMA journal_mode = WAL`;
-        const main = yield* fs.readFile(dbPath);
-        yield* sql`INSERT INTO effect_sql_migrations (migration_id, name)
-          VALUES (${BUILD_MIGRATION_HEAD + 1}, 'FutureInWal')`;
-        return { main, wal: yield* fs.readFile(`${dbPath}-wal`) };
+        const tables = yield* sql`
+          SELECT name FROM sqlite_schema WHERE name = 't3_fork_migrations'`;
+        if (tables.length === 0) return undefined;
+        const rows = yield* sql<{ readonly id: number; readonly name: string }>`
+          SELECT migration_id AS id, name FROM t3_fork_migrations ORDER BY migration_id`;
+        return rows.map(({ id, name }) => [id, name] as const);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
-      yield* fs.writeFile(dbPath, main);
-      yield* fs.writeFile(`${dbPath}-wal`, wal);
 
-      const recorded = makeRecordingSqliteClientLayer();
-      const failure = yield* Effect.void.pipe(
-        Effect.provide(SqlitePersistence.layerCliConfig.pipe(Layer.provide(recorded.layer))),
-        Effect.flip,
-      );
-      assert.include(failure.message, "FutureInWal");
-      expect(recorded.opened).toContainEqual(
-        expect.objectContaining({ filename: dbPath, readonly: true }),
-      );
-      expect(recorded.opened.some((config) => !config.readonly)).toBe(false);
-      assert.deepEqual(yield* fs.readFile(dbPath), main);
-      assert.deepEqual(yield* fs.readFile(`${dbPath}-wal`), wal);
-    }).pipe(Effect.provide(layerT3Home)),
+      yield* Effect.gen(function* () {
+        yield* ownT3Home();
+        const refused = yield* Effect.void.pipe(
+          Effect.provide(SqlitePersistence.layerCliConfig),
+          Effect.flip,
+        );
+        assert.instanceOf(refused, SqlitePersistence.ServerOwnsDatabaseError);
+      }).pipe(Effect.scoped);
+      assert.isUndefined(yield* forkLedger);
+
+      yield* Effect.void.pipe(Effect.provide(SqlitePersistence.layerCliConfig));
+      assert.isTrue(SqlitePersistence.lastSetup.migrated);
+      assert.deepStrictEqual(yield* forkLedger, forkMigrationManifest);
+      yield* Effect.void.pipe(Effect.provide(SqlitePersistence.layerCliConfig));
+      assert.isFalse(SqlitePersistence.lastSetup.migrated);
+    }).pipe(Effect.scoped, Effect.provide(layerT3Home)),
   );
 
   it.effect("opens a current T3 home while a running server owns it", () =>

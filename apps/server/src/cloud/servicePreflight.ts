@@ -11,7 +11,6 @@ import * as Schema from "effect/Schema";
 import packageJson from "../../package.json" with { type: "json" };
 import { recordedMigrations } from "../persistence/databaseMigrationHead.ts";
 import {
-  BUILD_MIGRATION_HEAD,
   checkMigrationHistory,
   LATEST_DEADLINE_BREAKING_MIGRATION_ID,
 } from "../persistence/Migrations.ts";
@@ -167,10 +166,15 @@ export function runServicePreflight(input: {
   if ("message" in recorded) {
     return { status: "blocked", version, reason: recorded.message, untilRestart: false };
   }
-  const { reason, latest = 0 } = checkMigrationHistory(recorded);
+  const {
+    reason,
+    latest = 0,
+    needsMigration = true,
+    forkPending = [],
+  } = checkMigrationHistory(recorded.upstream, undefined, recorded.fork);
   if (reason) return { status: "blocked", version, reason, untilRestart: true };
 
-  if (trial === undefined || latest >= BUILD_MIGRATION_HEAD) {
+  if (trial === undefined || !needsMigration) {
     return { status: "ready", version, launcherProtocol };
   }
   const { launcherVersion, lastUpdate, liveBytes } = trial;
@@ -210,7 +214,7 @@ export function runServicePreflight(input: {
     };
   }
   if (
-    latest < LATEST_DEADLINE_BREAKING_MIGRATION_ID &&
+    (latest < LATEST_DEADLINE_BREAKING_MIGRATION_ID || forkPending.some(({ long }) => long)) &&
     liveBytes !== undefined &&
     liveBytes > LARGE_DATABASE_BYTES &&
     liveBytes > trial.cacheBytes

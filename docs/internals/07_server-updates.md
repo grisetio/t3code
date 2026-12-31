@@ -24,3 +24,11 @@ without that deadline.
 Retire lost-process effects before admitting work. Continue from the durable outbox only after
 activation. Bound consecutive crash recoveries. Never auto-resume archived, settled, snoozed,
 user-stopped turns or those awaiting approval, a question response or a secret.
+
+## Fork migrations
+
+This fork's schema changes live in [their own ledger](../../apps/server/src/persistence/forkMigrations.ts),
+`t3_fork_migrations`. Never add one to upstream's `migrationEntries`: upstream will take the same
+id. Fork steps run after upstream's newest migration, so they may use its schema but upstream's
+steps must not depend on theirs. Startup, CLI commands and the service preflight share one check of
+both ledgers and refuse a history they cannot separate.

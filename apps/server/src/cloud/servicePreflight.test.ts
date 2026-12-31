@@ -15,6 +15,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { hostShellWord } from "../cli/invocation.ts";
 import { servicePreflightCommand, trialUnderLauncher } from "../cli/servicePreflight.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
+import { forkMigrationManifest } from "../persistence/forkMigrations.ts";
 import {
   BUILD_MIGRATION_HEAD,
   LATEST_DEADLINE_BREAKING_MIGRATION_ID,
@@ -301,6 +302,49 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
     }),
   );
 
+  it.effect.each([
+    ["a fork database from before its ledger", 135, 4, 0, "blocked"],
+    ["an upstream database, with the fork's index build to come", undefined, 0, 0, "blocked"],
+    ["a database with only the index build to come", undefined, 0, 2, "blocked"],
+    ["a database past the index build", undefined, 0, 3, "ready"],
+  ] as const)("a large trial of %s is %s", ([, upstreamHead, legacy, fork, status]) =>
+    Effect.gen(function* () {
+      const databasePath = yield* makeDatabase();
+      const db = new NodeSqlite.DatabaseSync(databasePath);
+      db.exec("CREATE TABLE t3_fork_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)");
+      const record = (table: string, rows: ReadonlyArray<readonly [number, string]>) => {
+        const insert = db.prepare(`INSERT INTO ${table} VALUES (?, ?)`);
+        for (const [id, name] of rows) insert.run(id, name);
+      };
+      record(
+        "effect_sql_migrations",
+        migrationManifest.filter(([id]) => id <= (upstreamHead ?? BUILD_MIGRATION_HEAD)),
+      );
+      record(
+        "effect_sql_migrations",
+        forkMigrationManifest.slice(0, legacy).map(([id, name]) => [135 + id, name] as const),
+      );
+      record("t3_fork_migrations", forkMigrationManifest.slice(0, fork));
+      const preflight = (trial?: { readonly liveBytes: number }) =>
+        runServicePreflight({
+          databasePath,
+          launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+          trial: trial && { ...noMemory, ...trial },
+        }).status;
+
+      expect(preflight()).toBe("ready");
+      expect(preflight({ liveBytes: 1 * GiB })).toBe("ready");
+      expect(preflight({ liveBytes: 64 * GiB })).toBe(status);
+      // Fork ids never enter the number other builds compare with their own head.
+      expect(databaseMigrationHead(databasePath)).toBe(BUILD_MIGRATION_HEAD);
+
+      record("t3_fork_migrations", [[99, "FutureForkMigration"]]);
+      expect(preflight()).toBe("blocked");
+      expect(databaseMigrationHead(databasePath)).toBe(BUILD_MIGRATION_HEAD);
+      db.close();
+    }),
+  );
+
   it.effect("blocks a database that a newer build migrated", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -313,6 +357,9 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
       db.exec("CREATE TABLE effect_sql_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)");
       const insert = db.prepare("INSERT INTO effect_sql_migrations VALUES (?, ?)");
       for (const [id, name] of migrationManifest) insert.run(id, name);
+      db.exec("CREATE TABLE t3_fork_migrations (migration_id INTEGER PRIMARY KEY, name TEXT)");
+      const insertFork = db.prepare("INSERT INTO t3_fork_migrations VALUES (?, ?)");
+      for (const [id, name] of forkMigrationManifest) insertFork.run(id, name);
       const preflight = (target = databasePath) =>
         runServicePreflight({ databasePath: target, launcherProtocol: SERVICE_LAUNCHER_PROTOCOL });
 

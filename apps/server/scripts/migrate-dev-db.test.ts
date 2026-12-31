@@ -21,6 +21,13 @@ const insertPeerLink = (sql: SqlClient.SqlClient) => sql`INSERT INTO peer_enviro
   VALUES ('environment-box', 'peer-link-box', 'Box', '["https://box.example"]', 'auto',
     '2026-08-01', '2027-08-01')`;
 
+const insertDelegatedCheckout = (sql: SqlClient.SqlClient) => sql`
+  INSERT INTO delegated_ephemeral_checkouts
+    (id, caller_session_id, launch_key, project_id, repo_root, worktree_path, mode, status,
+      created_at, updated_at)
+  VALUES ('checkout-1', 'session-1', 'launch-1', 'project-kept', '/tmp/kept', '/tmp/live-worktree',
+    'head', 'settled', '2026-08-01', '2026-08-01')`;
+
 const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(function* (
   baseDir: string,
   toMigrationInclusive?: number,
@@ -180,7 +187,12 @@ const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(functio
         VALUES ('delivery-1', 'task-1', 'key-1', 1900000000000, '{}', '{}', '[]')`;
       yield* sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
         VALUES ('session-1', 'user', '[]', 'pairing', '2026-08-01', '2027-08-01')`;
-      if (toMigrationInclusive === undefined) yield* insertPeerLink(sql);
+      if (toMigrationInclusive === undefined) {
+        yield* insertPeerLink(sql);
+        yield* insertDelegatedCheckout(sql);
+        yield* sql`UPDATE arbiter_admission_state
+          SET generation = 7, state = 'closed', source = 'arbiter', pending_reconcile = 1`;
+      }
     }),
   );
   return databasePath;
@@ -224,6 +236,7 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
             webhooks: number;
             transfers: number;
             links: number;
+            checkouts: number;
           }>`
             SELECT
               (SELECT COUNT(*) FROM auth_sessions) AS auth,
@@ -231,8 +244,11 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
               (SELECT COUNT(*) FROM scheduled_task_webhook_replay_keys) +
                 (SELECT COUNT(*) FROM scheduled_task_webhook_pending) AS webhooks,
               (SELECT COUNT(*) FROM orchestration_v2_projection_context_transfers) AS transfers,
-              (SELECT COUNT(*) FROM peer_environment_links) AS links`;
-          return { threads, events, sessions, pullRequest, project, leftovers };
+              (SELECT COUNT(*) FROM peer_environment_links) AS links,
+              (SELECT COUNT(*) FROM delegated_ephemeral_checkouts) AS checkouts`;
+          const arbiter = yield* sql`
+            SELECT generation, state, pending_reconcile FROM arbiter_admission_state`;
+          return { threads, events, sessions, pullRequest, project, leftovers, arbiter };
         }),
       );
       assert.deepStrictEqual(
@@ -278,7 +294,40 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layerDigest))("migrate-dev-d
         webhooks: 0,
         transfers: 0,
         links: 0,
+        checkouts: 0,
       });
+      assert.deepStrictEqual(kept.arbiter, [
+        { generation: 0, state: "open", pending_reconcile: 0 },
+      ]);
+    }),
+  );
+
+  // Recovery deletes the worktrees these rows name, which on a copy are the live server's.
+  it.effect("forgets live delegated worktrees in a copy an older checkout seeded", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "migrate-dev-db-seeded-" });
+      const databasePath = path.join(dir, "statev2.sqlite");
+      yield* withDatabase(databasePath, runMigrations());
+      yield* withDatabase(
+        databasePath,
+        Effect.gen(function* () {
+          yield* insertDelegatedCheckout(yield* SqlClient.SqlClient);
+        }),
+      );
+
+      const drop = dropResumableFamilies(databasePath, { sharedHome: path.join(dir, "shared") });
+      assert.equal(yield* drop, 0);
+      yield* withDatabase(
+        databasePath,
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          assert.deepStrictEqual(yield* sql`SELECT id FROM delegated_ephemeral_checkouts`, []);
+          yield* sql`DROP TABLE delegated_ephemeral_checkouts`;
+        }),
+      );
+      assert.equal(yield* drop, 0, "a copy from before the table");
     }),
   );
 
