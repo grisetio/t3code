@@ -2321,9 +2321,14 @@ it.effect.each(["completed", "stalled"] as const)(
     }),
 );
 
-it.effect.each(["completed", "interrupted"] as const)(
-  "ProviderSessionManagerV2 keeps a session while its baseline waits, then releases it (%s)",
-  (outcome) =>
+it.effect.each([
+  { waitsOn: "baseline", outcome: "completed" },
+  { waitsOn: "baseline", outcome: "interrupted" },
+  { waitsOn: "resume or handoff", outcome: "completed" },
+  { waitsOn: "resume or handoff", outcome: "interrupted" },
+] as const)(
+  "ProviderSessionManagerV2 keeps a session while its start waits on its $waitsOn, then releases it ($outcome)",
+  ({ waitsOn, outcome }) =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
       yield* Effect.gen(function* () {
@@ -2349,14 +2354,17 @@ it.effect.each(["completed", "interrupted"] as const)(
         });
         const baselineDone = yield* Deferred.make<void>();
         const baselineStarted = yield* Deferred.make<void>();
-        const waiting = yield* manager
-          .holdForTurnStart(
-            { providerSessionId, providerThreadId: providerThread.id, runOrdinal: 1 },
-            Deferred.succeed(baselineStarted, undefined).pipe(
-              Effect.andThen(Deferred.await(baselineDone)),
-            ),
-          )
-          .pipe(Effect.forkChild);
+        const turnStart = { providerThreadId: providerThread.id, runOrdinal: 1 };
+        const wait = Deferred.succeed(baselineStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(baselineDone)),
+        );
+        const waiting = yield* (
+          waitsOn === "baseline"
+            ? manager.holdForTurnStart({ providerSessionId, ...turnStart }, wait)
+            : manager
+                .open({ threadId, providerSessionId, modelSelection, runtimePolicy, turnStart })
+                .pipe(Effect.andThen(wait), Effect.scoped)
+        ).pipe(Effect.forkChild);
 
         yield* Deferred.await(baselineStarted);
         yield* TestClock.adjust("5 seconds");
@@ -2372,6 +2380,94 @@ it.effect.each(["completed", "interrupted"] as const)(
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
     }),
 );
+
+it.effect("ProviderSessionManagerV2 keeps an accepted turn busy after its start's hold ends", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-accepted-turn-outlives-start-hold");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: `native-${threadId}`,
+      });
+      const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+      const runtime = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const opened = yield* manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy,
+            turnStart: { providerThreadId: providerThread.id, runOrdinal: 1 },
+          });
+          yield* opened.startTurn({
+            appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+            threadId,
+            runId,
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+            rootNodeId: idAllocator.derive.rootNode({ runId }),
+            providerThread,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+              text: "turn",
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          });
+          return opened;
+        }),
+      );
+
+      yield* TestClock.adjust("5 seconds");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+
+      const subscription = yield* runtime.subscribeEvents!();
+      const terminal = yield* subscription.events.pipe(
+        Stream.filter((event) => event.type === "turn.terminal"),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      const adapterQueue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+      yield* Queue.offer(adapterQueue!, {
+        type: "turn.terminal",
+        driver: CODEX_DRIVER,
+        providerThreadId: providerThread.id,
+        providerTurnId: idAllocator.derive.providerTurn({
+          driver: CODEX_DRIVER,
+          nativeTurnId: "native-accepted-turn",
+        }),
+        runOrdinal: 1,
+        status: "completed",
+        failure: null,
+        threadDisposition: "reusable",
+      });
+      yield* Fiber.join(terminal);
+      yield* TestClock.adjust("2 seconds");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+  }),
+);
+
 it.effect("ProviderSessionManagerV2 interrupts event subscriptions on server shutdown", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -3345,6 +3441,10 @@ it.effect.each([
         assert.instanceOf(busy, ProviderSessionManager.ProviderSessionOpenError);
         assert.include(String(busy.cause), "busy in the previous working directory");
         assert.strictEqual(yield* manager.open(input), original);
+        // Its own earlier hold must not refuse a start that begins again in the moved checkout.
+        const turnStart = { providerThreadId: providerThread.id, runOrdinal: 1 };
+        assert.strictEqual(yield* manager.open({ ...input, turnStart }), original);
+        assert.notStrictEqual(yield* manager.open({ ...moved, turnStart }), original);
       }
       const replacement = yield* manager.open(moved);
       assert.equal(replacement !== original, reopen);

@@ -124,13 +124,24 @@ const PROVIDER_INTERRUPT_TIMEOUT_MS = 15 * 1000;
 const busyTurnPrefix = (providerThreadId: ProviderThreadId) => `${providerThreadId}#`;
 const busyTurnKey = (providerThreadId: ProviderThreadId, runOrdinal: number) =>
   `${busyTurnPrefix(providerThreadId)}${runOrdinal}`;
+/**
+ * One start's hold on the session until the provider accepts its turn. Its own object, so ending
+ * the hold never clears the accepted turn's key.
+ */
+interface TurnStartHold {
+  readonly turnKey: string;
+  readonly scope: Scope.Scope;
+}
+type BusyTurn = string | TurnStartHold;
+const turnKeyOf = (turn: BusyTurn) => (typeof turn === "string" ? turn : turn.turnKey);
 interface OwnBusyTurns {
   readonly providerThreadIds: ReadonlyArray<ProviderThreadId>;
   readonly throughRunOrdinal: number;
 }
-const isOwnBusyTurn = (turnKey: string, own: OwnBusyTurns) =>
+const isOwnBusyTurn = (turn: BusyTurn, own: OwnBusyTurns) =>
   own.providerThreadIds.some((id) => {
     const prefix = busyTurnPrefix(id);
+    const turnKey = turnKeyOf(turn);
     return (
       turnKey.startsWith(prefix) && Number(turnKey.slice(prefix.length)) <= own.throughRunOrdinal
     );
@@ -309,6 +320,14 @@ export interface ProviderSessionManagerV2Shape {
     readonly initialNativeThreadId?: string;
     readonly requireExistingSession?: boolean;
     readonly initialProviderItemIdentityVersion?: 2;
+    /**
+     * Holds the session busy for this run's turn until the scope closes, so it is not released
+     * as idle while the start resumes, hands off or waits for the provider to accept the turn.
+     */
+    readonly turnStart?: {
+      readonly providerThreadId: ProviderThreadId;
+      readonly runOrdinal: number;
+    };
   }) => Effect.Effect<
     ProviderAdapter.ProviderAdapterSessionRuntime,
     ProviderSessionManagerV2Error,
@@ -426,7 +445,7 @@ interface LiveSessionEntry {
   readonly openGeneration: number;
   readonly requestIdleRelease: Deferred.Deferred<void> | undefined;
   readonly superseded: Deferred.Deferred<void> | undefined;
-  readonly busyTurns: ReadonlySet<string>;
+  readonly busyTurns: ReadonlySet<BusyTurn>;
   readonly idleFiber: Fiber.Fiber<unknown, unknown> | null;
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
@@ -434,7 +453,10 @@ interface LiveSessionEntry {
   /** The machine's address each thread's connection was opened from, to notice that it is dead. */
   readonly internetAddressByThread: Map<ThreadId, string | undefined>;
   readonly backgroundTaskRuns: ReturnType<typeof makeBackgroundTaskRuns>;
-  /** Scopes of the starts and rollbacks using this session, which do not count as busy turns. */
+  /**
+   * Scopes of the starts and rollbacks using this session, which do not count as busy turns. A
+   * start holds the session through its `turnStart` instead.
+   */
   readonly openScopes: Set<Scope.Scope>;
 }
 
@@ -2054,7 +2076,7 @@ export const layerWithOptions = (
                 if (
                   keepRequested ||
                   (own !== undefined &&
-                    [...existing.busyTurns].some((turnKey) => !isOwnBusyTurn(turnKey, own)))
+                    [...existing.busyTurns].some((turn) => !isOwnBusyTurn(turn, own)))
                 ) {
                   if (own === undefined) return ["kept", current] as const;
                   // The caller settled its own turns; one whose end never arrives must not keep
@@ -2063,7 +2085,7 @@ export const layerWithOptions = (
                   kept.set(key, {
                     ...existing,
                     busyTurns: new Set(
-                      [...existing.busyTurns].filter((turnKey) => !isOwnBusyTurn(turnKey, own)),
+                      [...existing.busyTurns].filter((turn) => !isOwnBusyTurn(turn, own)),
                     ),
                   });
                   return ["kept", kept] as const;
@@ -2693,7 +2715,7 @@ export const layerWithOptions = (
       // gain a busy turn that never ends. Succeeds with whether the turn was marked.
       const markBusy = (
         providerSessionId: ProviderSessionId,
-        turnKey: string,
+        turn: BusyTurn,
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
       ) =>
         withActivityError(
@@ -2708,7 +2730,7 @@ export const layerWithOptions = (
               const updated = new Map(current);
               updated.set(key, {
                 ...entry,
-                busyTurns: new Set(entry.busyTurns).add(turnKey),
+                busyTurns: new Set(entry.busyTurns).add(turn),
                 idleFiber: null,
                 pinnedSinceMs: null,
               });
@@ -2720,10 +2742,10 @@ export const layerWithOptions = (
           }),
         );
 
-      const markIdle = (
+      const endBusyTurn = (
         providerSessionId: ProviderSessionId,
         providerThreadId: ProviderThreadId,
-        runOrdinal: number,
+        turn: BusyTurn,
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
       ) =>
         withActivityError(
@@ -2736,7 +2758,7 @@ export const layerWithOptions = (
                 return [false, current] as const;
               }
               const busyTurns = new Set(entry.busyTurns);
-              busyTurns.delete(busyTurnKey(providerThreadId, runOrdinal));
+              busyTurns.delete(turn);
               const updated = new Map(current);
               updated.set(key, {
                 ...entry,
@@ -2750,10 +2772,23 @@ export const layerWithOptions = (
           }),
         );
 
+      const markIdle = (
+        providerSessionId: ProviderSessionId,
+        providerThreadId: ProviderThreadId,
+        runOrdinal: number,
+        runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+      ) =>
+        endBusyTurn(
+          providerSessionId,
+          providerThreadId,
+          busyTurnKey(providerThreadId, runOrdinal),
+          runtime,
+        );
+
       const hasBusyTurn = (entry: LiveSessionEntry, providerThreadId: ProviderThreadId) => {
         const prefix = busyTurnPrefix(providerThreadId);
-        for (const turnKey of entry.busyTurns) {
-          if (turnKey.startsWith(prefix)) return true;
+        for (const turn of entry.busyTurns) {
+          if (turnKeyOf(turn).startsWith(prefix)) return true;
         }
         return false;
       };
@@ -4176,6 +4211,27 @@ export const layerWithOptions = (
                   Effect.sync(() => openScopes.add(openScope)),
                   () => Effect.sync(() => openScopes.delete(openScope)),
                 );
+              const { turnStart } = input;
+              // Replaces the idle timer a plain open leaves behind.
+              const holdUntilTurnStarts = (
+                runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
+              ) => {
+                if (turnStart === undefined) return touchActivity(input.providerSessionId);
+                const { providerThreadId, runOrdinal } = turnStart;
+                const hold = {
+                  turnKey: busyTurnKey(providerThreadId, runOrdinal),
+                  scope: openScope,
+                };
+                return Effect.acquireRelease(
+                  markBusy(input.providerSessionId, hold, runtime),
+                  (marked) =>
+                    marked
+                      ? endBusyTurn(input.providerSessionId, providerThreadId, hold, runtime).pipe(
+                          Effect.ignore,
+                        )
+                      : Effect.void,
+                );
+              };
               const cwd = input.runtimePolicy.cwd;
               if (cwd !== null) {
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
@@ -4198,6 +4254,19 @@ export const layerWithOptions = (
               }
               const key = sessionKey(input.providerSessionId);
               let existing = (yield* Ref.get(sessions)).get(key);
+              // A start that begins again must not be kept on a stale session by its earlier hold.
+              if (existing !== undefined && turnStart !== undefined) {
+                for (const turn of existing.busyTurns) {
+                  if (typeof turn === "string" || turn.scope !== openScope) continue;
+                  yield* endBusyTurn(
+                    input.providerSessionId,
+                    turnStart.providerThreadId,
+                    turn,
+                    existing.runtime,
+                  );
+                }
+                existing = (yield* Ref.get(sessions)).get(key);
+              }
               const instanceId = existing?.runtime.instanceId ?? input.modelSelection.instanceId;
               const refusal = yield* sensitiveAccounts.lockForThread(input.threadId).pipe(
                 Effect.map((lock) => SensitiveAccountPolicy.lockRefusal(lock, instanceId)),
@@ -4296,7 +4365,7 @@ export const layerWithOptions = (
                   threadId: input.threadId,
                   providerInstanceId: existing.runtime.instanceId,
                 });
-                yield* touchActivity(input.providerSessionId);
+                yield* holdUntilTurnStarts(existing.runtime);
                 const live = (yield* Ref.get(sessions)).get(key);
                 if (live?.runtime === existing.runtime) {
                   yield* holdOpen(live);
@@ -4505,7 +4574,7 @@ export const layerWithOptions = (
               if (adapter.retired !== undefined) {
                 yield* releaseWhenRetired(entry, adapter.retired, sessionClosed);
               }
-              yield* scheduleIdleRelease(input.providerSessionId);
+              yield* holdUntilTurnStarts(runtime);
               if (runtime.releaseOnNetworkChange)
                 entry.internetAddressByThread.set(input.threadId, yield* internetAddress);
               yield* holdOpen(entry);

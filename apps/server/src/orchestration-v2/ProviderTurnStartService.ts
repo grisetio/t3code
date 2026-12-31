@@ -1927,6 +1927,7 @@ export const layer: Layer.Layer<
             restartContinuationOfRunId: run.restartContinuationOfRunId,
           }),
           providerSessionId,
+          turnStart: { providerThreadId: providerThread.id, runOrdinal: run.ordinal },
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
           expectedDriver: providerThread.nativeThreadRef?.driver ?? providerThread.driver,
