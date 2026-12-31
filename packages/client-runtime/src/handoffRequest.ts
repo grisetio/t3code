@@ -7,6 +7,7 @@ import type {
   OrchestrationV2ThreadHandoff,
 } from "@t3tools/contracts/orchestrationV2";
 
+import { projectsWithRepository } from "@t3tools/shared/repositoryProjects";
 import type { LinkableMachine } from "./linkRequest.ts";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
@@ -93,6 +94,7 @@ export interface HandoffRequestSelection {
   readonly item: Pick<HandoffRequestItem, "id" | "environmentId" | "projectId">;
   readonly toLink: Pick<LinkableMachine, "environmentId" | "label"> | undefined;
   readonly access: AuthMcpClientAccess;
+  readonly scratch?: boolean | undefined;
 }
 
 export function handoffProjectSelection(input: {
@@ -100,12 +102,12 @@ export function handoffProjectSelection(input: {
   readonly chosen: ThreadHandoffOption | undefined;
   readonly request?: HandoffRequestSelection | undefined;
   readonly projects: ReadonlyArray<EnvironmentProject>;
-  readonly repositoryKey?: string | undefined;
+  readonly repositoryIdentity?: EnvironmentProject["repositoryIdentity"] | undefined;
   readonly picked?:
     | { readonly environmentId: EnvironmentId; readonly projectId: ProjectId }
     | undefined;
 }) {
-  const { chosen, request, picked, repositoryKey } = input;
+  const { chosen, request, picked, repositoryIdentity } = input;
   const target = request?.toLink ?? chosen;
   const targetId = target?.environmentId;
   const mode = chosen && handoffTargetMode(chosen);
@@ -122,7 +124,8 @@ export function handoffProjectSelection(input: {
   const suggested =
     !provision && request?.item.environmentId === targetId ? request?.item.projectId : undefined;
   const needsProject =
-    suggested === undefined && (request?.toLink !== undefined || mode === "project");
+    suggested === undefined &&
+    (request?.toLink !== undefined ? request.scratch !== true : mode === "project");
   const synced = needsProject
     ? input.projects.filter((project) => project.environmentId === targetId)
     : [];
@@ -131,8 +134,8 @@ export function handoffProjectSelection(input: {
     ? [...choices, ...synced.filter((project) => !choices.some(({ id }) => id === project.id))]
     : synced;
   const matches =
-    !provision && repositoryKey && !choices
-      ? synced.filter((project) => project.repositoryIdentity?.canonicalKey === repositoryKey)
+    !provision && repositoryIdentity && !choices
+      ? projectsWithRepository(synced, repositoryIdentity)
       : [];
   const project =
     candidates.find(

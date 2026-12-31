@@ -1,11 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
+import { handoffTargetMode } from "@t3tools/client-runtime/handoff-request";
 import { defaultHandoffTarget } from "@t3tools/client-runtime/state/peerLinks";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ThreadHandoffStartInput } from "@t3tools/contracts/rpc";
 import { Link } from "@tanstack/react-router";
 import { T, useGT, Var } from "gt-react";
 import { useState } from "react";
@@ -63,26 +65,15 @@ function ThreadHandoffDialog({
   const [picked, setPicked] = useState<EnvironmentId | null>(null);
   const options = targets.data?.options ?? [];
   const chosen = defaultHandoffTarget(options, picked);
-  const needsProject = chosen?.projectSelectionRequired === true;
-  const project = useHandoffProject(
-    threadRef,
-    chosen?.environmentId,
-    needsProject,
-    false,
-    chosen?.projectChoices,
-  );
+  const project = useHandoffProject(threadRef, chosen, false);
 
   // The move outlasts the dialog: the thread's own notice shows how it goes.
-  const move = (projectId?: ProjectId) => {
+  const move = (input: ThreadHandoffStartInput) => {
     if (chosen === undefined) return;
     onClose();
     void start({
       environmentId: threadRef.environmentId,
-      input: {
-        threadId: threadRef.threadId,
-        environmentId: chosen.environmentId,
-        ...(projectId === undefined ? {} : { projectId }),
-      },
+      input,
     }).then((result) => {
       if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
       const error = squashAtomCommandFailure(result);
@@ -153,7 +144,7 @@ function ThreadHandoffDialog({
                   <Radio
                     className="mt-0.5"
                     value={option.environmentId}
-                    disabled={option.reason !== null && !option.projectSelectionRequired}
+                    disabled={handoffTargetMode(option) === "disabled"}
                   />
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span className="flex min-w-0 items-center gap-1.5 font-medium">
@@ -165,7 +156,7 @@ function ThreadHandoffDialog({
                         <Var>{option.label}</Var>
                       </span>
                     </span>
-                    {option.reason === null ? null : (
+                    {option.reason === null || option.canProvisionProject ? null : (
                       <span className="text-muted-foreground text-xs">{option.reason}</span>
                     )}
                   </span>
@@ -173,27 +164,34 @@ function ThreadHandoffDialog({
               ))}
             </RadioGroup>
           )}
+          {project.details}
           {project.picker}
+          {project.action.chooseFolder ? (
+            <div>
+              <Button
+                variant="ghost-muted"
+                size="sm"
+                disabled={project.disabled}
+                onClick={() => project.clone?.(move)}
+              >
+                <T>Choose folder…</T>
+              </Button>
+            </div>
+          ) : null}
         </DialogPanel>
         <DialogFooter>
           <Button variant="outline" size="sm" onClick={onClose}>
             <T>Cancel</T>
           </Button>
           <Button
-            size="sm"
+            size="sm-multiline"
             onClick={() => {
-              if (project.clone) project.clone(move);
-              else move(project.projectId);
+              if (project.action.kind === "folder") project.clone?.(move);
+              else if (project.action.kind === "move") move(project.action.input);
             }}
-            disabled={
-              chosen === undefined || (needsProject && !project.projectId && !project.clone)
-            }
+            disabled={project.disabled}
           >
-            {project.clone
-              ? gt`Add project and move`
-              : chosen === undefined
-                ? gt`Move thread`
-                : gt`Move to ${{ machine: chosen.label }}`}
+            {project.action.label}
           </Button>
         </DialogFooter>
       </DialogPopup>

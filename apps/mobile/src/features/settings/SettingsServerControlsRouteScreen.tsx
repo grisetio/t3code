@@ -583,7 +583,10 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                 {projectSelected ? null : (
                   <SettingsSection
                     title={gt`New projects`}
-                    footer={managed("addProjectBaseDirectory")}
+                    footer={managedSubtitle(
+                      "addProjectBaseDirectory",
+                      gt`This folder is the default for new projects and for repositories cloned when you move a thread here. Leave it blank to use your home folder.`,
+                    )}
                   >
                     <TextSettingRow
                       icon="folder"

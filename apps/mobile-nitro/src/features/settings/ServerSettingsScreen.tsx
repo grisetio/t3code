@@ -889,7 +889,14 @@ export function ServerSettingsScreen() {
             {projectSelected ? null : (
               <GroupedSection
                 title={m(msg("New projects"))}
-                {...footerOf(managed("addProjectBaseDirectory"))}
+                {...footerOf(
+                  managed("addProjectBaseDirectory") ??
+                    m(
+                      msg(
+                        "This folder is the default for new projects and for repositories cloned when you move a thread here. Leave it blank to use your home folder.",
+                      ),
+                    ),
+                )}
               >
                 {textRow("addProjectBaseDirectory", "folder")}
               </GroupedSection>

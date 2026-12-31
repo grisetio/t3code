@@ -1,22 +1,26 @@
+import {
+  handoffProjectSelection,
+  type HandoffRequestSelection,
+} from "@t3tools/client-runtime/handoff-request";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type { ThreadHandoffProjectChoice } from "@t3tools/contracts/rpc";
-import { projectsWithRepository } from "@t3tools/shared/repositoryProjects";
+import type { ThreadHandoffOption, ThreadHandoffStartInput } from "@t3tools/contracts/rpc";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { useAddProjectTargets } from "~/hooks/useAddProjectTargets";
 import { useLogicalProjectEnvironments } from "~/hooks/useLogicalProjectEnvironments";
 import { useProject, useProjects, useThreadWorkspace } from "~/state/entities";
+import { useHandoffAction } from "~/state/threadHandoff";
 import { openAddProjectToMachine } from "../AddProjectToMachineDialog";
+import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 
 export function useHandoffProject(
   threadRef: ScopedThreadRef,
-  targetId: EnvironmentId | undefined,
-  needsProject: boolean,
+  chosen: ThreadHandoffOption | undefined,
   disabled: boolean,
-  projectChoices?: ReadonlyArray<ThreadHandoffProjectChoice>,
+  request?: HandoffRequestSelection,
 ) {
   const gt = useGT();
   const workspace = useThreadWorkspace(threadRef);
@@ -24,62 +28,77 @@ export function useHandoffProject(
     workspace ? { environmentId: threadRef.environmentId, projectId: workspace.projectId } : null,
   );
   const projects = useProjects();
-  const cloneTargets = useAddProjectTargets(source, useLogicalProjectEnvironments(source, false));
   const [picked, setPicked] = useState<{ environmentId: EnvironmentId; projectId: ProjectId }>();
-  const synced = needsProject
-    ? projects.filter((project) => project.environmentId === targetId)
-    : [];
-  const candidates =
-    needsProject && projectChoices
-      ? [
-          ...projectChoices,
-          ...synced.filter((project) => !projectChoices.some(({ id }) => id === project.id)),
-        ]
-      : synced;
-  const identity = source?.repositoryIdentity;
-  const matches = identity && !projectChoices ? projectsWithRepository(synced, identity) : [];
-  const project =
-    candidates.find(
-      (candidate) => picked?.environmentId === targetId && picked?.projectId === candidate.id,
-    ) ?? (matches.length === 1 ? matches[0] : undefined);
-
+  const selection = handoffProjectSelection({
+    threadRef,
+    chosen,
+    request,
+    projects,
+    picked,
+    repositoryIdentity: source?.repositoryIdentity,
+  });
+  const { candidates, project, needsProject, start } = selection;
+  const targetId = start?.environmentId;
+  const cloneTargets = useAddProjectTargets(source, useLogicalProjectEnvironments(source, false));
   const clone =
     needsProject &&
     project === undefined &&
     source !== null &&
     cloneTargets.some((target) => target.environmentId === targetId) &&
-    targetId !== undefined
-      ? (onReady: (projectId: ProjectId) => void) =>
+    start !== undefined
+      ? (onReady: (input: ThreadHandoffStartInput) => void) =>
           openAddProjectToMachine({
             projectRef: { projectId: source.id, environmentId: source.environmentId },
-            targetEnvironmentId: targetId,
-            onReady: (target) => onReady(target.projectId),
+            targetEnvironmentId: start.environmentId,
+            onReady: (target) => onReady({ ...start, projectId: target.projectId }),
           })
       : undefined;
 
+  const { action, permitted, retryPreview } = useHandoffAction(selection, clone !== undefined);
+  const showPicker = action.showPicker && candidates.length > 0;
   return {
-    projectId: project?.id,
+    action,
+    disabled: disabled || !permitted || action.kind === "disabled",
     clone,
-    picker:
-      needsProject && candidates.length > 0 ? (
-        <Select
-          value={project?.id ?? null}
-          disabled={disabled}
-          onValueChange={(projectId) => {
-            if (projectId && targetId) setPicked({ environmentId: targetId, projectId });
-          }}
+    details: action.error ? (
+      <>
+        <p role="alert" className="text-xs text-destructive wrap-anywhere">
+          {action.error}
+        </p>
+        <Button
+          type="button"
+          variant="ghost-muted"
+          size="xs"
+          disabled={disabled || !permitted}
+          onClick={retryPreview}
         >
-          <SelectTrigger size="sm" aria-label={gt`Choose a project`}>
-            <SelectValue>{project?.title ?? gt`Choose a project`}</SelectValue>
-          </SelectTrigger>
-          <SelectPopup alignItemWithTrigger={false}>
-            {candidates.map((candidate) => (
-              <SelectItem key={candidate.id} value={candidate.id}>
-                {candidate.title} · {candidate.workspaceRoot}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-      ) : null,
+          {gt`Try again`}
+        </Button>
+      </>
+    ) : action.note ? (
+      <p aria-live="polite" className="text-sm text-muted-foreground wrap-anywhere">
+        {action.note}
+      </p>
+    ) : null,
+    picker: showPicker ? (
+      <Select
+        value={project?.id ?? null}
+        disabled={disabled || !permitted}
+        onValueChange={(projectId) => {
+          if (projectId && targetId) setPicked({ environmentId: targetId, projectId });
+        }}
+      >
+        <SelectTrigger size="sm" aria-label={gt`Choose a project`}>
+          <SelectValue>{project?.title ?? gt`Choose a project`}</SelectValue>
+        </SelectTrigger>
+        <SelectPopup alignItemWithTrigger={false}>
+          {candidates.map((candidate) => (
+            <SelectItem key={candidate.id} value={candidate.id}>
+              {candidate.title} · {candidate.workspaceRoot}
+            </SelectItem>
+          ))}
+        </SelectPopup>
+      </Select>
+    ) : null,
   };
 }
