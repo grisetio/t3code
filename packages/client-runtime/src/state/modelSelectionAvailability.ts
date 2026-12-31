@@ -1,6 +1,6 @@
 import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
+import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
@@ -47,7 +47,7 @@ export function isProviderEnabledForProject(
   projectId: ProjectId | null,
 ): boolean {
   return config?.settings
-    ? resolveProjectProviderInstanceEnabled(config.settings, projectId, provider.instanceId)
+    ? resolveReportedProviderEnabled(config.settings, projectId, provider)
     : provider.enabled;
 }
 

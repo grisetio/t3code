@@ -1,4 +1,12 @@
 import {
+  canPickProvider,
+  classifyModelSelectionAvailability,
+  findSelectedModel,
+  isModelSelectionUnavailable,
+  isProjectDisabledOverride,
+  isProviderEnabledForProject,
+} from "@t3tools/client-runtime/state/modelSelectionAvailability";
+import {
   createProviderInstanceBadgeResolver,
   type ProviderInstanceBadge,
   resolveProviderInstanceDisplayName,
@@ -6,13 +14,11 @@ import {
 import { msg, type M, mSource } from "gt-react-native";
 
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
-import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import type { ModelCapabilities } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerConfig as T3ServerConfig } from "@t3tools/contracts/server";
-import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
 import { normalizeSelectionOptions } from "@t3tools/shared/model";
 import { withStoredModelOptions } from "@t3tools/client-runtime/model-option-memory";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
@@ -76,66 +82,7 @@ function providerDisplayLabel(provider: {
   return provider.instanceId;
 }
 
-function isProviderEnabledForProject(
-  config: T3ServerConfig | null | undefined,
-  provider: T3ServerConfig["providers"][number] | undefined,
-  projectId: ProjectId | null,
-): boolean {
-  if (!provider) {
-    return false;
-  }
-  return config?.settings
-    ? resolveReportedProviderEnabled(config.settings, projectId, provider)
-    : provider.enabled;
-}
-
-function isProjectDisabledOverride(
-  config: T3ServerConfig | null | undefined,
-  instanceId: ModelSelection["instanceId"],
-  projectId: ProjectId | null,
-): boolean {
-  if (!projectId || !config?.settings) {
-    return false;
-  }
-  return (
-    config.settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]
-      ?.enabled === false
-  );
-}
-
-function isDisabledForProject(
-  config: T3ServerConfig | null | undefined,
-  provider: T3ServerConfig["providers"][number] | undefined,
-  instanceId: ModelSelection["instanceId"],
-  projectId: ProjectId | null,
-): boolean {
-  if (isProjectDisabledOverride(config, instanceId, projectId)) {
-    return true;
-  }
-  return provider !== undefined && !isProviderEnabledForProject(config, provider, projectId);
-}
-
-function selectionDriver(
-  config: T3ServerConfig | null | undefined,
-  instanceId: ModelSelection["instanceId"],
-): string | undefined {
-  return (
-    config?.providers.find((candidate) => candidate.instanceId === instanceId)?.driver ??
-    config?.settings?.providerInstances[instanceId]?.driver
-  );
-}
-
-/** Whether the environment's managed policy leaves this driver out; the server refuses its turns. */
-function isDriverDisallowed(config: T3ServerConfig | null | undefined, driver: string | undefined) {
-  // Most environments have no policy, and the driver kind check runs a schema per provider.
-  const policy = config?.managedPolicy;
-  return (
-    policy !== undefined &&
-    driver !== undefined &&
-    isProviderDriverKind(driver) &&
-    !isManagedDriverAllowed(policy, driver)
-  );
-}
+export { findSelectedModel, isModelSelectionUnavailable };
 
 const configsForCwd = new WeakMap<T3ServerConfig, Map<string | null, T3ServerConfig>>();
 
@@ -162,83 +109,58 @@ export function serverConfigForCwd<C extends T3ServerConfig | null | undefined>(
   return resolved as C;
 }
 
-/** A saved selection can name a model by an alias, such as Antigravity's default. */
-export function findSelectedModel(
-  provider: T3ServerConfig["providers"][number] | undefined,
-  model: string,
-) {
-  return (
-    provider?.models.find((candidate) => candidate.slug === model) ??
-    provider?.models.find((candidate) => candidate.aliases?.includes(model))
-  );
-}
-
-/** Require explicit projectId or null so omissions cannot bypass project provider disablement. */
-export function isModelSelectionUnavailable(
-  config: T3ServerConfig | null | undefined,
-  selection: ModelSelection | null | undefined,
-  projectId: ProjectId | null,
-): boolean {
-  if (!config || !selection) {
-    return false;
-  }
-  const provider = config.providers.find(
-    (candidate) => candidate.instanceId === selection.instanceId,
-  );
-  if (isDisabledForProject(config, provider, selection.instanceId, projectId)) {
-    return true;
-  }
-  const driver =
-    provider?.driver ?? config.settings?.providerInstances[selection.instanceId]?.driver;
-  if (isDriverDisallowed(config, driver)) {
-    return true;
-  }
-  return (
-    driver === "antigravity" &&
-    (!provider ||
-      !provider.installed ||
-      provider.auth.status === "unauthenticated" ||
-      provider.availability === "unavailable" ||
-      !findSelectedModel(provider, selection.model))
-  );
-}
-
 export function describeUnavailableModelSelection(
   config: T3ServerConfig | null | undefined,
   selection: ModelSelection,
   projectId: ProjectId | null,
   m: M = mSource,
 ): { readonly title: string; readonly detail: string } {
-  const provider = config?.providers.find(
-    (candidate) => candidate.instanceId === selection.instanceId,
-  );
-  const driver = selectionDriver(config, selection.instanceId);
-  if (isDriverDisallowed(config, driver)) {
-    const label = providerDisplayLabel({
-      driver: driver ?? selection.instanceId,
-      displayName:
-        provider?.displayName ??
-        config?.settings?.providerInstances[selection.instanceId]?.displayName,
-      instanceId: selection.instanceId,
-    });
-    return {
-      title: m(msg("Provider not allowed")),
-      detail: m(
-        msg`${{ message: disallowedProviderText(m, config?.managedPolicy?.organization, label) }} Choose another model.`,
-      ),
-    };
-  }
-  return isDisabledForProject(config, provider, selection.instanceId, projectId)
-    ? {
-        title: m(msg("Model turned off for this project")),
-        detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
-      }
-    : {
-        title: m(msg`${{ provider: "Antigravity" }} model unavailable`),
+  const unavailable = classifyModelSelectionAvailability(config, selection, projectId);
+  switch (unavailable?.reason) {
+    case "disallowed_by_policy": {
+      const label = providerDisplayLabel({
+        driver: unavailable.driver,
+        displayName: unavailable.displayName,
+        instanceId: selection.instanceId,
+      });
+      return {
+        title: m(msg("Provider not allowed")),
         detail: m(
-          msg`Set up ${{ provider: "Antigravity" }} on web or desktop, or choose another model.`,
+          msg`${{ message: disallowedProviderText(m, config?.managedPolicy?.organization, label) }} Choose another model.`,
         ),
       };
+    }
+    case "disabled_for_project":
+      return {
+        title: m(msg("Model turned off for this project")),
+        detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
+      };
+    case "provider_unauthenticated":
+      return {
+        title: m(msg("Sign in to Antigravity")),
+        detail: m(msg("Sign in to Antigravity in provider settings, or choose another model.")),
+      };
+    case "catalog_empty":
+      return {
+        title: m(msg("Antigravity models unavailable")),
+        detail: m(msg("Refresh Antigravity models in provider settings, or choose another model.")),
+      };
+    case "provider_not_installed":
+      return {
+        title: m(msg("Antigravity not installed")),
+        detail: m(msg("Install Antigravity on this machine, or choose another model.")),
+      };
+    case "model_unavailable":
+      return {
+        title: m(msg`${{ provider: "Antigravity" }} model unavailable`),
+        detail: m(msg("Choose another model to continue.")),
+      };
+    case undefined:
+      return {
+        title: m(msg("Model unavailable")),
+        detail: m(msg("Choose another model to continue.")),
+      };
+  }
 }
 
 export function resolveSelectableModelSelection(
@@ -401,14 +323,7 @@ function computeModelOptions(
   const providerBadgeFor = createProviderInstanceBadgeResolver(config);
 
   for (const provider of config?.providers ?? []) {
-    if (
-      !matchesLockedProvider(provider) ||
-      isDriverDisallowed(config, provider.driver) ||
-      !isProviderEnabledForProject(config, provider, projectId) ||
-      !provider.installed ||
-      provider.auth.status === "unauthenticated" ||
-      (provider.driver === "antigravity" && provider.availability === "unavailable")
-    ) {
+    if (!matchesLockedProvider(provider) || !canPickProvider(config, provider, projectId)) {
       continue;
     }
 
@@ -515,7 +430,6 @@ function computeModelOptions(
         ...(model?.notice ? { notice: model.notice } : {}),
         isRetired: !model && provider?.installed === true && provider.models.length > 0,
         ...(isModelSelectionUnavailable(config, fallbackModelSelection, projectId) ||
-        (provider !== undefined && !isProviderEnabledForProject(config, provider, projectId)) ||
         provider?.updateRequiredModels?.some((gated) => gated.slug === slug)
           ? { isUnavailable: true }
           : {}),

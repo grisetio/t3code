@@ -1,3 +1,7 @@
+import {
+  canPickProvider,
+  findSelectedModel,
+} from "@t3tools/client-runtime/state/modelSelectionAvailability";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
 import {
   createProviderInstanceBadgeResolver,
@@ -5,13 +9,11 @@ import {
   resolveProviderInstanceDisplayName,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
-import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import type { ModelCapabilities, ProviderOptionSelection } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerConfig } from "@t3tools/contracts/server";
-import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
 import { getProviderOptionDescriptors } from "@t3tools/shared/model";
 
 export type ModelOption = {
@@ -41,15 +43,7 @@ export type ProviderGroup = {
   readonly models: ReadonlyArray<ModelOption>;
 };
 
-type Provider = ServerConfig["providers"][number];
-
-/** A saved selection can name a model by an alias, such as Antigravity's default. */
-function findSelectedModel(provider: Provider | undefined, model: string) {
-  return (
-    provider?.models.find((candidate) => candidate.slug === model) ??
-    provider?.models.find((candidate) => candidate.aliases?.includes(model))
-  );
-}
+export { isModelSelectionUnavailable } from "@t3tools/client-runtime/state/modelSelectionAvailability";
 
 /**
  * The row `selection` sits on. A saved alias sits on the catalog row of its own instance. The
@@ -124,19 +118,9 @@ function computeModelOptions(
   projectId: ProjectId | null,
 ): ReadonlyArray<ModelOption> {
   const options = new Map<string, ModelOption>();
-  const usable = (provider: Provider) =>
-    (!isProviderDriverKind(provider.driver) ||
-      isManagedDriverAllowed(config?.managedPolicy, provider.driver)) &&
-    (config?.settings
-      ? resolveReportedProviderEnabled(config.settings, projectId, provider)
-      : provider.enabled) &&
-    provider.installed &&
-    provider.auth.status !== "unauthenticated" &&
-    !(provider.driver === "antigravity" && provider.availability === "unavailable");
-
   const providerBadgeFor = createProviderInstanceBadgeResolver(config);
   for (const provider of config?.providers ?? []) {
-    if (!usable(provider)) continue;
+    if (!canPickProvider(config, provider, projectId)) continue;
     const providerLabel = resolveProviderInstanceDisplayName({
       instanceId: provider.instanceId,
       driver: provider.driver,
@@ -219,51 +203,4 @@ export function withOption(
     ...selection,
     options: [...(selection.options ?? []).filter((option) => option.id !== id), { id, value }],
   };
-}
-
-/**
- * apps/mobile's isModelSelectionUnavailable: the selection's provider is off for the project,
- * barred by policy, or an Antigravity model it can no longer run.
- */
-export function isModelSelectionUnavailable(
-  config: ServerConfig | null,
-  selection: ModelSelection | null,
-  projectId: ProjectId | null,
-): boolean {
-  if (!config || !selection) return false;
-  const provider = config.providers.find(
-    (candidate) => candidate.instanceId === selection.instanceId,
-  );
-  const projectOverride =
-    projectId && config.settings
-      ? config.settings.projectSettingsOverrides[projectId]?.providerInstances?.[
-          selection.instanceId
-        ]?.enabled
-      : undefined;
-  if (projectOverride === false) return true;
-  if (
-    provider !== undefined &&
-    !(config.settings
-      ? resolveReportedProviderEnabled(config.settings, projectId, provider)
-      : provider.enabled)
-  ) {
-    return true;
-  }
-  const driver =
-    provider?.driver ?? config.settings?.providerInstances[selection.instanceId]?.driver;
-  if (
-    driver !== undefined &&
-    isProviderDriverKind(driver) &&
-    !isManagedDriverAllowed(config.managedPolicy, driver)
-  ) {
-    return true;
-  }
-  return (
-    driver === "antigravity" &&
-    (!provider ||
-      !provider.installed ||
-      provider.auth.status === "unauthenticated" ||
-      provider.availability === "unavailable" ||
-      !findSelectedModel(provider, selection.model))
-  );
 }
