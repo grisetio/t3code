@@ -613,7 +613,7 @@ it.effect("decodes null optional arguments the way it decodes omitted ones", () 
   }).pipe(Effect.provide(layerRecordingTools(calls)));
 });
 
-it.effect("decodes a JSON-stringified delegate target as the same object", () => {
+it.effect("decodes a JSON-stringified delegate target as the same object, never a null one", () => {
   const calls: Array<unknown> = [];
   return Effect.gen(function* () {
     const task = "Inspect";
@@ -625,7 +625,8 @@ it.effect("decodes a JSON-stringified delegate target as the same object", () =>
     yield* callTool("delegate_task", { task, target });
     yield* callTool("delegate_task", { task, target: JSON.stringify(target) });
 
-    for (const invalidTarget of ["{model:", '{"model":42}']) {
+    // A null target is no request to inherit the caller's model; only omitting it is.
+    for (const invalidTarget of [null, "null", "{model:", '{"model":42}']) {
       const error = yield* Effect.flip(callTool("delegate_task", { task, target: invalidTarget }));
       expect(error).toBeInstanceOf(McpSchema.InvalidParams);
     }

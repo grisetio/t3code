@@ -198,8 +198,9 @@ export type OrchestratorMcpTerminalDelegatedTaskStatus =
 
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   task: OrchestratorMcpPrompt,
-  // Some providers send the whole target object as JSON text.
-  target: Schema.optional(
+  // Some providers send the whole target object as JSON text. A key, not `optional`: JSON decoding
+  // reads null as an omitted `optional`, which would silently run the child on the caller's model.
+  target: Schema.optionalKey(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
   ),
   title: Schema.optional(OrchestratorMcpTitle),
