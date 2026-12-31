@@ -263,6 +263,31 @@ class KeyFileError extends Schema.TaggedError<KeyFileError>()("ElevationKeyFileE
   cause: Schema.Defect(),
 }) {}
 
+const SOCKET_PROBE_TIMEOUT_MS = 500;
+
+/**
+ * Confirms an existing Unix socket has no live listener accepting connections before reclaiming it.
+ * Only `ECONNREFUSED` or `ENOENT` proves the socket is stale; any connect, reset, or timeout keeps
+ * a running server's socket untouched.
+ */
+function isStaleSocket(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (stale: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(stale);
+    };
+    const socket = NodeNet.createConnection(socketPath);
+    socket.setTimeout(SOCKET_PROBE_TIMEOUT_MS, () => finish(false));
+    socket.once("connect", () => finish(false));
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      finish(error.code === "ECONNREFUSED" || error.code === "ENOENT");
+    });
+  });
+}
+
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
 const lastLine = (text: string) => text.trim().split("\n").at(-1) ?? "";
 
@@ -413,14 +438,14 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     );
   });
 
+  const installKeyDir = NodePath.dirname(options.devicesStatePath);
   const removeStaleInstallKeys = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
-    const directory = NodePath.dirname(options.socketPath);
     yield* Effect.promise(async () => {
-      const names = await NodeFSP.readdir(directory).catch(() => []);
+      const names = await NodeFSP.readdir(installKeyDir).catch(() => []);
       for (const name of names) {
         if (!INSTALL_KEY_FILE.test(name)) continue;
-        const path = NodePath.join(directory, name);
+        const path = NodePath.join(installKeyDir, name);
         const stat = await NodeFSP.lstat(path).catch(() => null);
         if (stat?.isFile() && now - stat.mtimeMs > INSTALL_KEY_FILE_MAX_AGE_MS) {
           await NodeFSP.unlink(path).catch(() => undefined);
@@ -925,16 +950,22 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     const io = <A>(f: () => Promise<A>) =>
       Effect.tryPromise({ try: f, catch: (cause) => new ListenerError({ cause }) });
     yield* io(async () => {
-      if (Buffer.byteLength(options.socketPath) > UNIX_SOCKET_PATH_BYTES)
-        throw new Error("Socket path too long");
+      const socketError = elevationSocketPathError(options.socketPath);
+      if (socketError !== null) throw new Error(socketError);
       const stat = await NodeFSP.lstat(directory);
       if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o022) !== 0)
         throw new Error("Untrusted state directory");
-      // Only a socket is ours to replace; one left by a crashed server is stale.
+      // Only a confirmed stale socket owned by this user is ours to replace; never steal a live listener.
       const existing = await NodeFSP.lstat(options.socketPath).catch(() => null);
       if (existing !== null) {
         if (!existing.isSocket()) throw new Error("Something else is at the socket path");
-        await NodeFSP.unlink(options.socketPath);
+        if (existing.uid !== uid) throw new Error("Approval socket is owned by another user");
+        if (!(await isStaleSocket(options.socketPath))) {
+          throw new Error("Another server is already listening on the approval socket");
+        }
+        await NodeFSP.unlink(options.socketPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
       }
     });
     const connections = yield* FiberSet.make<void>().pipe(Scope.provide(scope));
@@ -1012,8 +1043,9 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     if (platform !== "darwin" && platform !== "linux") {
       return "Device approval needs Linux or macOS.";
     }
-    if (Buffer.byteLength(options.socketPath) > UNIX_SOCKET_PATH_BYTES) {
-      return "The T3 state directory path is too long for its approval socket.";
+    const socketError = elevationSocketPathError(options.socketPath);
+    if (socketError !== null) {
+      return socketError;
     }
     if (platform === "linux") {
       // Confined SELinux users can't reach the socket from sudo; sudo falls back to the password.
@@ -1072,11 +1104,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     });
     const { status: helper, setupUnavailableReason } = yield* helperStatus;
     const helperInstalled = (yield* installedHelper) !== null;
-    const configured =
-      host.config !== null &&
-      host.config.version === 1 &&
-      host.config.enabled &&
-      host.config.socket === options.socketPath;
+    const configured = host.checks.some((check) => check.id === "config" && check.ok);
     const listening = yield* syncListener(unsupported === null && configured, host.keys.length);
     const devices = host.keys.map((key): ElevationDevice => {
       const provider = elevationPasskeyProvider(key.aaguid);
@@ -1119,6 +1147,13 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       if (owner !== undefined) owners.set(check.path, owner);
     }
     const fixContext = { plannedChanges, writtenByT3, managed, owners };
+    const helperlessSetupOutsideT3 = host.checks.some(
+      (check) =>
+        check.path !== undefined &&
+        !writtenByT3.has(check.path) &&
+        ((check.id.startsWith("pam:") && check.ok) ||
+          ((check.id === "config" || check.id === "keys") && check.missing !== true)),
+    );
     return {
       supported: unsupported === null,
       ...(unsupported === null ? {} : { unsupportedReason: unsupported }),
@@ -1126,7 +1161,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
       ready: unsupported === null && listening && host.checks.every((check) => check.ok),
       ownsApprovals: listening,
       user: options.user,
-      setupOutsideT3: helper?.setupOutsideT3 ?? false,
+      setupOutsideT3: helper?.setupOutsideT3 ?? helperlessSetupOutsideT3,
       installedByT3: install?.user === options.user,
       helperInstalled,
       ...(host.config === null ? {} : { allowSyncedPasskeys: host.config.allowSyncedPasskeys }),
@@ -1261,7 +1296,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
     if (input.password === null) {
       // The key file outlives this call, so it sits in the private state dir.
       const keyPath = NodePath.join(
-        NodePath.dirname(options.socketPath),
+        installKeyDir,
         `elevation-install-${NodeCrypto.randomUUID()}.json`,
       );
       yield* Effect.tryPromise({
@@ -1471,7 +1506,7 @@ export const make = Effect.fn("ElevationService.make")(function* (options: Eleva
   // Start listening at boot only when the installed config already points
   // here; every other server stays away from the native calls.
   const bootConfig = yield* readUserConfig(options.hostPaths, options.user);
-  if (bootConfig?.socket === options.socketPath) {
+  if (bootConfig?.version === 1 && bootConfig.enabled && bootConfig.socket === options.socketPath) {
     yield* status.pipe(Effect.ignoreCause, Effect.forkIn(serviceScope));
   }
 
@@ -1566,6 +1601,29 @@ export function elevationSudoPath(
   return "/usr/bin/sudo";
 }
 
+/**
+ * `T3_ELEVATION_SOCKET`, when the approval socket must live outside the `0700` state directory
+ * (for example under `/run/t3-code/elevation.sock` so root PAM and a `ProtectHome=true` latchd
+ * can both reach it). Defaults to `<stateDir>/elevation.sock`.
+ */
+export function elevationSocketPath(input: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly stateDir: string;
+}): string {
+  return input.env.T3_ELEVATION_SOCKET?.trim() || NodePath.join(input.stateDir, "elevation.sock");
+}
+
+/** Validates an approval socket path against the Unix socket and helper TOML constraints. */
+export function elevationSocketPathError(socketPath: string): string | null {
+  if (!socketPath.startsWith("/") || /[\0\n\r"\\]/.test(socketPath)) {
+    return "The device approval socket path must be a plain absolute path.";
+  }
+  if (Buffer.byteLength(socketPath) > UNIX_SOCKET_PATH_BYTES) {
+    return "The device approval socket path is too long for a Unix socket.";
+  }
+  return null;
+}
+
 /** `T3_ELEVATION_KEY_USER`, for a server running under another account than the keys' owner. */
 export function elevationKeyUser(input: {
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -1601,7 +1659,7 @@ export const layer = Layer.effect(
     const env = yield* HostProcess.Environment;
     return yield* make({
       user: elevationKeyUser({ env, username: NodeOS.userInfo().username }),
-      socketPath: NodePath.join(config.stateDir, "elevation.sock"),
+      socketPath: elevationSocketPath({ env, stateDir: config.stateDir }),
       hostPaths: {
         etcDir: "/etc/t3-elevation",
         pamDir: "/etc/pam.d",

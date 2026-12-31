@@ -334,16 +334,20 @@ const meaningfulLines = (text: string) =>
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith("#"));
 
+const linuxPamLines = (text: string) =>
+  text
+    .split("\n")
+    .map((line) => (line.split("#")[0] ?? "").trim())
+    .filter((line) => line.length > 0);
+
 const LINUX_CONTROL = ["default=die", "ignore=ignore", "success=done"].join(" ");
 
 /** The module path the first auth line names, or why it doesn't qualify. */
 function linuxPamModulePath(text: string): string | "missing" | "misplaced" {
-  const authLines = meaningfulLines(text).filter((line) => /^-?auth\s/.test(line));
+  const authLines = linuxPamLines(text).filter((line) => /^(-?auth|@include)\s/.test(line));
   const elevationLine = authLines.findIndex((line) => line.includes("pam_t3_elevation.so"));
   if (elevationLine === -1) return "missing";
-  const match = /^auth\s+\[([^\]]*)\]\s+(\/\S*\/pam_t3_elevation\.so)(\s|$)/.exec(
-    authLines[0] ?? "",
-  );
+  const match = /^auth\s+\[([^\]]*)\]\s+(\/\S*\/pam_t3_elevation\.so)$/.exec(authLines[0] ?? "");
   if (elevationLine !== 0 || match === null) return "misplaced";
   const control = (match[1] ?? "").split(/\s+/).filter(Boolean).toSorted().join(" ");
   return control === LINUX_CONTROL && match[2] !== undefined ? match[2] : "misplaced";
@@ -360,7 +364,7 @@ function macPamModulePath(text: string): string | "missing" | "misplaced" {
 }
 
 const includesSudo = (text: string) =>
-  meaningfulLines(text).some((line) =>
+  linuxPamLines(text).some((line) =>
     /^(@include\s+sudo|-?auth\s+(include|substack)\s+sudo)$/.test(line),
   );
 
