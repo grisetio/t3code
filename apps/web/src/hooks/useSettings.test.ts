@@ -62,7 +62,11 @@ describe("client settings hydration", () => {
     finishRead({
       ...savedSettings,
       providerModelPreferences: {
-        [provider]: { hiddenModels: ["saved-hidden"], modelOrder: ["saved-order"] },
+        [provider]: {
+          hiddenModels: ["saved-hidden"],
+          modelOrder: ["saved-order"],
+          hiddenOptionValues: {},
+        },
       },
     });
     const edited = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, await patch);
@@ -70,6 +74,7 @@ describe("client settings hydration", () => {
     expect(edited.providerModelPreferences?.[provider]).toEqual({
       hiddenModels: ["saved-hidden", "new"],
       modelOrder: ["saved-order"],
+      hiddenOptionValues: {},
     });
   });
 
@@ -230,7 +235,9 @@ it("uses the environment's model preferences after migration, including empty li
   const client = {
     ...DEFAULT_CLIENT_SETTINGS,
     favorites: [{ provider: ProviderInstanceId.make("codex_work"), model: "old" }],
-    providerModelPreferences: { codex_work: { hiddenModels: ["old"], modelOrder: [] } },
+    providerModelPreferences: {
+      codex_work: { hiddenModels: ["old"], modelOrder: [], hiddenOptionValues: {} },
+    },
   };
   expect(mergeEnvironmentSettings(DEFAULT_SERVER_SETTINGS, client).favorites).toEqual(
     client.favorites,

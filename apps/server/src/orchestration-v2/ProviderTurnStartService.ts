@@ -2473,6 +2473,13 @@ export const layer: Layer.Layer<
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
+      // The session manager runs this one, whose context window can be smaller than the saved pick's.
+      const effectiveSelection = Option.isNone(providerRegistry)
+        ? run.modelSelection
+        : yield* providerRegistry.value.resolveEffectiveModelSelection({
+            selection: run.modelSelection,
+            cwd: resolvedRuntimePolicy.cwd ?? undefined,
+          });
       const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
         const measuredContext = latestNativeContextUsage(projection, providerThread);
         const previousSelection =
@@ -2498,7 +2505,7 @@ export const layer: Layer.Layer<
           (previousSelection !== undefined &&
             session.canReuseContextUsage?.(previousSelection, run.modelSelection) === true);
         const knownModelWindow = session.getModelContextWindow?.(
-          run.modelSelection,
+          effectiveSelection,
           resolvedRuntimePolicy.cwd,
         );
         const handoffUsage = contextUsageForHandoff({

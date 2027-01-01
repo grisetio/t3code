@@ -10,6 +10,7 @@ import {
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -18,6 +19,7 @@ import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
 import { CodexProviderCapabilities } from "../../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../../../provider/testUtils/providerRegistryMock.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -178,3 +180,272 @@ it.effect("t3_queue edit keeps the context a person attached to the waiting mess
     ),
   );
 });
+
+it.effect("t3_thread_configure refuses an option value its model does not offer", () => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const model = "gpt-6.3-astra";
+  const cwd = "/repo/configure";
+  const threadId = ThreadId.make("thread:configure");
+  // What the registry lists once the user hid the efforts above `high`.
+  const withAgents = (agents: ReadonlyArray<string>): ServerProvider["models"][number] => ({
+    slug: model,
+    name: "Astra",
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "reasoningEffort",
+          label: "Reasoning",
+          type: "select",
+          role: "reasoning",
+          options: [
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High", isDefault: true },
+          ],
+        },
+        {
+          id: "agent",
+          label: "Agent",
+          type: "select",
+          options: agents.map((id) => ({ id, label: id })),
+        },
+      ],
+    },
+  });
+  const provider: ServerProvider = {
+    instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: null,
+    auth: { status: "authenticated" },
+    checkedAt: "2026-01-01T00:00:00Z",
+    models: [withAgents(["build"])],
+    slashCommands: [],
+    skills: [],
+  };
+  const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+    instanceId,
+    driver: provider.driver,
+    model,
+    cwd: process.cwd(),
+    capabilities: CodexProviderCapabilities,
+    turns: [],
+  });
+  const layerRegistry = Layer.effect(
+    ProviderRegistry.ProviderRegistry,
+    Effect.map(ProviderRegistry.ProviderRegistry, (real) =>
+      ProviderRegistry.ProviderRegistry.of({
+        ...real,
+        refreshWorkspaceSnapshot: () =>
+          Effect.succeed([
+            {
+              ...provider,
+              workspaceSnapshots: [
+                {
+                  cwd,
+                  checkedAt: provider.checkedAt,
+                  slashCommands: [],
+                  skills: [],
+                  models: [withAgents(["build", "reviewer"])],
+                },
+              ],
+            },
+          ]),
+      }),
+    ),
+  ).pipe(Layer.provide(ProviderRegistryMock.layer([provider])));
+  const layerDependencies = Layer.mergeAll(
+    McpToolkitSupport.makeMcpTestBaseLayer({
+      name: "mcp-thread-configure",
+      adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+    }),
+    layerRegistry,
+    Layer.succeed(McpInvocationContext.McpInvocationContext, {
+      environmentId: EnvironmentId.make("env-local"),
+      requestNamespace: "client:configure",
+      thread: undefined,
+      client: { sessionId: "configure", label: "Test", access: "full-access" as const },
+      issuedAt: 0,
+      capabilities: new Set(["orchestration" as const]),
+    }),
+  );
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const toolkit = yield* ThreadToolkit;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create"),
+      threadId,
+      projectId: ProjectId.make("project:configure"),
+      title: "Configure",
+      modelSelection: { instanceId, model },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: cwd,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const configure = Effect.fnUntraced(function* (id: string, value: string) {
+      const results = yield* toolkit
+        .handle("t3_thread_configure", {
+          threadId,
+          modelSelection: { instanceId, model, options: [{ id, value }] },
+        })
+        .pipe(Stream.unwrap, Stream.runCollect);
+      const { thread } = yield* orchestrator.getThreadProjection(threadId);
+      return { result: results.at(-1)?.result, options: thread.modelSelection.options };
+    });
+
+    const refused = yield* configure("reasoningEffort", "ultra");
+    expect(refused.result).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("Option reasoningEffort must be one of: medium, high."),
+    });
+    expect(refused.options).toBeUndefined();
+    expect((yield* configure("reasoningEffort", "medium")).options).toEqual([
+      { id: "reasoningEffort", value: "medium" },
+    ]);
+    // Only this thread's folder lists the agent.
+    expect((yield* configure("agent", "reviewer")).options).toEqual([
+      { id: "agent", value: "reviewer" },
+    ]);
+  }).pipe(
+    Effect.provide(
+      McpToolAccess.HandlersLayer.layer(layerHandlers).pipe(Layer.provideMerge(layerDependencies)),
+    ),
+  );
+});
+
+it.effect(
+  "t3_thread_configure rejects hidden Antigravity thinking levels on suffixed model IDs",
+  () => {
+    const instanceId = ProviderInstanceId.make("antigravity");
+    const driver = ProviderDriverKind.make("antigravity");
+    const threadId = ThreadId.make("thread:configure-antigravity");
+    const rawProvider: ServerProvider = {
+      instanceId,
+      driver,
+      enabled: true,
+      installed: true,
+      status: "ready",
+      version: null,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00Z",
+      models: [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "thinking_level",
+                label: "Thinking",
+                type: "select",
+                role: "reasoning",
+                currentValue: "high",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "medium", label: "Medium" },
+                  { id: "high", label: "High", isDefault: true },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
+    const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+      instanceId,
+      driver,
+      model: "gemini-4-neon",
+      cwd: process.cwd(),
+      capabilities: CodexProviderCapabilities,
+      turns: [],
+    });
+    const layerDependencies = Layer.mergeAll(
+      McpToolkitSupport.makeMcpTestBaseLayer({
+        name: "mcp-thread-configure-antigravity",
+        adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+      }),
+      ProviderRegistryMock.layer([rawProvider]),
+      Layer.succeed(McpInvocationContext.McpInvocationContext, {
+        environmentId: EnvironmentId.make("env-local"),
+        requestNamespace: "client:configure-antigravity",
+        thread: undefined,
+        client: {
+          sessionId: "configure-antigravity",
+          label: "Test",
+          access: "full-access" as const,
+        },
+        issuedAt: 0,
+        capabilities: new Set(["orchestration" as const]),
+      }),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const toolkit = yield* ThreadToolkit;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-ag"),
+        threadId,
+        projectId: ProjectId.make("project:configure-ag"),
+        title: "Configure Antigravity",
+        modelSelection: { instanceId, model: "gemini-4-neon" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const configure = Effect.fnUntraced(function* (
+        model: string,
+        options?: ReadonlyArray<{ readonly id: string; readonly value: string }>,
+      ) {
+        const results = yield* toolkit
+          .handle("t3_thread_configure", {
+            threadId,
+            modelSelection: { instanceId, model, ...(options ? { options } : {}) },
+          })
+          .pipe(Stream.unwrap, Stream.runCollect);
+        const { thread } = yield* orchestrator.getThreadProjection(threadId);
+        return { result: results.at(-1)?.result, selection: thread.modelSelection };
+      });
+
+      const suffixedWithHiddenOption = yield* configure("gemini-4-neon-medium", [
+        { id: "thinking_level", value: "xhigh" },
+      ]);
+      expect(suffixedWithHiddenOption.result).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining(
+          "Option thinking_level must be one of: low, medium, high.",
+        ),
+      });
+      expect(suffixedWithHiddenOption.selection).toEqual({ instanceId, model: "gemini-4-neon" });
+
+      const hiddenSuffixOnly = yield* configure("gemini-4-neon-xhigh");
+      expect(hiddenSuffixOnly.result).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining(
+          "Option thinking_level must be one of: low, medium, high.",
+        ),
+      });
+      expect(hiddenSuffixOnly.selection).toEqual({ instanceId, model: "gemini-4-neon" });
+
+      const allowedSuffix = yield* configure("gemini-4-neon-medium");
+      expect(allowedSuffix.selection).toEqual({ instanceId, model: "gemini-4-neon-medium" });
+    }).pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(layerHandlers).pipe(
+          Layer.provideMerge(layerDependencies),
+        ),
+      ),
+    );
+  },
+);

@@ -17,6 +17,7 @@ import {
   orchestratorMcpOutsideLaunchNext,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { Project as ProjectRecord } from "@t3tools/contracts/project";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
@@ -465,11 +466,22 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
     workspaceStrategy?.type === "existing_worktree"
       ? workspaceStrategy.worktreePath
       : project?.workspaceRoot;
+  const registry = yield* ProviderRegistry.ProviderRegistry;
+  const scanWorkspace = (
+    instanceId: ProviderInstanceId,
+    folder: string,
+    options?: { readonly modelsOnly: boolean },
+  ) =>
+    Project.ProjectService.pipe(
+      Effect.flatMap((projects) => projects.workspaceScanDirectory(folder)),
+      Effect.flatMap((scanCwd) =>
+        registry.refreshWorkspaceSnapshot({ instanceId, cwd: folder, scanCwd, ...options }),
+      ),
+    );
   let validatedModelSelection = input.modelSelection;
   if (!replaying && input.modelSelection !== undefined) {
     const requestedSelection = input.modelSelection;
     const { instanceId, model } = requestedSelection;
-    const registry = yield* ProviderRegistry.ProviderRegistry;
     const validateSelection = Effect.fn("mcp.validateLaunchModelSelection")(function* (
       providers: ReadonlyArray<ServerProvider>,
     ): Effect.fn.Return<ModelSelection, OrchestratorMcpFailure> {
@@ -516,14 +528,7 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
       : checked.pipe(
           Effect.catchIf(
             (error) => error.code === "model_unavailable" || error.code === "invalid_request",
-            () =>
-              Project.ProjectService.pipe(
-                Effect.flatMap((projects) => projects.workspaceScanDirectory(cwd)),
-                Effect.flatMap((scanCwd) =>
-                  registry.refreshWorkspaceSnapshot({ instanceId, cwd, scanCwd }),
-                ),
-                Effect.flatMap(validateSelection),
-              ),
+            () => scanWorkspace(instanceId, cwd).pipe(Effect.flatMap(validateSelection)),
           ),
         );
   }
@@ -569,14 +574,26 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
   const projectDefaults = caller === undefined ? projectSettings : undefined;
   const models = projectDefaults && {
     settings: projectDefaults,
-    providers: yield* ProviderRegistry.ProviderRegistry.pipe(
-      Effect.flatMap((registry) => registry.getProviders),
-    ),
+    providers: yield* registry.getProviders,
   };
+  // A caller's own selection is inherited without the options its model no longer offers.
+  let inheritedSelection = caller?.modelSelection;
+  if (!replaying && validatedModelSelection === undefined && inheritedSelection !== undefined) {
+    const held = inheritedSelection;
+    inheritedSelection = OrchestrationMcp.withKnownOptions(held, yield* registry.getProviders, cwd);
+    // An unlisted value can still be the folder's own.
+    if (inheritedSelection !== held && cwd !== undefined) {
+      inheritedSelection = OrchestrationMcp.withKnownOptions(
+        held,
+        yield* scanWorkspace(held.instanceId, cwd, { modelsOnly: true }),
+        cwd,
+      );
+    }
+  }
   const resolvedSelection =
     launchedModel ??
     validatedModelSelection ??
-    caller?.modelSelection ??
+    inheritedSelection ??
     (models
       ? resolveNewThreadModelSelection({
           defaultSelection: replaceHiddenModel(
@@ -601,16 +618,12 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
       message:
         "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.",
     });
-  // A caller's own selection is inherited as it is, like a delegated task's.
+  // An inherited selection keeps the tier its caller runs on, like a delegated task's.
   const modelSelection =
     !replaying &&
     OrchestrationMcp.isAgentCaller(scope) &&
     (validatedModelSelection !== undefined || caller === undefined)
-      ? OrchestrationMcp.agentStartedSelection(
-          resolvedSelection,
-          yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
-          cwd,
-        )
+      ? OrchestrationMcp.agentStartedSelection(resolvedSelection, yield* registry.getProviders, cwd)
       : resolvedSelection;
   if (caller !== undefined) {
     const assertAccountAllowed = yield* makeAccountCheck;
@@ -623,7 +636,7 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
         )
       : runtimeMode;
   if (!replaying) {
-    const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+    const providers = yield* registry.getProviders;
     startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
       modelSelection,
       supportedRuntimeModes: providers.find(

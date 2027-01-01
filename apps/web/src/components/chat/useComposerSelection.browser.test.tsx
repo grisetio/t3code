@@ -179,7 +179,9 @@ it("keeps a started thread's hidden model when its checked row is picked again",
   ];
   const settings: UnifiedSettings = {
     ...DEFAULT_UNIFIED_SETTINGS,
-    providerModelPreferences: { [codex]: { hiddenModels: ["gpt-6.1-sol"], modelOrder: [] } },
+    providerModelPreferences: {
+      [codex]: { hiddenModels: ["gpt-6.1-sol"], modelOrder: [], hiddenOptionValues: {} },
+    },
   };
   appAtomRegistry.set(shellAtom(thread.id), thread);
   await using _screen = await render(

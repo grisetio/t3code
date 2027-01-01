@@ -6,6 +6,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import { describe, it, assert, expect } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -24,6 +25,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   ServerProvider,
@@ -529,6 +531,7 @@ const makeUpdateState = (status: "unchanged" | "running") =>
 // One Codex instance whose probe returns whatever `snapshot` currently holds.
 const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(function* (
   snapshot: Ref.Ref<ServerProvider>,
+  snapshotForCwd?: ProviderInstance["snapshotForCwd"],
 ) {
   const driver = ProviderDriverKind.make("codex");
   const instance = {
@@ -547,6 +550,7 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
       streamChanges: Stream.empty,
       applyUsageLimits: () => Effect.void,
     },
+    ...(snapshotForCwd === undefined ? {} : { snapshotForCwd }),
     orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
     textGeneration: {} as ProviderInstance["textGeneration"],
   } satisfies ProviderInstance;
@@ -2813,6 +2817,124 @@ it.layer(
           ),
         ),
       ),
+    );
+
+    it.effect("leaves hidden option values out of every list, and restores them unprobed", () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("codex");
+        const model = {
+          slug: "gpt-6.3-astra",
+          name: "Astra",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select",
+                options: [
+                  { id: "medium", label: "Medium" },
+                  { id: "high", label: "High" },
+                  { id: "max", label: "Max", isDefault: true },
+                ],
+                currentValue: "max",
+              },
+            ],
+          }),
+        };
+        const provider: ServerProvider = { ...codexUpdateSnapshot("current"), models: [model] };
+        const snapshot = yield* Ref.make(provider);
+        const hide = (...values: ReadonlyArray<string>) => ({
+          providerModelPreferences: {
+            [instanceId]: {
+              hiddenModels: [],
+              modelOrder: [],
+              hiddenOptionValues: { [model.slug]: { reasoningEffort: values } },
+            },
+          },
+        });
+        const settings = yield* makeMutableServerSettingsService(
+          applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, hide("max")),
+        );
+        const services = yield* buildRegistryOverSnapshot(snapshot, () =>
+          Effect.succeed({ ...provider, workspaceModels: [model] }),
+        ).pipe(Effect.provideService(ServerSettingsModule.ServerSettingsService, settings));
+        const registry = Context.get(services, ProviderRegistry.ProviderRegistry);
+        const efforts = (models: ServerProvider["models"] | undefined) =>
+          models?.[0]?.capabilities?.optionDescriptors?.flatMap((descriptor) =>
+            descriptor.type === "select"
+              ? descriptor.options.map(({ id, isDefault }) => (isDefault ? `${id}*` : id))
+              : [],
+          );
+        const shownBy = (providers: ReadonlyArray<ServerProvider>) => ({
+          models: efforts(providers[0]?.models),
+          folder: efforts(providers[0]?.workspaceSnapshots?.[0]?.models),
+        });
+        const effort = (value: string) => [{ id: "reasoningEffort", value }];
+        const unset = { instanceId, model: model.slug };
+        const resolve = (selection: ModelSelection) =>
+          registry.resolveEffectiveModelSelection({ selection });
+
+        const all = ["medium", "high", "max*"];
+        const filtered = { models: ["medium", "high*"], folder: ["medium", "high*"] };
+        const scanned = yield* registry.refreshWorkspaceSnapshot({ instanceId, cwd: "/repo" });
+        assert.deepStrictEqual(shownBy(scanned), filtered);
+        const listed = yield* registry.getProviders;
+        assert.deepStrictEqual(shownBy(listed), filtered);
+        assert.strictEqual((yield* registry.getProviders)[0], listed[0]);
+        for (const list of [registry.refresh(), registry.refreshInstance(instanceId)]) {
+          assert.deepStrictEqual(shownBy(yield* list), filtered);
+        }
+
+        // The cache keeps every value: drivers read it back, and unhiding must not need a probe.
+        const config = Context.get(services, ServerConfig.ServerConfig);
+        const cached = yield* readProviderStatusCache(
+          yield* resolveProviderStatusCachePath({
+            cacheDir: config.providerStatusCacheDir,
+            instanceId,
+          }).pipe(Effect.provide(services)),
+        ).pipe(Effect.provide(services));
+        assert.deepStrictEqual(efforts(cached?.models), all);
+
+        // The provider would run its own default, so a hidden one is named; a visible one is not.
+        assert.deepStrictEqual(yield* resolve(unset), { ...unset, options: effort("high") });
+        assert.deepStrictEqual(yield* resolve({ ...unset, options: effort("max") }), {
+          ...unset,
+          options: effort("high"),
+        });
+        const visible = { ...unset, options: effort("medium") };
+        assert.strictEqual(yield* resolve(visible), visible);
+
+        // A probe would now report this version.
+        yield* Ref.set(snapshot, { ...provider, version: "2.0.0" });
+        const published = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
+        yield* registry.streamChanges.pipe(
+          Stream.runForEach((providers) => Queue.offer(published, providers)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* settings.updateSettings(hide("medium"));
+        const moved = yield* Queue.take(published);
+        assert.deepStrictEqual(shownBy(moved), {
+          models: ["high", "max*"],
+          folder: ["high", "max*"],
+        });
+        assert.strictEqual(yield* resolve(unset), unset);
+        yield* settings.updateSettings(hide());
+        const restored = yield* Queue.take(published);
+        assert.deepStrictEqual(shownBy(restored), { models: all, folder: all });
+        assert.strictEqual(restored[0]?.version, "1.0.0");
+        // Clients drop the folder snapshots they hold once this moves.
+        const stamps = [listed, moved, restored].map((list) => list[0]?.workspaceRescannedAt ?? "");
+        assert.strictEqual(new Set(stamps).size, 3);
+        assert.deepStrictEqual(stamps.toSorted(), stamps);
+
+        // Nothing these clients see changed.
+        yield* settings.updateSettings({
+          favorites: [{ provider: instanceId, model: model.slug }],
+        });
+        yield* settings.updateSettings(hide("max"));
+        assert.deepStrictEqual(shownBy(yield* Queue.take(published)), filtered);
+      }),
     );
 
     it.effect("rescans a requested cwd whose snapshot is still current", () =>

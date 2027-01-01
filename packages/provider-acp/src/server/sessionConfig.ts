@@ -1,4 +1,8 @@
-import type { ProviderOptionChoice, ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import {
+  ACP_SESSION_MODE_OPTION_ID,
+  type ProviderOptionChoice,
+  type ProviderOptionDescriptor,
+} from "@t3tools/contracts/model";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 export interface AcpSessionMode {
@@ -66,7 +70,7 @@ export function parseSessionModeState(
   };
 }
 
-export const ACP_SESSION_MODE_OPTION_ID = "_t3/session-mode";
+export { ACP_SESSION_MODE_OPTION_ID };
 
 /** Encodes a valid empty ACP choice as a non-empty T3 ID; map back before applying. */
 export const ACP_EMPTY_OPTION_VALUE = "_t3/empty";

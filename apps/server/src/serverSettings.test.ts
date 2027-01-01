@@ -153,9 +153,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         const patch = {
           favorites: [{ provider, model: "sol" }],
           providerModelPreferences: {
-            [provider]: { hiddenModels: ["astra"], modelOrder: ["sol"] },
+            [provider]: {
+              hiddenModels: ["astra"],
+              modelOrder: ["sol"],
+              hiddenOptionValues: { astra: { reasoningEffort: ["max", "ultra"] } },
+            },
           },
         };
+        const hiddenOptionValues = patch.providerModelPreferences[provider]!.hiddenOptionValues;
         const changes = yield* service.subscribeChanges;
         yield* service.updateSettings(patch);
         const received = Option.getOrThrow(yield* Stream.runHead(changes));
@@ -172,6 +177,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.deepEqual(hidden.providerModelPreferences?.[provider], {
           hiddenModels: ["astra", "sol"],
           modelOrder: ["sol"],
+          hiddenOptionValues,
         });
         const shown = yield* service.updateSettings({
           setModelsHidden: [{ provider, model: "astra", hidden: false }],
@@ -179,6 +185,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.deepEqual(shown.providerModelPreferences?.[provider], {
           hiddenModels: ["sol"],
           modelOrder: ["sol"],
+          hiddenOptionValues,
         });
         assert.deepEqual(
           (yield* decodeServerSettingsJson(yield* fs.readFileString(config.settingsPath)))
@@ -210,8 +217,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           { provider: kept, model: "sol" },
         ],
         providerModelPreferences: {
-          [removed]: { hiddenModels: ["openai/o3"], modelOrder: ["anthropic/claude-fable-5-2"] },
-          [kept]: { hiddenModels: ["astra"], modelOrder: [] },
+          [removed]: {
+            hiddenModels: ["openai/o3"],
+            modelOrder: ["anthropic/claude-fable-5-2"],
+            hiddenOptionValues: { "openai/o3": { reasoning: ["xhigh"] } },
+          },
+          [kept]: {
+            hiddenModels: ["astra"],
+            modelOrder: [],
+            hiddenOptionValues: { sol: { reasoningEffort: ["max"] } },
+          },
         },
         projectSettingsOverrides: {
           [projectId]: {
@@ -228,7 +243,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.isUndefined(settings.providerInstances[removed]);
       assert.deepEqual(settings.favorites, [{ provider: kept, model: "sol" }]);
       assert.deepEqual(settings.providerModelPreferences, {
-        [kept]: { hiddenModels: ["astra"], modelOrder: [] },
+        [kept]: {
+          hiddenModels: ["astra"],
+          modelOrder: [],
+          hiddenOptionValues: { sol: { reasoningEffort: ["max"] } },
+        },
       });
       assert.isUndefined(settings.projectSettingsOverrides[projectId]?.defaultModelSelection);
     }).pipe(Effect.provide(layerServerSettings())),
@@ -2796,6 +2815,7 @@ it.effect(
       assert.deepEqual(loaded.providerModelPreferences?.[ProviderInstanceId.make("claude_work")], {
         hiddenModels: ["m1"],
         modelOrder: [],
+        hiddenOptionValues: {},
       });
       assert.isTrue(loaded.projectSettingsFolded);
       assert.isTrue(loaded.projectSettingsOverrides[projectId]?.defaultAutoPull);

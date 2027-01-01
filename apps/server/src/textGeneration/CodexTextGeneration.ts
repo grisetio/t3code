@@ -90,6 +90,29 @@ const codexThreadSourceArgs = (
     ? ["--thread-source", CODEX_THREAD_SOURCE[operation]]
     : [];
 };
+export function resolveCodexTextGenerationModel(input: {
+  readonly models: ReadonlyArray<ServerProvider["models"][number]>;
+  readonly customModels: unknown;
+  readonly requestedModel: string;
+}): { readonly model: string; readonly fellBack: boolean } {
+  const { models, customModels, requestedModel } = input;
+  const listed = models.filter((candidate) => !candidate.isCustom);
+  // An unlisted slug is one this account can't run, e.g. gpt-6-luna on a ChatGPT login.
+  const requestedFamily = codexModelFamily(requestedModel);
+  const matchedModel =
+    models.find((candidate) => candidate.slug === requestedModel)?.slug ??
+    // Managed snapshots omit configured custom models; send those as requested.
+    readCustomModelEntries(customModels).find((entry) => entry.slug === requestedModel)?.slug ??
+    listed.find((candidate) => codexModelFamily(candidate.slug) === requestedFamily)?.slug;
+  const model =
+    matchedModel ??
+    listed.find((candidate) => candidate.isDefault)?.slug ??
+    listed.find((candidate) => !candidate.isLegacy)?.slug ??
+    listed[0]?.slug ??
+    requestedModel;
+  return { model, fellBack: matchedModel === undefined && model !== requestedModel };
+}
+
 export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(function* (
   codexConfig: CodexSettings,
   environment?: NodeJS.ProcessEnv,
@@ -293,26 +316,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const effectiveConfig = resolved?.config ?? codexConfig;
       const effectiveEnvironment = resolved?.environment ?? resolvedEnvironment;
       const snapshot = yield* getSnapshot;
-      const models = snapshot.models;
-      const requestedModel = modelSelection.model;
-      const listed = models.filter((candidate) => !candidate.isCustom);
-      // An unlisted slug is one this account can't run, e.g. gpt-6-luna on a ChatGPT login.
-      const requestedFamily = codexModelFamily(requestedModel);
-      const matchedModel =
-        models.find((candidate) => candidate.slug === requestedModel)?.slug ??
-        // Managed snapshots omit configured custom models; send those as requested.
-        readCustomModelEntries(codexConfig.customModels).find(
-          (entry) => entry.slug === requestedModel,
-        )?.slug ??
-        listed.find((candidate) => codexModelFamily(candidate.slug) === requestedFamily)?.slug;
-      const model =
-        matchedModel ??
-        listed.find((candidate) => candidate.isDefault)?.slug ??
-        listed.find((candidate) => !candidate.isLegacy)?.slug ??
-        listed[0]?.slug ??
-        requestedModel;
-      // The selection's options were chosen for the requested model and may not fit a fallback.
-      const fellBack = matchedModel === undefined && model !== requestedModel;
+      const { model, fellBack } = resolveCodexTextGenerationModel({
+        models: snapshot.models,
+        customModels: codexConfig.customModels,
+        requestedModel: modelSelection.model,
+      });
       const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);
       const reasoningEffort =
         (fellBack

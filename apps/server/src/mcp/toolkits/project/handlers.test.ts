@@ -862,6 +862,94 @@ it.effect("a launch takes saved effort, but the agent's own mode only by a full-
   ),
 );
 
+it.effect("a launch neither picks nor inherits an option value the user hid", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      const thinking = { id: "thinking", value: true };
+      const { projectId, modelSelection, call } = yield* clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        callerThread: {
+          ...liveThreadShell(ThreadId.make("thread:hidden-effort"), {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            activeRunId: RunId.make("run:hidden-effort"),
+          }),
+          projectId: ProjectId.make("project:client-target"),
+          providerInstanceId: instanceId,
+          // Picked before the user hid `max`.
+          modelSelection: {
+            instanceId,
+            model: "claude-opus",
+            options: [{ id: "effort", value: "max" }, thinking],
+          },
+        },
+        providers: [
+          {
+            instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            status: "ready",
+            version: null,
+            auth: { status: "authenticated" },
+            checkedAt: "2026-01-01T00:00:00Z",
+            models: [
+              {
+                slug: "claude-opus",
+                name: "Opus",
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "effort",
+                      label: "Effort",
+                      type: "select",
+                      role: "reasoning",
+                      options: [
+                        { id: "low", label: "Low" },
+                        { id: "high", label: "High", isDefault: true },
+                      ],
+                    },
+                    { id: "thinking", label: "Thinking", type: "boolean" },
+                  ],
+                },
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          },
+        ],
+      });
+      const launch = (selection?: ModelSelection) =>
+        call("t3_thread_launch", {
+          projectId,
+          title: "Worker",
+          message: "Fix the bug",
+          ...(selection === undefined ? {} : { modelSelection: selection }),
+        }).pipe(Effect.map((result) => result.at(-1)?.result));
+      const withEffort = (value: string) => ({
+        ...modelSelection,
+        options: [{ id: "effort", value }],
+      });
+
+      expect(yield* launch(withEffort("max"))).toMatchObject({
+        code: "invalid_request",
+        message: expect.stringContaining("Option effort must be one of: low, high."),
+      });
+      expect(launched).toHaveLength(0);
+      yield* launch(withEffort("low"));
+      yield* launch();
+      expect(launched.map((input) => input.modelSelection)).toEqual([
+        withEffort("low"),
+        { ...modelSelection, options: [thinking] },
+      ]);
+    }),
+  ),
+);
+
 it.effect("a launch retried with the same clientRequestId replays the first one", () =>
   Effect.scoped(
     Effect.gen(function* () {

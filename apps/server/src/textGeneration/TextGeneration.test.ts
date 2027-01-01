@@ -9,6 +9,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import { resolveEffectiveModelSelectionForHiddenOptions } from "@t3tools/shared/hiddenOptionValues";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as Deferred from "effect/Deferred";
@@ -25,7 +26,9 @@ import * as Calls from "../../testkit/story/Calls.ts";
 import * as StubAdapter from "../../testkit/story/StubAdapter.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SensitiveAccountPolicy from "../provider/SensitiveAccountPolicy.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -446,6 +449,127 @@ it.effect.each(["openrouter", "opencode"] as const)(
       expect(failure.detail).toMatch(
         /^Review guides need a coding agent that can read the checkout/,
       );
+    }),
+);
+
+it.effect.each([
+  { driver: "claudeAgent", picked: "max", hidden: ["max"], runs: "high" },
+  { driver: "claudeAgent", picked: undefined, hidden: ["max", "high"], runs: "medium" },
+  { driver: "claudeAgent", picked: undefined, hidden: ["max"], runs: undefined },
+  // Codex writes helper text at low effort when none is picked, whatever the model's own default.
+  { driver: "codex", picked: undefined, hidden: ["high"], runs: undefined },
+  { driver: "codex", picked: undefined, hidden: ["low", "high", "max"], runs: "medium" },
+  // When Codex falls back from an unavailable helper model, hidden helper effort clamps on the fallback.
+  {
+    driver: "codex",
+    requestedModel: "gpt-6-luna",
+    picked: "low",
+    hidden: ["low", "high", "max"],
+    runs: "medium",
+  },
+])(
+  "$driver text with effort $picked runs at $runs while $hidden are hidden",
+  ({ driver: driverName, requestedModel, picked, hidden, runs }) =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make(driverName);
+      const driver = ProviderDriverKind.make(driverName);
+      const model = "chat-model";
+      const optionId = driverName === "codex" ? "reasoningEffort" : "effort";
+      const withEffort = (value: string | undefined, slug: string = model): ModelSelection => ({
+        instanceId,
+        model: slug,
+        ...(value === undefined ? {} : { options: [{ id: optionId, value }] }),
+      });
+      const provider: ServerProvider = {
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated" },
+        version: null,
+        checkedAt: "1970-01-01T00:00:00Z",
+        models: [
+          {
+            slug: model,
+            name: model,
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: optionId,
+                  label: "Effort",
+                  type: "select",
+                  role: "reasoning",
+                  options: [
+                    { id: "low", label: "Low" },
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High", isDefault: true },
+                    { id: "max", label: "Max" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      };
+      const calls: ModelSelection[] = [];
+      const instance = {
+        instanceId,
+        driverKind: driver,
+        continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+        displayName: undefined,
+        enabled: true,
+        snapshot: makeStaticSnapshot(provider),
+        orchestrationAdapter: makeTestOrchestrationAdapter(instanceId, driver),
+        textGeneration: makeRecordingTextGeneration(calls, JSON.stringify({ branch: "named" })),
+      } satisfies ProviderInstance;
+      const layerHiddenOptions = Layer.effect(
+        ProviderRegistry.ProviderRegistry,
+        Effect.map(ProviderRegistry.ProviderRegistry, (real) =>
+          ProviderRegistry.ProviderRegistry.of({
+            ...real,
+            resolveEffectiveModelSelection: ({ selection, cwd }) =>
+              Effect.succeed(
+                resolveEffectiveModelSelectionForHiddenOptions({
+                  selection,
+                  rawProvider: provider,
+                  hiddenOptionValues: { [model]: { [optionId]: hidden } },
+                  cwd,
+                }),
+              ),
+          }),
+        ),
+      ).pipe(Layer.provide(ProviderRegistryMock.layer()));
+      const service = yield* TextGeneration.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerProviderInstanceRegistry([instance]),
+            TextGenerators.layer.pipe(
+              Layer.provide(
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make(() => Effect.die("unexpected http request")),
+                ),
+              ),
+              Layer.provide(NodeServices.layer),
+              Layer.provide(NodeCrypto.layer),
+            ),
+            layerEmptySourceControlRegistry,
+            layerAccountPolicy({}),
+            ProviderInstallationGate.layer,
+            layerHiddenOptions,
+          ).pipe(Layer.provideMerge(ServerSettings.layerTest({}))),
+        ),
+      );
+      yield* service.generateBranchName({
+        cwd: "/tmp",
+        message: "hello",
+        modelSelection: withEffort(picked, requestedModel ?? model),
+      });
+      expect(calls).toEqual([withEffort(runs)]);
     }),
 );
 

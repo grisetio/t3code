@@ -27,6 +27,8 @@ import type {
   ThreadPullRequestLink,
   ThreadPullRequestWatch,
 } from "@t3tools/contracts/threadPullRequest";
+import type { HiddenOptionValues } from "@t3tools/contracts/settings";
+import { resolveEffectiveModelSelectionForHiddenOptions } from "@t3tools/shared/hiddenOptionValues";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -47,7 +49,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { applyOrchestrationV2ProjectionEvent } from "../../../../packages/client-runtime/src/state/orchestrationV2Projection.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SensitiveAccountPolicy from "../provider/SensitiveAccountPolicy.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
@@ -459,6 +463,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     >;
     readonly beforeOpen?: (input: {
       readonly providerSessionId: ProviderSessionId;
+      readonly modelSelection: ModelSelection;
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
@@ -683,15 +688,17 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
           rollbackThread: () => unimplemented("rollbackThread unused in test"),
           // Like Codex, forking an archived source unarchives it.
-          forkThread: ({ sourceProviderThread, targetThreadId }) =>
-            Effect.sync(() => {
-              archivedNativeThreadIds.delete(sourceProviderThread.nativeThreadRef?.nativeId);
-              return {
-                ...sourceProviderThread,
-                appThreadId: targetThreadId,
-                nativeThreadRef: null,
-              };
-            }),
+          forkThread:
+            options.runtime?.forkThread ??
+            (({ sourceProviderThread, targetThreadId }) =>
+              Effect.sync(() => {
+                archivedNativeThreadIds.delete(sourceProviderThread.nativeThreadRef?.nativeId);
+                return {
+                  ...sourceProviderThread,
+                  appThreadId: targetThreadId,
+                  nativeThreadRef: null,
+                };
+              })),
         } satisfies ProviderAdapter.ProviderAdapterSessionRuntime;
       }),
   });
@@ -711,6 +718,7 @@ function layerTest(input: {
   >;
   readonly beforeOpen?: (input: {
     readonly providerSessionId: ProviderSessionId;
+    readonly modelSelection: ModelSelection;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<void>;
   readonly failReleaseEventWrites?: boolean;
@@ -754,6 +762,7 @@ function layerTest(input: {
   readonly commandOutputLayer?: Layer.Layer<CommandOutputHub.CommandOutputHub>;
   readonly toolCallSweepGate?: ToolCallSweepGate;
   readonly fileSystemLayer?: Layer.Layer<FileSystem.FileSystem>;
+  readonly providerRegistryLayer?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -905,6 +914,7 @@ function layerTest(input: {
             ? []
             : [layerGatedToolCallSweepProjectionStore(input.toolCallSweepGate)]),
           ...(input.fileSystemLayer === undefined ? [] : [input.fileSystemLayer]),
+          ...(input.providerRegistryLayer === undefined ? [] : [input.providerRegistryLayer]),
         ),
       ),
     ),
@@ -4491,4 +4501,212 @@ it.effect(
         ]);
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })), Effect.scoped);
     }),
+);
+
+it.effect.each([
+  { name: "a picked value", options: [{ id: "reasoningEffort", value: "ultra" }] },
+  { name: "the model's own default", options: undefined },
+])("ProviderSessionManagerV2 never runs $name once the user hid it", ({ options }) =>
+  Effect.gen(function* () {
+    const saved: ModelSelection = {
+      ...modelSelection,
+      ...(options === undefined ? {} : { options }),
+    };
+    const effective = { ...modelSelection, options: [{ id: "reasoningEffort", value: "high" }] };
+    const rawProvider = {
+      driver: CODEX_DRIVER,
+      models: [
+        {
+          slug: modelSelection.model,
+          name: modelSelection.model,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select" as const,
+                role: "reasoning" as const,
+                options: [
+                  { id: "medium", label: "Medium" },
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "Extra High", isDefault: true },
+                  { id: "ultra", label: "Ultra" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    let hiddenOptionValues: HiddenOptionValues = {
+      [modelSelection.model]: { reasoningEffort: ["xhigh", "ultra"] },
+    };
+    const resolvedIn: Array<string | undefined> = [];
+    const layerHiddenOptions = Layer.effect(
+      ProviderRegistry.ProviderRegistry,
+      Effect.map(ProviderRegistry.ProviderRegistry, (real) =>
+        ProviderRegistry.ProviderRegistry.of({
+          ...real,
+          resolveEffectiveModelSelection: ({ selection, cwd }) =>
+            Effect.sync(() => {
+              resolvedIn.push(cwd);
+              return resolveEffectiveModelSelectionForHiddenOptions({
+                selection,
+                rawProvider,
+                hiddenOptionValues,
+                cwd,
+              });
+            }),
+        }),
+      ),
+    ).pipe(Layer.provide(ProviderRegistryMock.layer()));
+
+    const ran: Array<readonly [string, ModelSelection | undefined]> = [];
+    const record = (
+      call: string,
+      input: { readonly modelSelection?: ModelSelection | undefined },
+    ) => Effect.sync(() => void ran.push([call, input.modelSelection]));
+    const takeRan = () => ran.splice(0);
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-hidden-options");
+      const forkedThreadId = ThreadId.make("thread-provider-session-manager-hidden-options-fork");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [
+          yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+          yield* makeThreadCreatedEvent({ idAllocator, threadId: forkedThreadId, now }),
+        ],
+      });
+      const runtime = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection: saved,
+        runtimePolicy,
+      });
+      assert.deepEqual(takeRan(), [["open", effective]]);
+
+      const providerThread = makeProviderThread({ idAllocator, threadId, providerSessionId, now });
+      // This thread works in another folder than the one that opened the shared session.
+      const threadPolicy = { ...runtimePolicy, cwd: "/repo/hidden-options" };
+      const load = { threadId, modelSelection: saved, runtimePolicy: threadPolicy };
+      const resume = runtime.resumeThread({ ...load, providerThread });
+      resolvedIn.length = 0;
+      yield* runtime.ensureThread({ ...load, existingProviderThread: providerThread });
+      // The load is recorded under what ran, so the same saved selection does not load it again.
+      yield* resume;
+      assert.deepEqual(takeRan(), [["ensure", effective]]);
+      yield* manager.forgetLoadedProviderThread({ ...load, providerSessionId, providerThread });
+      yield* resume;
+      assert.deepEqual(takeRan(), [["resume", effective]]);
+
+      yield* runtime.forkThread({
+        sourceProviderThread: providerThread,
+        targetThreadId: forkedThreadId,
+        modelSelection: saved,
+        runtimePolicy: threadPolicy,
+      });
+      const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+      const messageId = yield* idAllocator.allocate.message({ threadId, ordinal: 1 });
+      const turn = {
+        ...load,
+        appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+        runId,
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+        rootNodeId: idAllocator.derive.rootNode({ runId }),
+        providerThread,
+      };
+      const message = {
+        createdBy: "user",
+        creationSource: "web",
+        messageId,
+        text: "start",
+        attachments: [],
+      } as const;
+      yield* runtime.startTurn({ ...turn, message });
+      yield* runtime.resumeTurn!({ ...turn, messageId });
+      yield* runtime.compactThread!({ ...turn, message });
+      const steer = {
+        threadId,
+        runId,
+        providerThread,
+        providerTurnId: idAllocator.derive.providerTurn({
+          driver: CODEX_DRIVER,
+          nativeTurnId: "native-turn-hidden-options",
+        }),
+        message,
+      };
+      yield* runtime.steerTurn({ ...steer, modelSelection: saved });
+      yield* runtime.applyModelSelection!({ providerThread, modelSelection: saved });
+      const prepared = yield* runtime.prepareCompaction!({ providerThread, modelSelection: saved });
+      yield* runtime.applyPreparedCompaction!({
+        providerThread,
+        prepared: prepared!,
+        modelSelection: saved,
+      });
+      assert.deepEqual(
+        takeRan(),
+        [
+          "fork",
+          "start",
+          "resumeTurn",
+          "compact",
+          "steer",
+          "applySelection",
+          "prepareCompaction",
+          "applyCompaction",
+        ].map((call) => [call, effective] as const),
+      );
+      assert.deepEqual([...new Set(resolvedIn)], [threadPolicy.cwd]);
+      yield* runtime.steerTurn(steer);
+      assert.deepEqual(takeRan(), [["steer", undefined]]);
+
+      hiddenOptionValues = {};
+      yield* resume;
+      assert.deepEqual(takeRan(), [["resume", saved]]);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          providerRegistryLayer: layerHiddenOptions,
+          beforeOpen: (input) => record("open", input),
+          runtime: {
+            ensureThread: (input) =>
+              record("ensure", input).pipe(Effect.as(input.existingProviderThread!)),
+            resumeThread: (input) => record("resume", input).pipe(Effect.as(input.providerThread)),
+            forkThread: (input) =>
+              record("fork", input).pipe(
+                Effect.as({ ...input.sourceProviderThread, appThreadId: input.targetThreadId }),
+              ),
+            startTurn: (input) => record("start", input),
+            resumeTurn: (input) => record("resumeTurn", input),
+            compactThread: (input) => record("compact", input),
+            steerTurn: (input) => record("steer", input),
+            applyModelSelection: (input) => record("applySelection", input),
+            prepareCompaction: (input) =>
+              record("prepareCompaction", input).pipe(
+                Effect.as({
+                  nativeThreadId: "native-copy",
+                  sourceNativeThreadId: "native-thread",
+                  cutPoint: "cut",
+                }),
+              ),
+            applyPreparedCompaction: (input) =>
+              record("applyCompaction", input).pipe(Effect.as(null)),
+          },
+        }),
+      ),
+      Effect.scoped,
+    );
+  }),
 );

@@ -43,6 +43,9 @@ export const BooleanProviderOptionDescriptor = Schema.Struct({
 });
 export type BooleanProviderOptionDescriptor = typeof BooleanProviderOptionDescriptor.Type;
 
+/** The option T3 makes up for an ACP agent's own session modes. */
+export const ACP_SESSION_MODE_OPTION_ID = "_t3/session-mode";
+
 export const ProviderOptionDescriptor = Schema.Union([
   SelectProviderOptionDescriptor,
   BooleanProviderOptionDescriptor,

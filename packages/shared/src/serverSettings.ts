@@ -430,6 +430,25 @@ function setMembership(names: readonly string[], name: string, include: boolean)
   return include ? [...names, name] : names.filter((entry) => entry !== name);
 }
 
+/** A client that predates `hiddenOptionValues` leaves it out, so the saved ones stay. */
+function withSavedHiddenOptionValues(
+  current: ServerSettings["providerModelPreferences"],
+  patch: NonNullable<ServerSettingsPatch["providerModelPreferences"]>,
+): ModelPreferences["providerModelPreferences"] {
+  return Object.fromEntries(
+    (Object.entries(patch) as Array<[ProviderInstanceId, (typeof patch)[ProviderInstanceId]]>).map(
+      ([instanceId, preferences]) => [
+        instanceId,
+        {
+          ...preferences,
+          hiddenOptionValues:
+            preferences.hiddenOptionValues ?? current?.[instanceId]?.hiddenOptionValues ?? {},
+        },
+      ],
+    ),
+  );
+}
+
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -534,11 +553,15 @@ export function applyServerSettingsPatch(
       },
       [...(initialFavorites ?? [])],
     ) ?? initialFavorites;
-  const initialModelPreferences =
+  const modelPreferencesPatch =
     providerModelPreferences ??
-    current.providerModelPreferences ??
-    migrateModelPreferences?.providerModelPreferences ??
-    null;
+    (current.providerModelPreferences === null
+      ? migrateModelPreferences?.providerModelPreferences
+      : undefined);
+  const initialModelPreferences =
+    modelPreferencesPatch === undefined
+      ? current.providerModelPreferences
+      : withSavedHiddenOptionValues(current.providerModelPreferences, modelPreferencesPatch);
   let nextModelPreferences = initialModelPreferences;
   if (setModelsHidden?.length) {
     const updated = { ...initialModelPreferences };
@@ -548,6 +571,7 @@ export function applyServerSettingsPatch(
         : undefined) ?? {
         hiddenModels: [],
         modelOrder: [],
+        hiddenOptionValues: {},
       };
       const hiddenModels = preferences.hiddenModels.filter((model) => model !== change.model);
       if (change.hidden) hiddenModels.push(change.model);
@@ -559,6 +583,7 @@ export function applyServerSettingsPatch(
     const preferences = nextModelPreferences?.[setProviderModelOrder.provider] ?? {
       hiddenModels: [],
       modelOrder: [],
+      hiddenOptionValues: {},
     };
     nextModelPreferences = {
       ...nextModelPreferences,

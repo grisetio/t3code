@@ -34,7 +34,9 @@ import { type M, mSource, getMessages, msg } from "gt-react";
 import { resolveVersionMismatch } from "../../versionSkew";
 import type { ResolvedSettingsScope } from "./settingsScope";
 
-export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
+/** A key both stores know goes to the server, so it takes the server's patch shape. */
+export type ScopedSettingsPatch = ServerSettingsPatch &
+  Omit<ClientSettingsPatch, keyof ServerSettingsPatch>;
 
 interface ScopedSettingsEnvironment {
   readonly environmentId: EnvironmentId;

@@ -608,7 +608,13 @@ describe("synchronized model preferences", () => {
   const provider = ProviderInstanceId.make("codex_work");
   const legacy = {
     favorites: [{ provider, model: "sol" }],
-    providerModelPreferences: { [provider]: { hiddenModels: ["astra"], modelOrder: ["sol"] } },
+    providerModelPreferences: {
+      [provider]: {
+        hiddenModels: ["astra"],
+        modelOrder: ["sol"],
+        hiddenOptionValues: { astra: { reasoningEffort: ["max"] } },
+      },
+    },
   };
 
   it("preserves unrelated models and providers during bulk visibility and order edits", () => {
@@ -635,6 +641,7 @@ describe("synchronized model preferences", () => {
     expect(web.providerModelPreferences?.[provider]).toEqual({
       hiddenModels: ["luna", "sol"],
       modelOrder: ["sol", "luna", "astra"],
+      hiddenOptionValues: { astra: { reasoningEffort: ["max"] } },
     });
     expect(web.providerModelPreferences?.[otherProvider]).toEqual(
       initial.providerModelPreferences?.[otherProvider],
@@ -643,7 +650,45 @@ describe("synchronized model preferences", () => {
       applyServerSettingsPatch(web, {
         setProviderModelOrder: { provider, modelOrder: [] },
       }).providerModelPreferences?.[provider],
-    ).toEqual({ hiddenModels: ["luna", "sol"], modelOrder: [] });
+    ).toEqual({
+      hiddenModels: ["luna", "sol"],
+      modelOrder: [],
+      hiddenOptionValues: { astra: { reasoningEffort: ["max"] } },
+    });
+  });
+
+  it("keeps hidden option values through a patch from a client that does not know them", () => {
+    const lists = { hiddenModels: ["luna"], modelOrder: [] };
+    const saved = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, legacy);
+    const older = applyServerSettingsPatch(saved, {
+      providerModelPreferences: { [provider]: lists },
+    });
+    expect(older.providerModelPreferences?.[provider]).toEqual({
+      ...lists,
+      hiddenOptionValues: { astra: { reasoningEffort: ["max"] } },
+    });
+    const edited = applyServerSettingsPatch(older, {
+      providerModelPreferences: {
+        [provider]: { ...lists, hiddenOptionValues: { sol: { serviceTier: ["priority"] } } },
+      },
+    });
+    expect(edited.providerModelPreferences?.[provider]?.hiddenOptionValues).toEqual({
+      sol: { serviceTier: ["priority"] },
+    });
+    const cleared = applyServerSettingsPatch(edited, {
+      providerModelPreferences: { [provider]: { ...lists, hiddenOptionValues: {} } },
+    });
+    expect(cleared.providerModelPreferences?.[provider]).toEqual({
+      ...lists,
+      hiddenOptionValues: {},
+    });
+    const migratedByOlderClient = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      migrateModelPreferences: { providerModelPreferences: { [provider]: lists } },
+    });
+    expect(migratedByOlderClient.providerModelPreferences?.[provider]).toEqual({
+      ...lists,
+      hiddenOptionValues: {},
+    });
   });
 
   it("migrates saved lists independently without claiming empty legacy lists", () => {

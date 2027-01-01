@@ -393,11 +393,30 @@ export const ModelFavorite = Schema.Struct({
   model: TrimmedNonEmptyString,
 });
 export const ModelFavorites = Schema.Array(ModelFavorite);
+/** Choice ids the user hid, by model (slug or alias), then by option id. */
+export const HiddenOptionValues = Schema.Record(
+  Schema.String,
+  Schema.Record(Schema.String, Schema.Array(Schema.String)),
+);
+export type HiddenOptionValues = typeof HiddenOptionValues.Type;
+
+const ProviderModelListPreferences = {
+  hiddenModels: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+  modelOrder: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+} as const;
 export const ProviderModelPreferences = Schema.Record(
   ProviderInstanceId,
   Schema.Struct({
-    hiddenModels: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
-    modelOrder: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
+    ...ProviderModelListPreferences,
+    hiddenOptionValues: HiddenOptionValues.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  }),
+);
+/** Older clients leave `hiddenOptionValues` out, which must read as unchanged rather than cleared. */
+export const ProviderModelPreferencesPatch = Schema.Record(
+  ProviderInstanceId,
+  Schema.Struct({
+    ...ProviderModelListPreferences,
+    hiddenOptionValues: Schema.optionalKey(HiddenOptionValues),
   }),
 );
 export type ModelPreferences = {
@@ -2382,12 +2401,12 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ provider: ProviderInstanceId, modelOrder: Schema.Array(TrimmedString) }),
   ),
   favorites: Schema.optionalKey(ModelFavorites),
-  providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
+  providerModelPreferences: Schema.optionalKey(ProviderModelPreferencesPatch),
   // Applied under the settings service's write lock, only while still unset.
   migrateModelPreferences: Schema.optionalKey(
     Schema.Struct({
       favorites: Schema.optionalKey(ModelFavorites),
-      providerModelPreferences: Schema.optionalKey(ProviderModelPreferences),
+      providerModelPreferences: Schema.optionalKey(ProviderModelPreferencesPatch),
     }),
   ),
   worktreeCleanup: Schema.optionalKey(
