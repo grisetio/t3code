@@ -1,8 +1,9 @@
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
-  type ProviderInstanceId,
+  ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { SecretReference } from "@t3tools/contracts/secretReference";
 import {
   isProviderWorkspaceSnapshotCurrent,
@@ -11,6 +12,14 @@ import {
   type ServerProvider,
   type ServerProviderUpdateState,
 } from "@t3tools/contracts/server";
+import type {
+  HiddenOptionValues,
+  ServerSettings as ServerSettingsValues,
+} from "@t3tools/contracts/settings";
+import {
+  filterProviderHiddenOptionValues,
+  resolveEffectiveModelSelectionForHiddenOptions,
+} from "@t3tools/shared/hiddenOptionValues";
 import type { ProviderDriverError } from "./Errors.ts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -70,7 +79,19 @@ export type ProviderMaintenanceActionKind = "update";
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
   {
+    /** Every provider list this service returns or streams leaves out the option values the user hid. */
     readonly getProviders: Effect.Effect<ReadonlyArray<ServerProvider>>;
+
+    /**
+     * What `selection` may run with: an option value the user hid, picked or the provider's own
+     * default, gives way to one still offered. Call it before the selection reaches an adapter.
+     */
+    readonly resolveEffectiveModelSelection: (input: {
+      readonly selection: ModelSelection;
+      /** The folder the work runs in, whose own provider config can change a model's options. */
+      readonly cwd?: string | undefined;
+    }) => Effect.Effect<ModelSelection>;
+
     readonly preloadAdapter: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
 
     readonly refresh: (
@@ -518,6 +539,56 @@ const haveProvidersChanged = (
     (provider, index) => usageProbeTime(provider) !== usageProbeTime(previousProviders[index]!),
   );
 
+interface HiddenOptions {
+  readonly values: HiddenOptionValues;
+  /** When they last changed here. Clients then drop workspace snapshots they fetched before. */
+  readonly changedAt?: DateTime.Utc;
+}
+type HiddenOptionsByInstance = ReadonlyMap<ProviderInstanceId, HiddenOptions>;
+
+/** Entries whose values did not change keep their identity, which the projection is cached by. */
+const nextHiddenOptions = (
+  previous: HiddenOptionsByInstance,
+  settings: Pick<ServerSettingsValues, "providerModelPreferences"> | undefined,
+  changedAt: DateTime.Utc | undefined,
+): HiddenOptionsByInstance => {
+  const next = new Map<ProviderInstanceId, HiddenOptions>();
+  const preferences = settings?.providerModelPreferences ?? {};
+  const instanceIds = new Set([
+    ...previous.keys(),
+    ...Object.keys(preferences).map((id) => ProviderInstanceId.make(id)),
+  ]);
+  for (const instanceId of instanceIds) {
+    const before = previous.get(instanceId);
+    const values = preferences[instanceId]?.hiddenOptionValues ?? {};
+    if (Equal.equals(before?.values ?? {}, values)) {
+      if (before !== undefined) next.set(instanceId, before);
+      continue;
+    }
+    if (changedAt === undefined) {
+      next.set(instanceId, { values });
+      continue;
+    }
+    // Two edits within the clock's resolution must still read as two changes.
+    const earliest =
+      before?.changedAt === undefined ? changedAt : DateTime.addDuration(before.changedAt, 1);
+    next.set(instanceId, { values, changedAt: DateTime.max(changedAt, earliest) });
+  }
+  return next;
+};
+
+const projectHiddenOptions = (
+  provider: ServerProvider,
+  { values, changedAt }: HiddenOptions,
+): ServerProvider => {
+  const filtered = filterProviderHiddenOptionValues(provider, values);
+  const rescannedAt = provider.workspaceRescannedAt;
+  return changedAt === undefined ||
+    (rescannedAt !== undefined && Date.parse(rescannedAt) >= DateTime.toEpochMillis(changedAt))
+    ? filtered
+    : { ...filtered, workspaceRescannedAt: DateTime.formatIso(changedAt) };
+};
+
 const correlateSnapshotWithSource = (
   source: ProviderSnapshotSource,
   snapshot: ServerProvider,
@@ -580,7 +651,8 @@ export const layer = Layer.effect(
       yield* ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator;
     const manifestService = yield* ModelManifest.ModelManifest;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
-    const updateChecksEnabled = (yield* ServerSettings.ServerSettingsService).getSettings.pipe(
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const updateChecksEnabled = serverSettings.getSettings.pipe(
       Effect.map((settings) => settings.enableProviderUpdateChecks),
       Effect.orElseSucceed(() => false),
     );
@@ -593,6 +665,41 @@ export const layer = Layer.effect(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
       PubSub.shutdown,
     );
+
+    // Everything below keeps unfiltered providers: unhiding a value then needs no new probe, and the
+    // status cache, which drivers also read back, never loses one.
+    const settingsChanges = yield* serverSettings.subscribeChanges;
+    const hiddenOptionsRef = MutableRef.make(
+      nextHiddenOptions(
+        new Map(),
+        yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => undefined)),
+        undefined,
+      ),
+    );
+    const projections = new WeakMap<
+      ServerProvider,
+      { readonly hidden: HiddenOptions; readonly projected: ServerProvider }
+    >();
+    const projectProvider = (provider: ServerProvider): ServerProvider => {
+      const hidden = MutableRef.get(hiddenOptionsRef).get(provider.instanceId);
+      if (hidden === undefined) return provider;
+      const cached = projections.get(provider);
+      if (cached?.hidden === hidden) return cached.projected;
+      const projected = projectHiddenOptions(provider, hidden);
+      projections.set(provider, { hidden, projected });
+      return projected;
+    };
+    const projectProviders = (
+      providers: ReadonlyArray<ServerProvider>,
+    ): ReadonlyArray<ServerProvider> => {
+      const projected = providers.map(projectProvider);
+      return projected.every((provider, index) => provider === providers[index])
+        ? providers
+        : projected;
+    };
+    // Projects at the publish, so a list read before a settings change cannot show hidden values.
+    const publishProviders = (providers: ReadonlyArray<ServerProvider>) =>
+      Effect.suspend(() => PubSub.publish(changesPubSub, projectProviders(providers)));
 
     // Read before the live list: an instance whose secrets arrive meanwhile is then in at least one.
     const bootUnavailable = yield* instanceRegistry.listUnavailable;
@@ -836,7 +943,7 @@ export const layer = Layer.effect(
         });
         if (options?.publish !== false) {
           // A newer upsert may have committed and published during the cache write; never republish an older array.
-          yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
+          yield* publishProviders(yield* Ref.get(providersRef));
         }
       }
 
@@ -893,7 +1000,7 @@ export const layer = Layer.effect(
           return [[prev, next] as const, next];
         });
         if (haveProvidersChanged(previousProviders, providers)) {
-          yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
+          yield* publishProviders(yield* Ref.get(providersRef));
         }
         return providers;
       },
@@ -1259,7 +1366,7 @@ export const layer = Layer.effect(
             },
           );
           if (haveProvidersChanged(previousProviders, providers)) {
-            yield* PubSub.publish(changesPubSub, providers);
+            yield* publishProviders(providers);
           }
         }
 
@@ -1371,7 +1478,7 @@ export const layer = Layer.effect(
           },
         );
         if (haveProvidersChanged(previousProviders, providers)) {
-          yield* PubSub.publish(changesPubSub, providers);
+          yield* publishProviders(providers);
         }
         MutableRef.update(maintenanceActionStatesRef, (previous) => {
           const next = new Map(previous);
@@ -1403,6 +1510,19 @@ export const layer = Layer.effect(
       fallbackProviders.filter((_, index) => !awaitingFirstCheck.has(bootInstances[index]!)),
       { publish: false },
     );
+    yield* Stream.runForEach(settingsChanges, (settings) =>
+      Effect.gen(function* () {
+        const providers = yield* Ref.get(providersRef);
+        const shown = projectProviders(providers);
+        const changedAt = yield* DateTime.now;
+        MutableRef.update(hiddenOptionsRef, (hidden) =>
+          nextHiddenOptions(hidden, settings, changedAt),
+        );
+        if (haveProvidersChanged(shown, projectProviders(providers))) {
+          yield* publishProviders(yield* Ref.get(providersRef));
+        }
+      }),
+    ).pipe(Effect.forkScoped);
     const instanceChanges = yield* instanceRegistry.subscribeChanges;
     yield* syncLiveSources;
     yield* Stream.runForEach(
@@ -1431,7 +1551,7 @@ export const layer = Layer.effect(
       }).pipe(
         Effect.tap(([previousProviders, nextProviders]) =>
           haveProvidersChanged(previousProviders, nextProviders)
-            ? PubSub.publish(changesPubSub, nextProviders)
+            ? publishProviders(nextProviders)
             : Effect.void,
         ),
         Effect.map(([, nextProviders]) => nextProviders),
@@ -1822,24 +1942,45 @@ export const layer = Layer.effect(
       if (instance) yield* refreshOneUsage(instance, fresh);
     });
 
+    const resolveEffectiveModelSelection: ProviderRegistry["Service"]["resolveEffectiveModelSelection"] =
+      ({ selection, cwd }) =>
+        Ref.get(providersRef).pipe(
+          Effect.map((providers) => {
+            const rawProvider = providers.find(
+              (provider) => provider.instanceId === selection.instanceId,
+            );
+            return rawProvider === undefined
+              ? selection
+              : resolveEffectiveModelSelectionForHiddenOptions({
+                  selection,
+                  rawProvider,
+                  hiddenOptionValues: MutableRef.get(hiddenOptionsRef).get(selection.instanceId)
+                    ?.values,
+                  cwd,
+                });
+          }),
+        );
+
+    const recoverAndProject = (
+      result: Effect.Effect<ReadonlyArray<ServerProvider>, ProviderDriverError>,
+    ) => result.pipe(Effect.catchCause(recoverRefreshFailure), Effect.map(projectProviders));
+
     return {
-      getProviders: Ref.get(providersRef),
-      refresh: (provider?: ProviderDriverKind) =>
-        refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
+      getProviders: Ref.get(providersRef).pipe(Effect.map(projectProviders)),
+      resolveEffectiveModelSelection,
+      refresh: (provider?: ProviderDriverKind) => recoverAndProject(refresh(provider)),
       refreshInstance: (instanceId: ProviderInstanceId) =>
-        refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+        recoverAndProject(refreshInstance(instanceId)),
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
-        reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
-      rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(
-        Effect.catchCause(recoverRefreshFailure),
-      ),
+        recoverAndProject(reloadSecretsAndRefresh(instanceId)),
+      rebuildMissingAndRefresh: recoverAndProject(rebuildMissingAndRefresh()),
       applySecretAndRefresh: (reference: SecretReference, value: string) =>
-        applySecretAndRefresh(reference, value).pipe(Effect.catchCause(recoverRefreshFailure)),
-      refreshWorkspaceSnapshot: (input) =>
-        refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
+        recoverAndProject(applySecretAndRefresh(reference, value)),
+      refreshWorkspaceSnapshot: (input) => recoverAndProject(refreshWorkspaceSnapshot(input)),
       rescanWorkspace,
       prepareUpdate,
-      refreshAfterUpdate,
+      refreshAfterUpdate: (provider, selectedInstanceId) =>
+        refreshAfterUpdate(provider, selectedInstanceId).pipe(Effect.map(projectProviders)),
       preloadAdapter: (instanceId) => preloadAdapter(instanceId).pipe(Effect.asVoid),
       runtimeModeLimits,
       invalidateModelCaches,
@@ -1853,7 +1994,8 @@ export const layer = Layer.effect(
           Effect.asVoid,
         ),
       getProviderMaintenanceCapabilitiesForInstance,
-      setProviderMaintenanceActionState,
+      setProviderMaintenanceActionState: (input) =>
+        setProviderMaintenanceActionState(input).pipe(Effect.map(projectProviders)),
       get streamChanges() {
         return Stream.fromPubSub(changesPubSub);
       },
@@ -1865,6 +2007,9 @@ export const layerEmpty: Layer.Layer<ProviderRegistry> = Layer.succeed(
   ProviderRegistry,
   ProviderRegistry.of({
     getProviders: Effect.succeed([]),
+    resolveEffectiveModelSelection: Effect.fn("ProviderRegistry.resolveEffectiveModelSelection")(
+      ({ selection }) => Effect.succeed(selection),
+    ),
     preloadAdapter: Effect.fn("ProviderRegistry.preloadAdapter")(() => Effect.void),
     refresh: Effect.fn("ProviderRegistry.refresh")(() => Effect.succeed([])),
     refreshInstance: Effect.fn("ProviderRegistry.refreshInstance")(() => Effect.succeed([])),

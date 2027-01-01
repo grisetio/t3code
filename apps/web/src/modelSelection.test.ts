@@ -82,6 +82,7 @@ describe("instance-scoped model selection", () => {
         [ProviderInstanceId.make("claudeAgent")]: {
           hiddenModels: ["claude-opus-4-6"],
           modelOrder: [],
+          hiddenOptionValues: {},
         },
       },
     };
@@ -262,7 +263,7 @@ describe("instance-scoped model selection", () => {
     const settings: UnifiedSettings = {
       ...settingsWithProviderInstances(),
       providerModelPreferences: {
-        [instanceId]: { hiddenModels: ["gpt-6.1-sol"], modelOrder: [] },
+        [instanceId]: { hiddenModels: ["gpt-6.1-sol"], modelOrder: [], hiddenOptionValues: {} },
       },
     };
     const state = deriveEffectiveComposerModelState({
@@ -598,7 +599,11 @@ describe("default model settings and new-thread composer parity", () => {
       const settings: UnifiedSettings = {
         ...settingsWithProviderInstances(),
         providerModelPreferences: {
-          [instanceId]: { hiddenModels: visibility === "hidden" ? [model] : [], modelOrder: [] },
+          [instanceId]: {
+            hiddenModels: visibility === "hidden" ? [model] : [],
+            modelOrder: [],
+            hiddenOptionValues: {},
+          },
         },
       };
       // ChatView builds the local draft with the project default as its thread selection.

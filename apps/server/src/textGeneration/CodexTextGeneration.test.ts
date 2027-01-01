@@ -219,24 +219,37 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
       models: ["gpt-5.6-luna", "gpt-6-astra"],
       defaultModel: "gpt-6-astra",
       expected: "gpt-6-astra",
+      expectedEffort: "low",
     },
-    { selectedModel: "gpt-6-luna", models: [], expected: "gpt-6-luna" },
+    {
+      selectedModel: "gpt-6-astra",
+      effort: "medium",
+      models: ["gpt-5.6-luna", "gpt-6-astra"],
+      defaultModel: "gpt-6-astra",
+      expected: "gpt-6-astra",
+      expectedEffort: "medium",
+    },
+    { selectedModel: "gpt-6-luna", models: [], expected: "gpt-6-luna", expectedEffort: "low" },
   ])(
-    "dispatches $expected for $selectedModel from $models",
-    ({ selectedModel, models, defaultModel, expected }) =>
+    "dispatches $expected at $expectedEffort effort for $selectedModel from $models",
+    ({ selectedModel, effort, models, defaultModel, expected, expectedEffort }) =>
       withFakeCodexEnv(
         {
           output: JSON.stringify({ title: "Live title" }),
           models,
           ...(defaultModel ? { defaultModel } : {}),
-          requireArg: `--model ${expected}`,
+          requireArg: `--model ${expected} --config model_reasoning_effort="${expectedEffort}"`,
         },
         (textGeneration) =>
           Effect.gen(function* () {
             const result = yield* textGeneration.generateThreadTitle({
               cwd: process.cwd(),
               message: "Describe this change",
-              modelSelection: createModelSelection(ProviderInstanceId.make("codex"), selectedModel),
+              modelSelection: createModelSelection(
+                ProviderInstanceId.make("codex"),
+                selectedModel,
+                effort ? [{ id: "reasoningEffort", value: effort }] : undefined,
+              ),
             });
             expect(result.title).toBe("Live title");
           }),

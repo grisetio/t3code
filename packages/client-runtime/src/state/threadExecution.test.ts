@@ -29,6 +29,7 @@ import {
   deriveResumableRunId,
   deriveThreadActivityRun,
   deriveThreadRuntime,
+  formatModelSelectionEffort,
   formatSelectedEffort,
   isBackgroundWorkStopPending,
   presentRunStop,
@@ -432,6 +433,17 @@ describe("formatSelectedEffort", () => {
     expect(formatSelectedEffort(selection("effort", "xhigh"), descriptors)).toBe("Extra High");
     expect(formatSelectedEffort(selection("effort", "legacy"), descriptors)).toBe("legacy");
     expect(formatSelectedEffort(selection("thinking", "high"))).toBe("high");
+    // A saved value the user has since hidden has no label in the catalog.
+    const models = [
+      {
+        slug: "pi-model",
+        name: "Pi",
+        isCustom: false,
+        capabilities: { optionDescriptors: descriptors },
+      },
+    ];
+    expect(formatModelSelectionEffort(selection("effort", "xhigh"), models)).toBe("Extra High");
+    expect(formatModelSelectionEffort(selection("effort", "max"), models)).toBeNull();
   });
 });
 

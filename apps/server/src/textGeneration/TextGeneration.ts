@@ -2,14 +2,21 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { TextGenerationError } from "@t3tools/contracts/git";
+import { DEFAULT_TEXT_GENERATION_REASONING_EFFORT } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { isProviderAvailable, isProviderTextGenerationCapable } from "@t3tools/contracts/server";
+import {
+  isProviderAvailable,
+  isProviderTextGenerationCapable,
+  type ServerProvider,
+} from "@t3tools/contracts/server";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
+import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import {
   defaultTextGenerationModel,
   fallbackTextGenerationModelSelection,
@@ -19,9 +26,11 @@ import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textG
 
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SensitiveAccountPolicy from "../provider/SensitiveAccountPolicy.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import { resolveCodexTextGenerationModel } from "./CodexTextGeneration.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -53,6 +62,9 @@ type TextGenerationOp =
   | "generateReviewGuide"
   | "generateTranscriptionPostProcessing";
 
+/** Without a picked effort these write at the helper text default, not at the model's own. */
+const HELPER_EFFORT_DRIVERS: ReadonlySet<string> = new Set(["codex", "muse"]);
+
 const resolveInstance = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
   operation: TextGenerationOp,
@@ -79,6 +91,62 @@ export const make = Effect.gen(function* () {
   const sensitiveAccounts = yield* SensitiveAccountPolicy.SensitiveAccountPolicy;
   const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
   const textGenerators = yield* TextGenerators.TextGenerators;
+  const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+  /** `selection` without option values the user hid, which the generators' own catalogs still list. */
+  const effectiveSelection = Effect.fn("TextGeneration.effectiveSelection")(function* (
+    selection: ModelSelection,
+    snapshot: ServerProvider | undefined,
+    cwd: string,
+  ): Effect.fn.Return<ModelSelection> {
+    if (Option.isNone(providerRegistry)) return selection;
+    const driver = snapshot?.driver;
+    const customModels =
+      driver === "codex"
+        ? yield* serverSettings.getSettings.pipe(
+            Effect.map(
+              (settings) =>
+                (
+                  settings.providerInstances[selection.instanceId]?.config as
+                    | { readonly customModels?: unknown }
+                    | undefined
+                )?.customModels,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+    const codexTarget =
+      snapshot?.driver === "codex"
+        ? resolveCodexTextGenerationModel({
+            models: snapshot.models,
+            customModels,
+            requestedModel: selection.model,
+          })
+        : undefined;
+    // Codex drops options chosen for an unavailable slug and falls back to the helper effort.
+    const targetSelection =
+      codexTarget === undefined || codexTarget.model === selection.model
+        ? selection
+        : codexTarget.fellBack
+          ? { instanceId: selection.instanceId, model: codexTarget.model }
+          : { ...selection, model: codexTarget.model };
+    const stated =
+      driver !== undefined &&
+      HELPER_EFFORT_DRIVERS.has(driver) &&
+      getModelSelectionStringOptionValue(targetSelection, "reasoningEffort") === undefined
+        ? {
+            ...targetSelection,
+            options: [
+              ...(targetSelection.options ?? []),
+              { id: "reasoningEffort", value: DEFAULT_TEXT_GENERATION_REASONING_EFFORT },
+            ],
+          }
+        : targetSelection;
+    const effective = yield* providerRegistry.value.resolveEffectiveModelSelection({
+      selection: stated,
+      cwd,
+    });
+    return effective === stated ? selection : effective;
+  });
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     cwd: string,
@@ -240,10 +308,15 @@ export const make = Effect.gen(function* () {
           "No text generation provider is available. Enable a provider that can generate text in Settings → Providers.",
       });
     }
+    const runsOn = yield* effectiveSelection(
+      selection,
+      snapshots.find((provider) => provider.instanceId === selection.instanceId),
+      cwd,
+    );
     return yield* installationGate.execute(
       selection.instanceId,
       resolveInstance(registry, operation, selection.instanceId).pipe(
-        Effect.flatMap((service) => invoke(service, selection)),
+        Effect.flatMap((service) => invoke(service, runsOn)),
       ),
     );
   });

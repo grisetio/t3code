@@ -380,6 +380,27 @@ describe("server model preferences", () => {
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
   });
+
+  it("keeps hidden option values and tells an unset patch field from a cleared one", () => {
+    const lists = { hiddenModels: [], modelOrder: [] };
+    const hiddenOptionValues = { "gpt-6.3-astra": { reasoningEffort: ["max", "ultra"] } };
+    const settings = decodeServerSettings({
+      providerModelPreferences: { codex: {}, codex_work: { ...lists, hiddenOptionValues } },
+    });
+    expect(settings.providerModelPreferences).toEqual({
+      codex: { ...lists, hiddenOptionValues: {} },
+      codex_work: { ...lists, hiddenOptionValues },
+    });
+    expect(decodeServerSettings(encodeServerSettings(settings))).toEqual(settings);
+
+    for (const codex of [lists, { ...lists, hiddenOptionValues: {} }]) {
+      const patch = {
+        providerModelPreferences: { codex },
+        migrateModelPreferences: { providerModelPreferences: { codex } },
+      };
+      expect(decodeServerSettingsPatch(patch)).toStrictEqual(patch);
+    }
+  });
 });
 
 it.each(["chatgpt", "openai"])(

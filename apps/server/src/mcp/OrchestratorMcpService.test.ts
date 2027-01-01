@@ -52,6 +52,7 @@ import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { filterProviderHiddenOptionValues } from "@t3tools/shared/hiddenOptionValues";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -5160,6 +5161,349 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         }
       }),
   );
+
+  describe("option values the user hid", () => {
+    const claudeId = ProviderInstanceId.make("claudeAgent");
+    const effortModel = (input: {
+      readonly slug: string;
+      readonly alias: string;
+      readonly optionId: string;
+      readonly efforts: ReadonlyArray<string>;
+      readonly default: string;
+      readonly tiers?: boolean;
+    }): ServerProvider["models"][number] => ({
+      slug: input.slug,
+      name: input.slug,
+      isCustom: false,
+      aliases: [input.alias],
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: input.optionId,
+            label: "Reasoning",
+            type: "select",
+            role: "reasoning",
+            options: input.efforts.map((id) => ({
+              id,
+              label: id,
+              ...(id === input.default ? { isDefault: true } : {}),
+            })),
+          },
+          ...(input.tiers
+            ? [
+                {
+                  id: "serviceTier",
+                  label: "Service Tier",
+                  type: "select" as const,
+                  options: [
+                    { id: "default", label: "Standard", isDefault: true },
+                    { id: "priority", label: "Fast" },
+                  ],
+                },
+              ]
+            : []),
+        ],
+      },
+    });
+    const catalog = [
+      {
+        instanceId: claudeId,
+        driver: "claudeAgent",
+        optionId: "effort",
+        hidden: ["max"],
+        rejected: ["claude-opus-5-6"],
+        shown: { values: ["low", "high", "xhigh"], default: "high" },
+        model: effortModel({
+          slug: "claude-opus-5-6",
+          alias: "opus",
+          optionId: "effort",
+          efforts: ["low", "high", "xhigh", "max"],
+          default: "high",
+        }),
+      },
+      {
+        instanceId: codexInstanceId,
+        driver: "codex",
+        optionId: "reasoningEffort",
+        hidden: ["xhigh", "max", "ultra", "persistent"],
+        rejected: ["gpt-6.3-astra", "astra"],
+        shown: { values: ["medium", "high"], default: "high" },
+        model: effortModel({
+          slug: "gpt-6.3-astra",
+          alias: "astra",
+          optionId: "reasoningEffort",
+          efforts: ["medium", "high", "xhigh", "max", "ultra", "persistent"],
+          default: "xhigh",
+          tiers: true,
+        }),
+      },
+      {
+        instanceId: antigravityInstanceId,
+        driver: "antigravity",
+        optionId: "thinking_level",
+        hidden: ["xhigh"],
+        rejected: ["gemini-4-neon"],
+        shown: { values: ["low", "high"], default: "high" },
+        model: effortModel({
+          slug: "gemini-4-neon",
+          alias: "neon",
+          optionId: "thinking_level",
+          efforts: ["low", "high", "xhigh"],
+          default: "xhigh",
+        }),
+      },
+    ];
+    // What ProviderRegistry hands out while these values are hidden.
+    const providers = catalog.map(({ instanceId, driver, model, optionId, hidden }) =>
+      filterProviderHiddenOptionValues(
+        {
+          ...providerSnapshot({ instanceId, driver: ProviderDriverKind.make(driver) }),
+          models: [model],
+        },
+        { [model.slug]: { [optionId]: hidden } },
+      ),
+    );
+    const delegationFrom = (
+      parent: ModelSelection,
+      overrides: Omit<McpServiceOverrides, "wrapThreads"> = { providers },
+    ) => {
+      const commands: Array<OrchestrationV2ServerCommand> = [];
+      const task = makeSubagent({
+        id: taskId,
+        threadId: parentThreadId,
+        childThreadId,
+        providerInstanceId: codexInstanceId,
+        model: "gpt-6.3-astra",
+        status: "running",
+      });
+      const layer = layerOrchestratorMcp({
+        ...overrides,
+        adapterInstanceIds: [...catalog.map(({ instanceId }) => instanceId), parent.instanceId],
+        wrapThreads: (real) =>
+          ThreadManagementService.ThreadManagementService.of({
+            ...real,
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(commands.length > 0 ? [task] : [], parent)
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: 1, storedEvents: [subagentUpdatedEvent(1, task)] };
+              }),
+          }),
+      });
+      const delegate = Effect.fnUntraced(function* (target: typeof OrchestratorMcpTarget.Encoded) {
+        commands.length = 0;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.delegateTask(scope, {
+          task: "Review the change.",
+          target: yield* decodeTarget(target),
+          mode: "async",
+          clientRequestId: JSON.stringify(target),
+        });
+        return (commands[0] as { modelSelection: ModelSelection }).modelSelection;
+      });
+      return { layer, delegate, commands };
+    };
+
+    it.effect("are neither advertised, accepted nor inherited", () =>
+      Effect.gen(function* () {
+        const project = makeProject({ id: projectId, workspaceRoot: "/repo/mcp-providers" });
+        const upserted: Array<ScheduledTaskUpsertInput> = [];
+        const scheduled: ScheduledTask = {
+          id: ScheduledTaskId.make("scheduled-task:hidden-options"),
+          title: "Check the build",
+          prompt: "Check the build",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 3_600_000 },
+          projectId,
+          threadId: parentThreadId,
+          sendMode: "queue",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: codexInstanceId, model: "astra" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+          createdAt: "2026-10-05T00:00:00.000Z",
+          updatedAt: "2026-10-05T00:00:00.000Z",
+          nextRunAt: null,
+          lastRunAt: null,
+          lastRunStatus: "never",
+          lastRunError: null,
+          runCount: 0,
+        };
+        const { layer, delegate, commands } = delegationFrom(
+          {
+            instanceId: codexInstanceId,
+            model: "astra",
+            options: [
+              { id: "reasoningEffort", value: "ultra" },
+              { id: "serviceTier", value: "fast" },
+            ],
+          },
+          {
+            providers,
+            settings: {
+              defaultModelSelection: {
+                instanceId: claudeId,
+                model: "claude-opus-5-6",
+                options: [{ id: "effort", value: "max" }],
+              },
+            },
+            wrapProjects: (real) =>
+              ProjectService.ProjectService.of({
+                ...real,
+                getById: () => Effect.succeedSome(project),
+              }),
+            wrapScheduledTasks: (real) =>
+              ScheduledTaskService.ScheduledTaskService.of({
+                ...real,
+                list: () => Effect.succeed({ tasks: [] }),
+                upsert: (input) =>
+                  Effect.sync(() => {
+                    upserted.push(input);
+                    return { task: scheduled };
+                  }),
+              }),
+          },
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const capabilities = yield* service.capabilities(scope);
+          const inherited = [{ id: "serviceTier", value: "priority" }];
+          assert.deepEqual(capabilities.inheritedOptions, inherited);
+          for (const entry of catalog) {
+            const { instanceId, optionId, shown } = entry;
+            const advertised = capabilities.providers.find(
+              ({ providerInstanceId }) => providerInstanceId === instanceId,
+            );
+            assert.deepEqual(advertised?.models[0]?.options?.[0], { id: optionId, ...shown });
+
+            for (const model of entry.rejected) {
+              for (const value of entry.hidden) {
+                const refused = yield* delegate({
+                  providerInstanceId: instanceId,
+                  model,
+                  options: { [optionId]: value },
+                }).pipe(Effect.flip);
+                assert.deepInclude(refused, { code: "invalid_request" });
+                assert.include(refused.message, `must be one of: ${shown.values.join(", ")}.`);
+              }
+            }
+            const picked = yield* delegate({
+              providerInstanceId: instanceId,
+              model: entry.model.slug,
+              options: { [optionId]: "high" },
+            });
+            assert.equal(picked.options?.find(({ id }) => id === optionId)?.value, "high");
+          }
+          // The level an older Antigravity id ends in is the same hidden value.
+          commands.length = 0;
+          const suffixed = yield* delegate({
+            providerInstanceId: antigravityInstanceId,
+            model: "gemini-4-neon-xhigh",
+          }).pipe(Effect.flip);
+          assert.deepInclude(suffixed, { code: "model_unavailable" });
+          assert.lengthOf(commands, 0);
+
+          assert.deepEqual(yield* delegate({}), {
+            instanceId: codexInstanceId,
+            model: "astra",
+            options: inherited,
+          });
+          // The user's saved default for this model holds the hidden effort.
+          assert.deepEqual(
+            yield* delegate({ providerInstanceId: claudeId, model: "claude-opus-5-6" }),
+            { instanceId: claudeId, model: "claude-opus-5-6", options: [] },
+          );
+
+          yield* service.scheduleTask(scope, {
+            prompt: "Check the build",
+            schedule: { type: "interval", everyMs: 3_600_000 },
+          });
+          assert.deepEqual(upserted[0]?.modelSelection, {
+            instanceId: codexInstanceId,
+            model: "astra",
+            options: inherited,
+          });
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("do not include one that only the thread's folder lists", () =>
+      Effect.gen(function* () {
+        const opencodeId = ProviderInstanceId.make("opencode");
+        const cwd = "/repo/mcp-providers";
+        const withAgents = (agents: ReadonlyArray<string>): ServerProvider["models"][number] => ({
+          slug: "oc/model",
+          name: "Model",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "agent",
+                label: "Agent",
+                type: "select",
+                options: agents.map((id) => ({ id, label: id })),
+              },
+            ],
+          },
+        });
+        const opencode: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: opencodeId,
+            driver: ProviderDriverKind.make("opencode"),
+          }),
+          models: [withAgents(["build"])],
+        };
+        const parent: ModelSelection = {
+          instanceId: opencodeId,
+          model: "oc/model",
+          options: [{ id: "agent", value: "reviewer" }],
+        };
+        const scanned: Array<string> = [];
+        const { layer, delegate } = delegationFrom(parent, {
+          wrapProjects: (real) =>
+            ProjectService.ProjectService.of({
+              ...real,
+              getById: () => Effect.succeedSome(makeProject({ id: projectId, workspaceRoot: cwd })),
+              workspaceScanDirectory: Effect.succeed,
+            }),
+          wrapProviderRegistry: (real) =>
+            ProviderRegistry.ProviderRegistry.of({
+              ...real,
+              getProviders: Effect.succeed([opencode]),
+              refreshWorkspaceSnapshot: (input) =>
+                Effect.sync(() => {
+                  scanned.push(input.cwd);
+                  return [
+                    {
+                      ...opencode,
+                      workspaceSnapshots: [
+                        {
+                          cwd,
+                          checkedAt: opencode.checkedAt,
+                          slashCommands: [],
+                          skills: [],
+                          models: [withAgents(["build", "reviewer"])],
+                        },
+                      ],
+                    },
+                  ];
+                }),
+            }),
+        });
+        assert.deepEqual(yield* delegate({}).pipe(Effect.provide(layer)), parent);
+        assert.deepEqual(scanned, [cwd]);
+      }),
+    );
+  });
 
   it.effect("a task may pick the agent's own mode only from a full-access parent", () =>
     Effect.gen(function* () {

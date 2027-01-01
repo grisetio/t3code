@@ -62,6 +62,7 @@ import {
 } from "../observability/Metrics.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as SensitiveAccountPolicy from "../provider/SensitiveAccountPolicy.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
@@ -634,6 +635,7 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
       const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
       const withEnvironmentReferences = Effect.fn(
         "ProviderSessionManagerV2.withEnvironmentReferences",
@@ -3230,16 +3232,58 @@ export const layerWithOptions = (
         },
       );
 
+      /**
+       * `input` with the selection its provider may run, without option values the user hid. Load
+       * keys use it too, so hiding a value reloads only the threads that ran on it.
+       */
+      const withEffectiveSelection = <
+        Input extends { readonly modelSelection?: ModelSelection | undefined },
+      >(
+        input: Input,
+        cwd: string | null | undefined,
+      ): Effect.Effect<Input> => {
+        const selection = input.modelSelection;
+        return selection === undefined || Option.isNone(providerRegistry)
+          ? Effect.succeed(input)
+          : providerRegistry.value
+              .resolveEffectiveModelSelection({ selection, cwd: cwd ?? undefined })
+              .pipe(
+                Effect.map((modelSelection) =>
+                  modelSelection === selection ? input : { ...input, modelSelection },
+                ),
+              );
+      };
+
       const decorateRuntime = (
         runtime: ProviderAdapter.ProviderAdapterSessionRuntime,
         eventSubscribers: LiveSessionEntry["eventSubscribers"],
         preparingCompactions: LiveSessionEntry["preparingCompactions"],
         readyCompactions: LiveSessionEntry["readyCompactions"],
+        openedCwd: LiveSessionEntry["openedCwd"],
       ): ProviderAdapter.ProviderAdapterSessionRuntime => {
         const providerSessionId = runtime.providerSessionId;
+        // Later calls for a thread, such as a steer, do not say which folder a shared session runs it in.
+        const cwdByThread = new Map<ThreadId, string | null>();
+        const withThreadSelection = <
+          Input extends {
+            readonly modelSelection?: ModelSelection | undefined;
+            readonly runtimePolicy?: ProviderAdapter.ProviderAdapterRuntimePolicy | undefined;
+          },
+        >(
+          threadId: ThreadId | null | undefined,
+          input: Input,
+        ) => {
+          if (threadId && input.runtimePolicy !== undefined) {
+            cwdByThread.set(threadId, input.runtimePolicy.cwd);
+          }
+          const cwd =
+            input.runtimePolicy?.cwd ?? (threadId ? cwdByThread.get(threadId) : undefined);
+          return withEffectiveSelection(input, cwd === undefined ? openedCwd : cwd);
+        };
         const prepareCompaction = runtime.prepareCompaction;
         const applyPreparedCompaction = runtime.applyPreparedCompaction;
         const discardPreparedCompaction = runtime.discardPreparedCompaction;
+        const applyModelSelection = runtime.applyModelSelection;
         const releaseReadyCompaction = (
           prepared: ProviderAdapter.ProviderAdapterPreparedCompaction,
         ) =>
@@ -3349,33 +3393,38 @@ export const layerWithOptions = (
           events: Stream.unwrap(
             subscribeEvents().pipe(Effect.map((subscription) => subscription.events)),
           ),
-          ensureThread: (input) =>
+          ensureThread: (requested) =>
             observeActivity(
               providerSessionId,
               ensureThreadAttached({
                 providerSessionId,
-                threadId: input.threadId,
+                threadId: requested.threadId,
                 providerInstanceId: runtime.instanceId,
               }),
             ).pipe(
-              Effect.andThen(runtime.ensureThread(input)),
-              Effect.tap((providerThread) =>
-                markProviderThreadLoaded({
-                  providerSessionId,
-                  threadId: input.threadId,
-                  providerThreadKey: providerThreadLoadKey({
-                    runtime,
-                    providerThread,
-                    modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
-                  }),
-                }),
+              Effect.andThen(withThreadSelection(requested.threadId, requested)),
+              Effect.flatMap((input) =>
+                runtime.ensureThread(input).pipe(
+                  Effect.tap((providerThread) =>
+                    markProviderThreadLoaded({
+                      providerSessionId,
+                      threadId: input.threadId,
+                      providerThreadKey: providerThreadLoadKey({
+                        runtime,
+                        providerThread,
+                        modelSelection: input.modelSelection,
+                        runtimePolicy: input.runtimePolicy,
+                      }),
+                    }),
+                  ),
+                ),
               ),
             ),
-          resumeThread: (input) => {
-            const threadId = input.threadId ?? input.providerThread.appThreadId;
+          resumeThread: Effect.fnUntraced(function* (requested) {
+            const threadId = requested.threadId ?? requested.providerThread.appThreadId;
+            const input = yield* withThreadSelection(threadId, requested);
             if (threadId === null || threadId === undefined) {
-              return runtime.resumeThread(input);
+              return yield* runtime.resumeThread(input);
             }
             const providerThreadKey = providerThreadLoadKey({
               runtime,
@@ -3385,7 +3434,7 @@ export const layerWithOptions = (
                 : { modelSelection: input.modelSelection }),
               ...(input.runtimePolicy === undefined ? {} : { runtimePolicy: input.runtimePolicy }),
             });
-            return observeActivity(
+            return yield* observeActivity(
               providerSessionId,
               ensureThreadAttached({
                 providerSessionId,
@@ -3436,39 +3485,46 @@ export const layerWithOptions = (
                 }),
               ),
             );
-          },
-          forkThread: (input) =>
+          }),
+          forkThread: (requested) =>
             observeActivity(
               providerSessionId,
               ensureThreadAttached({
                 providerSessionId,
-                threadId: input.targetThreadId,
+                threadId: requested.targetThreadId,
                 providerInstanceId: runtime.instanceId,
               }),
             ).pipe(
-              Effect.andThen(runtime.forkThread(input)),
-              Effect.tap((providerThread) =>
-                markProviderThreadLoaded({
-                  providerSessionId,
-                  threadId: input.targetThreadId,
-                  providerThreadKey: providerThreadLoadKey({
-                    runtime,
-                    providerThread,
-                    ...(input.modelSelection === undefined
-                      ? {}
-                      : { modelSelection: input.modelSelection }),
-                    ...(input.runtimePolicy === undefined
-                      ? {}
-                      : { runtimePolicy: input.runtimePolicy }),
-                  }),
-                }),
+              Effect.andThen(withThreadSelection(requested.targetThreadId, requested)),
+              Effect.flatMap((input) =>
+                runtime.forkThread(input).pipe(
+                  Effect.tap((providerThread) =>
+                    markProviderThreadLoaded({
+                      providerSessionId,
+                      threadId: input.targetThreadId,
+                      providerThreadKey: providerThreadLoadKey({
+                        runtime,
+                        providerThread,
+                        ...(input.modelSelection === undefined
+                          ? {}
+                          : { modelSelection: input.modelSelection }),
+                        ...(input.runtimePolicy === undefined
+                          ? {}
+                          : { runtimePolicy: input.runtimePolicy }),
+                      }),
+                    }),
+                  ),
+                ),
               ),
             ),
           startTurn: (input) =>
             busyTurn(input, () =>
               prepareTextCache(input.message.attachments).pipe(
                 Effect.andThen(agentFeedbackMode),
-                Effect.flatMap((agentFeedback) => runtime.startTurn({ ...input, agentFeedback })),
+                Effect.flatMap((agentFeedback) =>
+                  withThreadSelection(input.threadId, { ...input, agentFeedback }),
+                ),
+                Effect.flatMap((turn) => runtime.startTurn(turn)),
                 turnMetrics("send", input.modelSelection.model),
               ),
             ),
@@ -3479,8 +3535,9 @@ export const layerWithOptions = (
                   busyTurn(input, () =>
                     agentFeedbackMode.pipe(
                       Effect.flatMap((agentFeedback) =>
-                        runtime.resumeTurn!({ ...input, agentFeedback }),
+                        withThreadSelection(input.threadId, { ...input, agentFeedback }),
                       ),
+                      Effect.flatMap((turn) => runtime.resumeTurn!(turn)),
                       turnMetrics("resume", input.modelSelection.model),
                     ),
                   ),
@@ -3492,8 +3549,9 @@ export const layerWithOptions = (
                   busyTurn(input, () =>
                     agentFeedbackMode.pipe(
                       Effect.flatMap((agentFeedback) =>
-                        runtime.compactThread!({ ...input, agentFeedback }),
+                        withThreadSelection(input.threadId, { ...input, agentFeedback }),
                       ),
+                      Effect.flatMap((turn) => runtime.compactThread!(turn)),
                       turnMetrics("compact", input.modelSelection.model),
                     ),
                   ),
@@ -3505,7 +3563,8 @@ export const layerWithOptions = (
                   Effect.acquireUseRelease(
                     Ref.update(preparingCompactions, (count) => count + 1),
                     () =>
-                      prepareCompaction(input).pipe(
+                      withThreadSelection(input.providerThread.appThreadId, input).pipe(
+                        Effect.flatMap(prepareCompaction),
                         // Only an applied or discarded copy says it is done. Pi's extension takes its copy unseen.
                         Effect.tap((prepared) =>
                           prepared === null || applyPreparedCompaction === undefined
@@ -3522,7 +3581,8 @@ export const layerWithOptions = (
             ? {}
             : {
                 applyPreparedCompaction: (input) =>
-                  applyPreparedCompaction(input).pipe(
+                  withThreadSelection(input.providerThread.appThreadId, input).pipe(
+                    Effect.flatMap(applyPreparedCompaction),
                     Effect.ensuring(releaseReadyCompaction(input.prepared)),
                   ),
               }),
@@ -3537,8 +3597,19 @@ export const layerWithOptions = (
           steerTurn: (input) =>
             observeActivity(providerSessionId, touchActivity(providerSessionId)).pipe(
               Effect.andThen(prepareTextCache(input.message.attachments)),
-              Effect.andThen(runtime.steerTurn(input).pipe(turnMetrics("steer"))),
+              Effect.andThen(withThreadSelection(input.threadId, input)),
+              Effect.flatMap((effective) =>
+                runtime.steerTurn(effective).pipe(turnMetrics("steer")),
+              ),
             ),
+          ...(applyModelSelection === undefined
+            ? {}
+            : {
+                applyModelSelection: (input) =>
+                  withThreadSelection(input.providerThread.appThreadId, input).pipe(
+                    Effect.flatMap(applyModelSelection),
+                  ),
+              }),
           // A provider starved of memory can stop answering, so no caller may wait on it unbounded.
           interruptTurn: (input) =>
             observeActivity(providerSessionId, touchActivity(providerSessionId)).pipe(
@@ -4413,13 +4484,14 @@ export const layerWithOptions = (
                   Effect.forkIn(sessionScope),
                 );
               }
+              const { modelSelection } = yield* withEffectiveSelection(input, cwd);
               const runtime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
                   adapter.openSession({
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
-                    modelSelection: input.modelSelection,
+                    modelSelection,
                     runtimePolicy: input.runtimePolicy,
                     initialTurnAllowsPromptSuggestions:
                       input.initialTurnAllowsPromptSuggestions === true,
@@ -4486,6 +4558,7 @@ export const layerWithOptions = (
                 eventSubscribers,
                 preparingCompactions,
                 readyCompactions,
+                cwd,
               );
               const shared =
                 runtime.providerSession.capabilities.sessions
@@ -4918,8 +4991,11 @@ export const layerWithOptions = (
               ),
             ),
         ),
-        forgetLoadedProviderThread: (input) =>
-          Ref.update(sessions, (current) => {
+        forgetLoadedProviderThread: Effect.fn(
+          "ProviderSessionManagerV2.forgetLoadedProviderThread",
+        )(function* (requested) {
+          const input = yield* withEffectiveSelection(requested, requested.runtimePolicy.cwd);
+          yield* Ref.update(sessions, (current) => {
             const key = sessionKey(input.providerSessionId);
             const entry = current.get(key);
             // Only the matching load: a different key belongs to a later load of this thread.
@@ -4933,7 +5009,8 @@ export const layerWithOptions = (
             const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
             loadedProviderThreadKeyByThread.delete(input.threadId);
             return new Map(current).set(key, { ...entry, loadedProviderThreadKeyByThread });
-          }),
+          });
+        }),
         // Stored suggestions can outlive a deleted thread, so check the thread before serving one.
         subscribePromptSuggestion: (threadId) =>
           SubscriptionRef.changes(promptSuggestionStore).pipe(

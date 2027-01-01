@@ -11,17 +11,21 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2Command,
 } from "@t3tools/contracts/orchestrationV2";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { isKnownReasoningEffortLevel } from "@t3tools/shared/hiddenOptionValues";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import {
   dispatchFailure,
   newCommandId,
@@ -32,6 +36,8 @@ import {
 import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
+import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
@@ -317,23 +323,105 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
     writesThread((input) =>
       Effect.gen(function* () {
-        const modelSelection = yield* required(input.modelSelection, "modelSelection");
+        const requested = yield* required(input.modelSelection, "modelSelection");
         const {
           threads,
           projection: { thread },
         } = yield* readThread(input.threadId);
-        const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-        yield* refuseAgentModePick({
-          callerRuntimeMode: (yield* readCaller()).limits.runtimeMode,
-          picked: modelSelection.options,
-          descriptors: providerOptionDescriptors(
-            providers.find((provider) => provider.instanceId === modelSelection.instanceId),
-          ),
-          held:
-            thread.modelSelection.instanceId === modelSelection.instanceId
-              ? thread.modelSelection.options
-              : undefined,
+        const { instanceId, model, options } = requested;
+        const callerRuntimeMode = (yield* readCaller()).limits.runtimeMode;
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        const projects = yield* ProjectService.ProjectService;
+        const cwd = yield* threadWorkspaceRoot(thread.id);
+        const validateSelection = Effect.fn("mcp.validateConfiguredModelSelection")(function* (
+          providers: ReadonlyArray<ServerProvider>,
+        ): Effect.fn.Return<ModelSelection, OrchestratorMcpFailure> {
+          const provider = OrchestrationMcp.withWorkspaceModels(providers, cwd).find(
+            (candidate) => candidate.instanceId === instanceId,
+          );
+          yield* refuseAgentModePick({
+            callerRuntimeMode,
+            picked: options,
+            descriptors: providerOptionDescriptors(provider),
+            held:
+              thread.modelSelection.instanceId === instanceId
+                ? thread.modelSelection.options
+                : undefined,
+          });
+          if (provider === undefined) return requested;
+          const suffixed = OrchestrationMcp.antigravitySuffixedModel(provider, model);
+          const catalogModel = OrchestrationMcp.modelCatalogSwitchedByOptions(
+            provider,
+            model,
+            options,
+          );
+          let descriptorModel =
+            catalogModel ??
+            (suffixed === undefined
+              ? undefined
+              : OrchestrationMcp.advertisedModel(provider, suffixed.model));
+          let optionsToValidate = options;
+          if (
+            descriptorModel === undefined &&
+            provider.driver === "antigravity" &&
+            OrchestrationMcp.advertisedModel(provider, model) === undefined
+          ) {
+            const effective = yield* registry.resolveEffectiveModelSelection({
+              selection: requested,
+              cwd,
+            });
+            const resolvedFamily =
+              effective.model !== model && model.startsWith(`${effective.model}-`)
+                ? OrchestrationMcp.advertisedModel(provider, effective.model)
+                : [...provider.models]
+                    .filter((candidate) => model.startsWith(`${candidate.slug}-`))
+                    .toSorted((left, right) => right.slug.length - left.slug.length)
+                    .find((candidate) =>
+                      isKnownReasoningEffortLevel(model.slice(candidate.slug.length + 1)),
+                    );
+            const thinking = resolvedFamily?.capabilities?.optionDescriptors?.find(
+              (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
+            );
+            if (resolvedFamily !== undefined && thinking?.type === "select") {
+              descriptorModel = resolvedFamily;
+              const suffix = model.slice(resolvedFamily.slug.length + 1);
+              optionsToValidate = [
+                { id: thinking.id, value: suffix },
+                ...(options?.filter((option) => option.id !== thinking.id) ?? []),
+              ];
+            }
+          }
+          const validated = yield* OrchestrationMcp.validateModelOptions(
+            provider,
+            model,
+            optionsToValidate,
+            descriptorModel,
+          );
+          return validated === undefined || validated === options
+            ? requested
+            : { ...requested, options: validated };
         });
+        const checked = validateSelection(yield* registry.getProviders);
+        const modelSelection = yield* cwd === undefined
+          ? checked
+          : checked.pipe(
+              // The folder can offer options, such as its own agents, that the machine's models lack.
+              Effect.catchIf(
+                (error) => error.code === "invalid_request",
+                () =>
+                  projects.workspaceScanDirectory(cwd).pipe(
+                    Effect.flatMap((scanCwd) =>
+                      registry.refreshWorkspaceSnapshot({
+                        instanceId,
+                        cwd,
+                        scanCwd,
+                        modelsOnly: true,
+                      }),
+                    ),
+                    Effect.flatMap(validateSelection),
+                  ),
+              ),
+            );
         const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
         const result = yield* threads
           .dispatch({ type, threadId: thread.id, commandId: yield* newCommandId(), modelSelection })

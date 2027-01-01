@@ -584,26 +584,26 @@ function capabilityModelOption(
 
 const ACP_DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
 
-const advertisedModel = (provider: ServerProvider, model: string) =>
+export const advertisedModel = (provider: ServerProvider, model: string) =>
   provider.models.find((candidate) => candidate.slug === model) ??
   provider.models.find((candidate) =>
     candidate.aliases?.some((alias) => alias.toLowerCase() === model.toLowerCase()),
   );
 
 /** Antigravity 1.3 IDs append the thinking level (`gemini-3.8-flash-high`); the agent still accepts them. */
-function antigravitySuffixedModel(provider: ServerProvider, model: string) {
+export function antigravitySuffixedModel(provider: ServerProvider, model: string) {
   if (provider.driver !== "antigravity" || advertisedModel(provider, model)) return;
-  const separator = model.lastIndexOf("-");
-  if (separator === -1) return;
-  const family = model.slice(0, separator);
-  const value = model.slice(separator + 1);
-  const thinking = provider.models
-    .find((candidate) => candidate.slug === family)
-    ?.capabilities?.optionDescriptors?.find(
+  const families = [...provider.models]
+    .filter((candidate) => model.startsWith(`${candidate.slug}-`))
+    .toSorted((left, right) => right.slug.length - left.slug.length);
+  for (const family of families) {
+    const value = model.slice(family.slug.length + 1);
+    const thinking = family.capabilities?.optionDescriptors?.find(
       (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
     );
-  if (thinking?.type === "select" && thinking.options.some((choice) => choice.id === value)) {
-    return { model: family, thinking: { id: thinking.id, value } };
+    if (thinking?.type === "select" && thinking.options.some((choice) => choice.id === value)) {
+      return { model: family.slug, thinking: { id: thinking.id, value } };
+    }
   }
 }
 
@@ -720,13 +720,48 @@ function providerConstraints(
   return constraints;
 }
 
-/** Older persisted selections or providers without descriptors can still hold options a model does not declare. */
+/**
+ * Saved options under the ids and values the model lists today. Older persisted selections can hold
+ * ones it never declared, and the user can since have hidden a value. Returns `options` itself when
+ * all of them still stand.
+ */
 function knownOptions(
   options: ReadonlyArray<ProviderOptionSelection> | undefined,
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
 ): ReadonlyArray<ProviderOptionSelection> | undefined {
   if (options === undefined || descriptors === undefined) return options;
-  return options.filter((option) => descriptors.some((descriptor) => descriptor.id === option.id));
+  const current =
+    withLegacyFastMode(withLegacyUltracodeEffort(descriptors, options), descriptors) ?? [];
+  const known = current.flatMap((option) => {
+    const descriptor = descriptors.find(({ id }) => id === option.id);
+    if (descriptor === undefined) return [];
+    if (descriptor.type !== "select" || descriptor.options.length === 0) return [option];
+    const value = listedServiceTier(descriptor, option.value) ?? option.value;
+    if (!descriptor.options.some(({ id }) => id === value)) return [];
+    return [value === option.value ? option : { ...option, value }];
+  });
+  return known.length === options.length &&
+    known.every((option, index) => option === options[index])
+    ? options
+    : known;
+}
+
+/** `selection` as work that inherits it starts: without options its model no longer offers. */
+export function withKnownOptions(
+  selection: ModelSelection,
+  providers: ReadonlyArray<ServerProvider>,
+  cwd: string | undefined,
+): ModelSelection {
+  const provider = withWorkspaceModels(providers, cwd).find(
+    ({ instanceId }) => instanceId === selection.instanceId,
+  );
+  const options = knownOptions(
+    selection.options,
+    provider && advertisedModel(provider, selection.model)?.capabilities?.optionDescriptors,
+  );
+  return options === undefined || options === selection.options
+    ? selection
+    : { ...selection, options };
 }
 
 const selectsModel = (selection: ModelSelection, provider: ServerProvider, model: string) =>
@@ -747,13 +782,7 @@ export function savedModelOptions(
     (selection) => selection !== null && selectsModel(selection, provider, model),
   );
   const descriptors = advertisedModel(provider, model)?.capabilities?.optionDescriptors;
-  return withoutAgentModePicks(
-    knownOptions(
-      withLegacyFastMode(withLegacyUltracodeEffort(descriptors, saved?.options), descriptors),
-      descriptors,
-    ),
-    descriptors ?? [],
-  );
+  return withoutAgentModePicks(knownOptions(saved?.options, descriptors), descriptors ?? []);
 }
 
 /** Skip checks without descriptors; reject duplicate IDs because consumers disagree on precedence. */
@@ -2273,6 +2302,19 @@ const make = Effect.gen(function* () {
         ),
       );
 
+  /**
+   * The providers to check an inherited selection with. A value its model does not list can come
+   * from the folder's own provider config, so that is read before the value counts as gone.
+   */
+  const providersForInherited = (
+    selection: ModelSelection,
+    providers: ReadonlyArray<ServerProvider>,
+    cwd: string | undefined,
+  ) =>
+    cwd === undefined || withKnownOptions(selection, providers, cwd) === selection
+      ? Effect.succeed(providers)
+      : scanWorkspace(selection.instanceId, cwd, { modelsOnly: true });
+
   const loadOrchestrationCapableInstanceIds = () =>
     providerAdapters.list().pipe(Effect.map((instanceIds) => new Set(instanceIds)));
 
@@ -2290,49 +2332,52 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.mapError(threadManagementFailure));
 
-  const resolveTargetRechecking = (
-    input: Parameters<typeof resolveTarget>[0] & { readonly cwd: string | undefined },
-  ) => {
-    const instanceId =
-      input.target?.providerInstanceId ??
-      (input.target?.driverKind === undefined
-        ? input.parent.thread.modelSelection.instanceId
-        : undefined);
-    const resolved = resolveTarget({
-      ...input,
-      providers: withWorkspaceModels(input.providers, input.cwd),
-    });
-    if (instanceId === undefined) return resolved;
-    const cwd = input.cwd;
-    return resolved.pipe(
-      // The folder can offer options, such as its own agents, that the machine's models lack.
-      Effect.catchIf(
-        (error) => error.code === "invalid_request" && input.target?.options !== undefined,
-        (error) =>
-          cwd === undefined
-            ? Effect.fail(error)
-            : scanWorkspace(instanceId, cwd, { modelsOnly: true }).pipe(
-                Effect.flatMap((providers) =>
-                  resolveTarget({ ...input, providers: withWorkspaceModels(providers, cwd) }),
+  const resolveTargetRechecking = Effect.fn("OrchestratorMcpService.resolveTargetRechecking")(
+    function* (input: Parameters<typeof resolveTarget>[0] & { readonly cwd: string | undefined }) {
+      const { cwd } = input;
+      const inherited = input.parent.thread.modelSelection;
+      const instanceId =
+        input.target?.providerInstanceId ??
+        (input.target?.driverKind === undefined ? inherited.instanceId : undefined);
+      const providers =
+        instanceId === inherited.instanceId && input.skipProjectEnablementFilter !== true
+          ? yield* providersForInherited(inherited, input.providers, cwd)
+          : input.providers;
+      const resolved = resolveTarget({
+        ...input,
+        providers: withWorkspaceModels(providers, cwd),
+      });
+      if (instanceId === undefined) return yield* resolved;
+      return yield* resolved.pipe(
+        // The folder can offer options, such as its own agents, that the machine's models lack.
+        Effect.catchIf(
+          (error) => error.code === "invalid_request" && input.target?.options !== undefined,
+          (error) =>
+            cwd === undefined
+              ? Effect.fail(error)
+              : scanWorkspace(instanceId, cwd, { modelsOnly: true }).pipe(
+                  Effect.flatMap((scanned) =>
+                    resolveTarget({ ...input, providers: withWorkspaceModels(scanned, cwd) }),
+                  ),
                 ),
+        ),
+        Effect.catchIf(
+          (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
+          () =>
+            (cwd === undefined
+              ? providerRegistry.refreshInstance(instanceId)
+              : providerRegistry
+                  .refreshInstance(instanceId)
+                  .pipe(Effect.andThen(scanWorkspace(instanceId, cwd)))
+            ).pipe(
+              Effect.flatMap((refreshed) =>
+                resolveTarget({ ...input, providers: withWorkspaceModels(refreshed, cwd) }),
               ),
-      ),
-      Effect.catchIf(
-        (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
-        () =>
-          (input.cwd === undefined
-            ? providerRegistry.refreshInstance(instanceId)
-            : providerRegistry
-                .refreshInstance(instanceId)
-                .pipe(Effect.andThen(scanWorkspace(instanceId, input.cwd)))
-          ).pipe(
-            Effect.flatMap((providers) =>
-              resolveTarget({ ...input, providers: withWorkspaceModels(providers, input.cwd) }),
             ),
-          ),
-      ),
-    );
-  };
+        ),
+      );
+    },
+  );
 
   /**
    * The user's top starred model on this instance, else their top visible model. With every model
@@ -2498,10 +2543,7 @@ const make = Effect.gen(function* () {
 
     let options: ReadonlyArray<ProviderOptionSelection> | undefined;
     if (selectsModel(inheritedSelection, provider, model)) {
-      options = knownOptions(
-        withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
-        descriptors,
-      );
+      options = knownOptions(inheritedSelection.options, descriptors);
     } else if (input.skipProjectEnablementFilter !== true) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
@@ -3188,8 +3230,16 @@ const make = Effect.gen(function* () {
             : "bindToCurrentThread binds to this thread, which belongs to a different project.",
         );
       }
-      let modelSelection = parent?.thread.modelSelection;
-      if (modelSelection === undefined) {
+      let modelSelection: ModelSelection;
+      if (parent !== undefined) {
+        const inherited = parent.thread.modelSelection;
+        const cwd = bindToCurrentThread ? yield* parentWorkspaceCwd(parent) : project.workspaceRoot;
+        modelSelection = withKnownOptions(
+          inherited,
+          yield* providersForInherited(inherited, yield* loadProviders, cwd),
+          cwd,
+        );
+      } else {
         modelSelection = yield* projectDefaultModelSelection(project);
         if (isAgentCaller(scope)) {
           modelSelection = agentStartedSelection(
@@ -3662,6 +3712,11 @@ const make = Effect.gen(function* () {
         cwd,
       );
       const inherited = parent?.thread.modelSelection;
+      const inheritedProvider = providers.find(
+        (provider) => provider.instanceId === inherited?.instanceId,
+      );
+      const inheritedModel =
+        inherited && inheritedProvider && advertisedModel(inheritedProvider, inherited.model);
       const callerSettings = resolveProjectSettings(
         settings,
         parent?.thread.projectId ?? null,
@@ -3674,13 +3729,7 @@ const make = Effect.gen(function* () {
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,
         inheritedOptions:
-          knownOptions(
-            inherited?.options,
-            providers
-              .find((provider) => provider.instanceId === inherited?.instanceId)
-              ?.models.find((model) => model.slug === inherited?.model)?.capabilities
-              ?.optionDescriptors,
-          ) ?? [],
+          knownOptions(inherited?.options, inheritedModel?.capabilities?.optionDescriptors) ?? [],
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
         providers: providers.map((provider) => {
@@ -3713,7 +3762,7 @@ const make = Effect.gen(function* () {
               // The tier a child gets when its target names none, as resolveTarget picks it.
               const childOptions =
                 inherited !== undefined && selectsModel(inherited, provider, model.slug)
-                  ? inherited.options
+                  ? knownOptions(inherited.options, options)
                   : isAgentCaller(scope)
                     ? withoutUnrequestedFastTier(
                         savedModelOptions(callerSettings, provider, model.slug),
