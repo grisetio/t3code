@@ -588,6 +588,9 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     tailscaleServePort,
     ...(arbiterToken === undefined ? {} : { arbiterToken }),
     ...(env.arbiterStatusUrl === undefined ? {} : { arbiterStatusUrl: env.arbiterStatusUrl }),
+    ...(Option.contains(normalizedFlags.tailscaleServeEnabled, true)
+      ? { tailscaleServeRequested: true }
+      : {}),
   };
 
   return config;

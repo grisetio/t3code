@@ -45,7 +45,7 @@ import * as WorkspacePaths from "../../../workspace/WorkspacePaths.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as DateTime from "effect/DateTime";
-import { replaceHiddenModel } from "@t3tools/shared/listedModels";
+import { firstListedModel, replaceHiddenModel } from "@t3tools/shared/listedModels";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import {
   resolveProjectFileBackedSetting,
@@ -404,6 +404,14 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
             }),
           ),
         );
+  const projectSettings =
+    replaying || project === undefined
+      ? undefined
+      : yield* ServerSettings.ServerSettingsService.pipe(
+          Effect.flatMap((settings) => settings.getSettings),
+          Effect.mapError(unavailable),
+          Effect.map((settings) => resolveProjectSettings(settings, projectId, project).settings),
+        );
   let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
   if (project !== undefined && input.workspaceStrategy?.type === "existing_worktree") {
     workspaceStrategy = {
@@ -426,18 +434,21 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
       };
     } else if (project !== undefined) {
       const git = yield* GitVcsDriver.GitVcsDriver;
-      const remoteDefault = yield* git.resolvePrimaryRemoteName(project.workspaceRoot).pipe(
-        Effect.flatMap((remoteName) =>
-          git
-            .resolveDefaultBranchName(project.workspaceRoot, remoteName)
-            .pipe(
-              Effect.map((branch) =>
-                branch === null ? null : GitRefName.make(`${remoteName}/${branch}`),
-              ),
-            ),
-        ),
-        Effect.orElseSucceed(() => null),
-      );
+      const startFromOrigin =
+        input.workspaceStrategy.startFromOrigin ?? projectSettings?.newWorktreesStartFromOrigin;
+      const { workspaceRoot } = project;
+      const remoteDefault = yield* Effect.gen(function* () {
+        const remoteName = yield* git.resolvePrimaryRemoteName(workspaceRoot);
+        const branch = yield* git.resolveDefaultBranchName(workspaceRoot, remoteName);
+        if (branch === null) return null;
+        // Without a fetch, the remote-tracking branch can be older than the local one.
+        const startsLocal =
+          startFromOrigin === false &&
+          (yield* git
+            .resolveCommit({ cwd: workspaceRoot, revision: `refs/heads/${branch}` })
+            .pipe(Effect.isSuccess));
+        return GitRefName.make(startsLocal ? branch : `${remoteName}/${branch}`);
+      }).pipe(Effect.orElseSucceed(() => null));
       let baseRef: typeof GitRefName.Type;
       if (remoteDefault !== null) {
         baseRef = remoteDefault;
@@ -453,14 +464,6 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
   } else {
     workspaceStrategy = input.workspaceStrategy;
   }
-  const projectSettings =
-    replaying || project === undefined
-      ? undefined
-      : yield* ServerSettings.ServerSettingsService.pipe(
-          Effect.flatMap((settings) => settings.getSettings),
-          Effect.mapError(unavailable),
-          Effect.map((settings) => resolveProjectSettings(settings, projectId, project).settings),
-        );
   // The thread runs in this folder, whose own provider config can add models and options.
   const cwd =
     workspaceStrategy?.type === "existing_worktree"
@@ -470,7 +473,7 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
   const scanWorkspace = (
     instanceId: ProviderInstanceId,
     folder: string,
-    options?: { readonly modelsOnly: boolean },
+    options?: { readonly modelLookup: "recheck" },
   ) =>
     Project.ProjectService.pipe(
       Effect.flatMap((projects) => projects.workspaceScanDirectory(folder)),
@@ -585,7 +588,7 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
     if (inheritedSelection !== held && cwd !== undefined) {
       inheritedSelection = OrchestrationMcp.withKnownOptions(
         held,
-        yield* scanWorkspace(held.instanceId, cwd, { modelsOnly: true }),
+        yield* scanWorkspace(held.instanceId, cwd, { modelLookup: "recheck" }),
         cwd,
       );
     }
@@ -596,11 +599,9 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
     inheritedSelection ??
     (models
       ? resolveNewThreadModelSelection({
-          defaultSelection: replaceHiddenModel(
-            models,
-            projectId,
-            models.settings.defaultModelSelection,
-          ),
+          defaultSelection:
+            replaceHiddenModel(models, projectId, models.settings.defaultModelSelection) ??
+            firstListedModel(models, projectId, null),
           fallbackSelection: replaceHiddenModel(
             models,
             projectId,
@@ -629,8 +630,12 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
     const assertAccountAllowed = yield* makeAccountCheck;
     yield* assertAccountAllowed(caller.id, modelSelection);
   }
+  // A task delegated over a link does have a parent: `runtimeMode` is already that thread's
+  // mode, capped by the link's access.
   let startedRuntimeMode =
-    projectDefaults !== undefined && input.runtimeMode === undefined
+    projectDefaults !== undefined &&
+    input.runtimeMode === undefined &&
+    (linkOrigin === undefined || input.delegatedFrom === undefined)
       ? yield* resolveRuntimeMode(runtimeMode, projectDefaults.defaultRuntimeMode).pipe(
           Effect.orElseSucceed(() => runtimeMode),
         )
@@ -645,6 +650,9 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
     });
   }
   const launchedFrom = McpInvocationContext.callerThread(scope);
+  // Only the link's own session names a parent or a workflow run there. An agent in a thread
+  // a link started inherits `linkOrigin`, but no parent or run would own what it claimed.
+  const fromLink = scope.client?.linked === true;
   const launch = ThreadMessageIntake.launchThread({
     commandId,
     threadId,
@@ -678,13 +686,11 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
     createdBy: "agent",
     creationSource: "mcp",
     ...(linkOrigin === undefined ? {} : { linkOrigin }),
-    // Kept only alongside linkOrigin: thread.create drops it otherwise.
-    ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+    ...(fromLink && input.delegatedFrom !== undefined
+      ? { delegatedFrom: input.delegatedFrom }
+      : {}),
     ...(launchedFrom === undefined ? {} : { launchedFrom }),
-    // A link's word for it, like `delegatedFrom`: nothing else may name a run.
-    ...(linkOrigin === undefined || input.workflowRun === undefined
-      ? {}
-      : { workflowRun: input.workflowRun }),
+    ...(fromLink && input.workflowRun !== undefined ? { workflowRun: input.workflowRun } : {}),
   });
   const result = yield* (
     caller === undefined
@@ -719,8 +725,14 @@ const launchThread = Effect.fn("mcp.launchThread")(function* (
       return unavailable();
     }),
   );
+  if (input.clientRequestId !== undefined && result.replayedDifferentMessage) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: `clientRequestId ${input.clientRequestId} was already used for a different message. Use a new clientRequestId to launch another thread.`,
+    });
+  }
   const thread = result.projection.thread;
-  const run = result.projection.runs.find((run) => run.userMessageId === messageId);
+  const run = ThreadLaunch.initialRun(result, messageId);
   const link = McpInvocationContext.threadLinkFor(scope, thread.id, thread.title);
   if (input.notifyOnCompletion === true && caller !== undefined && run !== undefined)
     yield* (yield* LaunchNotices.LaunchNotices).watch({
@@ -767,13 +779,7 @@ const handlersWith = (
             runId: launched.runId,
             link: launched.link ?? null,
           });
-        // A task or a workflow step there belongs to its run here, not to a group.
-        if (
-          caller === undefined ||
-          Option.isNone(forwarding) ||
-          input.delegatedFrom !== undefined ||
-          input.workflowRun !== undefined
-        )
+        if (caller === undefined || Option.isNone(forwarding))
           return withOutsideNext(scope, launched, environmentId);
         // The machine there refuses while its Thread groups is off, and an older one has no such tool.
         yield* SpawnGroup.groupSpawnedThread(
@@ -1076,6 +1082,7 @@ const handlersWith = (
           const created = yield* folders
             .createNamedProject({
               name: input.title,
+              useProjectsFolder: true,
               ...(input.scripts === undefined ? {} : { scripts: input.scripts }),
             })
             .pipe(

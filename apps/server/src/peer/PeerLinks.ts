@@ -151,6 +151,10 @@ export class PeerLinks extends Context.Service<
      * so a one-shot check keeps an idle link alive and shows one revoked there.
      */
     readonly listFresh: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
+    /** One link as `list` shows it, asking only that peer. */
+    readonly summary: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<Option.Option<PeerLinkSummary>, PeerLinkError>;
     /** The unexpired links' names, from what is stored, without asking any peer. */
     readonly names: Effect.Effect<ReadonlyArray<PeerLinkName>, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
@@ -1076,7 +1080,11 @@ const make = Effect.gen(function* () {
     now: DateTime.Utc,
     fresh: boolean,
   ): Effect.fn.Return<PeerLinkSummary> {
-    if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
+    const expired = DateTime.isLessThanOrEqualTo(link.expiresAt, now);
+    if (disabled !== undefined) {
+      return { ...link, status: expired ? "expired" : "unreachable", lastError: disabled };
+    }
+    if (expired) return { ...link, status: "expired" };
     // A race over no addresses never settles.
     if (link.urls.length === 0) return { ...link, status: "unreachable" };
     const answered = yield* Effect.raceAll(
@@ -1111,13 +1119,6 @@ const make = Effect.gen(function* () {
     const rows = yield* readRows;
     const links = yield* Effect.forEach(rows, toLink);
     const now = yield* DateTime.now;
-    if (disabled !== undefined) {
-      return links.map((link): PeerLinkSummary => ({
-        ...link,
-        status: DateTime.isLessThanOrEqualTo(link.expiresAt, now) ? "expired" : "unreachable",
-        lastError: disabled,
-      }));
-    }
     return yield* Effect.forEach(
       links,
       (link, index) => statusOf(link, rows[index]!.secret_name, now, fresh),
@@ -1146,6 +1147,15 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
+
+  const summary: PeerLinks["Service"]["summary"] = Effect.fn("PeerLinks.summary")(
+    function* (environmentId) {
+      const row = yield* readRow(environmentId);
+      if (Option.isNone(row)) return Option.none();
+      const link = yield* toLink(row.value);
+      return Option.some(yield* statusOf(link, row.value.secret_name, yield* DateTime.now, false));
+    },
+  );
 
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
@@ -1292,6 +1302,7 @@ const make = Effect.gen(function* () {
     linkUnlessLinked,
     list,
     listFresh,
+    summary,
     names,
     get,
     unlink,

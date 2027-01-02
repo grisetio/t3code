@@ -21,12 +21,12 @@ const WIDGET_ROUTING = `- A widget for the user's own phone Home Screen: \`t3_wi
 export type OrchestrationNativeSubagents = "none" | "generic" | "claude" | "codex";
 
 const delegateCases = (nativeTypes: string) =>
-  `Use \`delegate_task\` for another provider's model${nativeTypes}, user-asked settings, children past native slots, a separate checkout (\`isolation:"worktree"\`), or when named.`;
+  `Use \`delegate_task\` for another provider's model${nativeTypes}, user-asked settings, children past native slots, a worktree (\`isolation:"worktree"\`), or if named.`;
 
 const SUBAGENT_ROUTING: Record<OrchestrationNativeSubagents, string> = {
-  claude: `Subagents: use your native \`Agent\` (\`run_in_background:false\`) for a child on your provider, a model it offers and no settings beyond yours. ${delegateCases(" (native types too)")} Background agent: \`delegate_task\`, never a background \`Agent\`. Send async \`delegate_task\`s before any blocking \`Agent\`. Workflow only when asked.`,
-  codex: `Subagents: use your native \`spawn_agent\` (then wait) for a child on your provider, a model it offers and no settings beyond yours. ${delegateCases("")} Background agent: \`delegate_task\`. Send async \`delegate_task\`s before you wait on a native one.`,
-  generic: `Subagents: use your native tool, if any, for a child on your provider, a model it offers and no settings beyond yours; otherwise \`delegate_task\`. ${delegateCases("")} Background agent: \`delegate_task\`. Send async \`delegate_task\`s before any blocking native one.`,
+  claude: `Subagents: use your native \`Agent\` (\`run_in_background:false\`) for a child on your provider, a model it offers, no extra settings. ${delegateCases(" (native types too)")} For a background agent or if you have other work meanwhile: \`delegate_task\`, never \`Agent\`. Send async \`delegate_task\`s before \`Agent\`s. Workflow only when asked.`,
+  codex: `Subagents: use your native \`spawn_agent\` (then wait) for a child on your provider, a model it offers, no extra settings. ${delegateCases("")} Background agent: \`delegate_task\`. Send async \`delegate_task\`s before you wait on a native one.`,
+  generic: `Subagents: use your native tool, if any, for a child on your provider, a model it offers, no extra settings; otherwise \`delegate_task\`. ${delegateCases("")} Background agent: \`delegate_task\`. Send async \`delegate_task\`s before any blocking native one.`,
   none: `Use \`delegate_task\` for subagents, including when the child uses your provider and model. Set \`isolation:"worktree"\` for a separate checkout.`,
 };
 
@@ -62,15 +62,15 @@ export const t3CodeOrchestrationSections = ({
 }: T3CodeOrchestrationOptions = {}): ReadonlyArray<string> => [
   `## T3 Code orchestration
 
-Ordinary coding tasks need no T3 tools.
+Ordinary coding tasks need no T3 tools. Asked about the running T3 Code app: T3 tools first (\`t3_environment_read\`), then files/web.
 
 - ${SUBAGENT_ROUTING[nativeSubagents]}
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. ${FALLBACK_LIMIT[nativeSubagents]} Never make a child's checkout in the shell or in \`task\`.
 - Reviews and re-checks: a new \`delegate_task\` by default, with original brief, prior findings and objections.
-- User wants to keep working with a reviewer: \`t3_thread_send\` to the delegate's thread even after it ends. Native: the provider's follow-up tool, if any.
-- Give reviewers in separate worktrees a reachable commit or patch. Remote review of unpushed work: paste the complete local \`git diff --binary\` against their base into the task or follow-up, plus new files and uncommitted edits.
-- Fix small findings yourself. Asked for fewer delegates or none: \`task_cancel\` the extras, no replacements.
-- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, scheduled wakeups). Stop a delegate you replace or no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.${subagent ? `\n${T3_CODE_SUBAGENT_INSTRUCTIONS}` : ""}`,
+- To keep working with a reviewer: \`t3_thread_send\` to the delegate's thread even after it ends. Native: the provider's follow-up tool.
+- Give reviewers in separate worktrees a reachable commit or patch. Remote review of unpushed work: paste the complete local \`git diff --binary\` against their base, plus new files and uncommitted edits.
+- Fix small findings yourself. Asked for fewer or no delegates: \`task_cancel\` the extras, no replacements.
+- Follow a running delegate's \`next\`. Don't poll it (\`task_status\`, \`sleep\`, watchers, scheduled wakeups). Stop a delegate you no longer need with \`task_cancel\`, never \`t3_thread_interrupt\` on a \`childThreadId\`.${subagent ? `\n${T3_CODE_SUBAGENT_INSTRUCTIONS}` : ""}`,
   `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for one. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\` (without it: project root). Base: as asked; dependent or unpublished work: its local branch; else the default branch as \`remote/branch\` with \`startFromOrigin:true\`, or the local one with no remote. No setup in its prompt.
 - "Create a new worktree and do X there" moves this thread: \`t3_worktree_handoff\`, not \`git worktree add\` (only if already in one or for an extra checkout).
 - Given a thread id, \`t3_thread_read\` it before you answer about it. To look back past a compaction, \`t3_thread_read\` this thread (id: \`t3_thread_list\`), never a transcript file, even if the summary names it. To settle a thread, this one too: \`t3_thread_organize\`.
@@ -94,7 +94,7 @@ ${widgetRouting ? WIDGET_ROUTING : ""}${themeRouting ? THEME_ROUTING : ""}- ${
   `### Visuals and preview
 
 - Answer data with a trend or comparison with a chart and show any visual asked for here: pass an HTML file or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot file or text reply doesn't show it. Never start a server for it. Local images: absolute paths, unresized. Page tools write only on user request. Never use them to show results. An image to post, send or use elsewhere: a \`.png\` file path, never \`html_render\`.
-- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
+- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
 ];
 
 export const t3CodeOrchestrationInstructions = (options: T3CodeOrchestrationOptions = {}) => `
@@ -296,8 +296,9 @@ const orchestrationInstructions = (
   hasBrowserTools: boolean,
   deviceApproval = false,
   subagent = false,
+  nativeSubagents: OrchestrationNativeSubagents = "generic",
 ) =>
-  t3CodeOrchestrationInstructions({ deviceApproval, subagent }) +
+  t3CodeOrchestrationInstructions({ nativeSubagents, deviceApproval, subagent }) +
   (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : "") +
   (hasDeviceTools ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS}\n` : "");
 
@@ -305,23 +306,26 @@ function prependT3OrchestrationInstructions(prompt: string, instructions: string
   return `<t3_code_orchestration_instructions>${instructions.trim()}</t3_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
 }
 
-/** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
-export function t3OrchestrationPrompt(input: {
-  readonly prompt: string;
+interface T3OrchestrationDelivery {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   readonly browserInstructionsDelivered: boolean;
+  /** False sends every subagent through `delegate_task`, for providers whose own block the turn. */
+  readonly nativeSubagents?: boolean;
   /** Guidance for this provider's own tools, sent until `providerInstructionsDelivered`. */
   readonly providerInstructions?: string;
   readonly providerInstructionsDelivered?: boolean;
   readonly deviceApproval?: boolean;
   readonly subagent?: boolean;
-}): string {
-  if (!input.hasT3Mcp) return input.prompt;
-  const instructions = [
+}
+
+/** The instructions a conversation still lacks; empty when it has them all or has no T3 tools. */
+export function t3PendingOrchestrationInstructions(input: T3OrchestrationDelivery): string {
+  if (!input.hasT3Mcp) return "";
+  return [
     ...(input.orchestrationDelivered
       ? [
           input.hasBrowserTools && !input.browserInstructionsDelivered
@@ -337,13 +341,23 @@ export function t3OrchestrationPrompt(input: {
             input.hasBrowserTools,
             input.deviceApproval,
             input.subagent === true,
+            input.nativeSubagents === false ? "none" : "generic",
           ),
         ]),
     input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
-  ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
+  ]
+    .flatMap((part) => (part === undefined ? [] : [part.trim()]))
+    .join("\n\n");
+}
+
+/** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
+export function t3OrchestrationPrompt(
+  input: T3OrchestrationDelivery & { readonly prompt: string },
+): string {
+  const instructions = t3PendingOrchestrationInstructions(input);
   return instructions.length === 0
     ? input.prompt
-    : prependT3OrchestrationInstructions(input.prompt, instructions.join("\n\n"));
+    : prependT3OrchestrationInstructions(input.prompt, instructions);
 }
 
 export function t3OrchestrationSystemPrompt(

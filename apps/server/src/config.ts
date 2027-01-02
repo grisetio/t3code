@@ -9,6 +9,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import type { OtlpEndpointSource } from "@t3tools/contracts/server";
+import { sweepStaleAtomicWriteDirectories } from "@t3tools/shared/atomicWrite";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
@@ -126,6 +127,8 @@ export class ServerConfig extends Context.Service<
     readonly arbiterToken?: Redacted.Redacted<string> | undefined;
     /** The arbiter's own status, polled to notice a drain it has not announced here. */
     readonly arbiterStatusUrl?: string | undefined;
+    /** Turned on by this command line, so for the tailnet active now, not a remembered one. */
+    readonly tailscaleServeRequested?: boolean | undefined;
   }
 >()("t3/config/ServerConfig") {
   static readonly layerTest = (
@@ -239,6 +242,13 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   });
   if (swept.deleted > 0) {
     yield* Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted });
+  }
+
+  for (const directory of [derivedPaths.stateDir, derivedPaths.providerStatusCacheDir]) {
+    const { deleted } = yield* sweepStaleAtomicWriteDirectories(directory);
+    if (deleted > 0) {
+      yield* Effect.logInfo("Removed abandoned atomic-write folders.", { directory, deleted });
+    }
   }
 });
 

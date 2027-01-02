@@ -6,7 +6,7 @@ import {
   WorkspaceVisibleRouteContext,
 } from "./workspace-presentation-context";
 import { useAndroidFloatingTabs } from "../settings/appearance/AppearancePreferencesProvider";
-import { SafeAreaInsetsContext } from "react-native-safe-area-context";
+import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   AdaptiveWorkspaceContext,
   WorkspacePaneStateContext,
@@ -271,6 +271,20 @@ export function AdaptiveWorkspaceLayout(props: {
       savedThreadListFilters={preferencesResult.value.threadListFilters}
     />
   );
+}
+
+// On Android the approval banner above the columns consumes the top inset while visible.
+// Read the insets inside that host, and keep their identity stable for the screens below.
+function WorkspaceContentInsets(props: {
+  readonly clearBottom: boolean;
+  readonly children: ReactNode;
+}) {
+  const insets = useSafeAreaInsets();
+  const contentInsets = useMemo(
+    () => (props.clearBottom ? { ...insets, bottom: 0 } : insets),
+    [insets, props.clearBottom],
+  );
+  return <SafeAreaInsetsContext value={contentInsets}>{props.children}</SafeAreaInsetsContext>;
 }
 
 function AdaptiveWorkspaceLayoutContent(
@@ -1116,40 +1130,24 @@ function AdaptiveWorkspaceLayoutContent(
             <WorkspaceSettledContentWidthContext
               value={Platform.OS === "android" && layout.usesSplitView ? contentTargetWidth : null}
             >
-              {/* Compact Settings keeps the bottom navigation under all of its pages. Under Android's
-              presentation host the columns render inside the approval banner, which takes the top
-              inset while it shows, so this reads the insets here rather than the layout's. */}
-              <SafeAreaInsetsContext.Consumer>
-                {(insets) => (
-                  <SafeAreaInsetsContext
-                    value={
-                      compactAndroidSettings && !floatingTabsEnabled
-                        ? { ...insets!, bottom: 0 }
-                        : insets
-                    }
-                  >
-                    <AndroidHomeFabLayout
-                      disabled={
-                        !(compactAndroidSettings || (layout.usesSplitView && workspacePage))
-                      }
-                      sidebar={layout.usesSplitView}
-                      paneWidth={
-                        layout.usesSplitView ? (layout.listPaneWidth ?? undefined) : undefined
-                      }
-                      reserveSafeAreaBottom={
-                        compactAndroidSettings || (layout.usesSplitView && workspacePage)
-                      }
-                      onStartNewTask={handleStartNewTask}
-                    >
-                      <View className="flex-1">
-                        <PaneContext value="content">
-                          <SettingsWorkspaceLayout>{children}</SettingsWorkspaceLayout>
-                        </PaneContext>
-                      </View>
-                    </AndroidHomeFabLayout>
-                  </SafeAreaInsetsContext>
-                )}
-              </SafeAreaInsetsContext.Consumer>
+              {/* Compact Settings keeps the bottom navigation under all of its pages. */}
+              <WorkspaceContentInsets clearBottom={compactAndroidSettings && !floatingTabsEnabled}>
+                <AndroidHomeFabLayout
+                  disabled={!(compactAndroidSettings || (layout.usesSplitView && workspacePage))}
+                  sidebar={layout.usesSplitView}
+                  paneWidth={layout.usesSplitView ? (layout.listPaneWidth ?? undefined) : undefined}
+                  reserveSafeAreaBottom={
+                    compactAndroidSettings || (layout.usesSplitView && workspacePage)
+                  }
+                  onStartNewTask={handleStartNewTask}
+                >
+                  <View className="flex-1">
+                    <PaneContext value="content">
+                      <SettingsWorkspaceLayout>{children}</SettingsWorkspaceLayout>
+                    </PaneContext>
+                  </View>
+                </AndroidHomeFabLayout>
+              </WorkspaceContentInsets>
               {floatingTabsEnabled &&
               (compactAndroidSettings || (layout.usesSplitView && workspacePage)) ? (
                 <FloatingWorkspaceTabs
