@@ -702,7 +702,7 @@ describe("withMessageSenderNote", () => {
         },
       },
       "Hi",
-      '[T3 Code: the agent in T3 thread "r" on linked environment "e" sent this message, not the user. You are running on "Box", not on that environment.]\n\nHi',
+      '[T3 Code: the agent in T3 thread "r" on another environment "e" sent this message, not the user. You are running on "Box", not on that environment.]\n\nHi',
     ],
     [
       { createdBy: "user", creationSource: "web", scheduledTaskId: ScheduledTaskId.make("s") },
@@ -739,7 +739,7 @@ describe("withMessageSenderNote", () => {
         },
       },
       "Hi",
-      '[T3 Code: the agent in T3 thread "r" on linked environment "e" sent this message to this top-level thread (not a delegated subagent), not the user. You are running on the machine it was sent to, not on that environment.]\n\nHi',
+      '[T3 Code: the agent in T3 thread "r" on another environment "e" sent this message to this top-level thread (not a delegated subagent), not the user. You are running on the machine it was sent to, not on that environment.]\n\nHi',
     ],
     [
       { createdBy: "user", creationSource: "web", scheduledTaskId: ScheduledTaskId.make("s") },
@@ -830,6 +830,26 @@ describe("elevation request turn items", () => {
     // A capability is only recorded once latchd's signed payload decoded.
     expect(() => decodeOrchestrationV2TurnItemJson({ ...capabilityRow, payload: null })).toThrow();
     expect(() => decodeOrchestrationV2TurnItemJson({ ...sudoRow, kind: "lease" })).toThrow();
+  });
+
+  it("does not tell the receiver that a one-way sender's environment is linked", () => {
+    const note = withMessageSenderNote(
+      {
+        createdBy: "agent",
+        creationSource: "mcp",
+        linkedSender: {
+          environmentId: EnvironmentId.make("e"),
+          threadId: ThreadId.make("r"),
+          title: "x",
+          receiverLabel: "Box",
+        },
+      },
+      "Hi",
+    );
+    expect(note).toContain('"r"');
+    expect(note).toContain('"e"');
+    expect(note).toContain('"Box"');
+    expect(note).not.toContain("on linked environment");
   });
 });
 

@@ -59,6 +59,20 @@ export type UnsequencedProjectEvent = ApplicationProjectEvent extends infer Even
     : never
   : never;
 
+export interface PreparedAppend {
+  readonly inserts: ReadonlyArray<{
+    /** Run these before `statement`, in its batch: they store the output its row names. */
+    readonly blobWrites: ReadonlyArray<Statement.Statement<unknown>>;
+    readonly statement: Statement.Statement<{ readonly sequence: number }>;
+    /** The whole payload, with any output the row itself leaves to its blob. */
+    readonly payloadJson: string;
+  }>;
+  /** Builds the stored events from the rows each insert returned, in order. */
+  readonly stored: (
+    rows: ReadonlyArray<ReadonlyArray<unknown>>,
+  ) => ReadonlyArray<OrchestrationV2StoredEvent>;
+}
+
 export class OrchestrationEventStore extends Context.Service<
   OrchestrationEventStore,
   {
@@ -85,6 +99,16 @@ export class OrchestrationEventStore extends Context.Service<
       },
       OrchestrationEventStoreError
     >;
+    /**
+     * The inserts of `appendAgentEvents`, for a caller that sends them with its own statements.
+     * Undefined when one insert needs the sequence of another; such events must be appended.
+     */
+    readonly prepareAppend: (input: {
+      readonly commandId?: CommandId;
+      readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+      /** Replaces the ordinal of the event at the same index. */
+      readonly ordinals?: ReadonlyArray<Statement.Fragment | undefined>;
+    }) => Effect.Effect<PreparedAppend | undefined, OrchestrationEventStoreError>;
     readonly appendAgentEvents: (input: {
       readonly commandId?: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -762,6 +786,60 @@ const makeEventStore = Effect.gen(function* () {
     return { statement, blobWrites, promptKey, hint, event, payloadJson };
   });
 
+  const rememberPrompt = (
+    {
+      promptKey,
+      hint,
+    }: { readonly promptKey: string | undefined; readonly hint: number | undefined },
+    row: InsertedEventRow | undefined,
+  ) => {
+    if (promptKey === undefined || row === undefined) return;
+    promptHints.delete(promptKey);
+    promptHints.set(
+      promptKey,
+      hint === undefined || row.stores_full_prompt === 1 ? row.sequence : hint,
+    );
+    if (promptHints.size > 4096) {
+      const oldest = promptHints.keys().next().value;
+      if (oldest !== undefined) promptHints.delete(oldest);
+    }
+  };
+
+  const prepareAppend: OrchestrationEventStore["Service"]["prepareAppend"] = Effect.fnUntraced(
+    function* ({ commandId, events, ordinals }) {
+      const prompts = new Set<string>();
+      const inserts: Array<NonNullable<Effect.Success<ReturnType<typeof prepareInsert>>>> = [];
+      for (const [i, event] of events.entries()) {
+        const insert = yield* prepareInsert(event, commandId, prompts, ordinals?.[i]);
+        if (insert === undefined) return undefined;
+        inserts.push(insert);
+      }
+      return {
+        inserts,
+        stored: (rows: ReadonlyArray<ReadonlyArray<unknown>>) =>
+          inserts.map((insert, i) => {
+            const row = rows[i]![0] as InsertedEventRow;
+            rememberPrompt(insert, row);
+            const { event } = insert;
+            return {
+              sequence: row.sequence,
+              commandId: commandId ?? null,
+              event:
+                event.type === "turn-item.updated" && row.ordinal !== undefined
+                  ? { ...event, payload: { ...event.payload, ordinal: row.ordinal } }
+                  : event,
+            };
+          }),
+      };
+    },
+    Effect.mapError(
+      toPersistenceSqlOrDecodeError(
+        "OrchestrationEventStore.prepareAppend:blob",
+        "OrchestrationEventStore.prepareAppend",
+      ),
+    ),
+  );
+
   const appendAgentEvents: OrchestrationEventStore["Service"]["appendAgentEvents"] =
     /* Each append runs under the EventStoreV2.append span. */
     Effect.fnUntraced(
@@ -788,24 +866,14 @@ const makeEventStore = Effect.gen(function* () {
               : statements.length === 1
                 ? [yield* statements[0]!]
                 : yield* sql.batch(statements);
-          for (const [i, { event, promptKey, hint }] of group.entries()) {
+          for (const [i, insert] of group.entries()) {
             const row = results[i]?.[0];
-            if (promptKey !== undefined && row !== undefined) {
-              promptHints.delete(promptKey);
-              promptHints.set(
-                promptKey,
-                hint === undefined || row.stores_full_prompt === 1 ? row.sequence : hint,
-              );
-              if (promptHints.size > 4096) {
-                const oldest = promptHints.keys().next().value;
-                if (oldest !== undefined) promptHints.delete(oldest);
-              }
-            }
+            rememberPrompt(insert, row);
             const { sequence, commandId } = yield* decodeV2StoredEventHeader({
               sequence: row?.sequence,
               commandId: input.commandId ?? null,
             });
-            stored.push({ sequence, commandId, event });
+            stored.push({ sequence, commandId, event: insert.event });
           }
         }
         return stored;
@@ -1061,6 +1129,7 @@ const makeEventStore = Effect.gen(function* () {
         ),
       ),
     ),
+    prepareAppend,
     appendAgentEvents,
     readAgentEvents,
     getAgentReplayStats,

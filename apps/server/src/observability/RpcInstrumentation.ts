@@ -92,6 +92,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.arbiterReopen]: "arbiter",
   [WS_METHODS.serverGetSettings]: "server",
   [WS_METHODS.threadHandoffOptions]: "threadHandoff",
+  [WS_METHODS.captainsMoveLinkedThread]: "captains",
   [WS_METHODS.threadHandoffStart]: "threadHandoff",
   [WS_METHODS.threadHandoffPreviewProvision]: "threadHandoff",
   [WS_METHODS.threadHandoffCancel]: "threadHandoff",

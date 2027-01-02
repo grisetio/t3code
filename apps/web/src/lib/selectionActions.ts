@@ -1,6 +1,11 @@
+import { isElectron } from "~/env";
+
 export const SELECTION_MULTI_CLICK_INTERVAL_MS = 500;
 const SELECTION_SCROLL_SETTLE_MS = 150;
 const SELECTION_TOOLBAR_GAP = 6;
+// What the browser draws below a touch selection: Chromium its handles, iOS Safari its Copy bar.
+const TOUCH_HANDLE_HEIGHT = 32;
+const IOS_COPY_BAR_HEIGHT = 64;
 const SELECTION_TOOLBAR_MARGIN = 8;
 // Where the cursor sits across the toolbar: over its first action, past the border and padding.
 const RELEASE_INSET = 16;
@@ -35,6 +40,7 @@ export function resolveSelectionToolbarPosition(
     selection: { top: number; bottom: number };
     anchorLeft: number;
     releaseX?: number | null;
+    touchClearance?: number;
     size: { width: number; height: number };
   },
 ) {
@@ -44,7 +50,10 @@ export function resolveSelectionToolbarPosition(
   const minTop = Math.max(bounds.top, 0) + SELECTION_TOOLBAR_MARGIN;
   const maxTop = Math.min(bounds.bottom, viewport.height) - SELECTION_TOOLBAR_MARGIN - size.height;
   const left = releaseX == null ? anchorLeft : releaseX - RELEASE_INSET;
-  const below = Math.max(selection.bottom + SELECTION_TOOLBAR_GAP, minTop);
+  const below = Math.max(
+    selection.bottom + (options.touchClearance ?? 0) + SELECTION_TOOLBAR_GAP,
+    minTop,
+  );
   const above = Math.min(selection.top - SELECTION_TOOLBAR_GAP - size.height, maxTop);
   return {
     x: Math.max(minLeft, Math.min(left, maxLeft)),
@@ -112,6 +121,7 @@ export type TouchSelectionToolbarPlacement = "bottom" | "top" | "middle";
 function resolveTouchPlacement(
   clearance: { bottom: number; top: number },
   previous: TouchSelectionToolbarPlacement | null,
+  touchClearance: number,
 ): TouchSelectionToolbarPlacement {
   const previousEdge = previous === "middle" ? null : previous;
   const roomy = {
@@ -123,7 +133,11 @@ function resolveTouchPlacement(
   if (roomy.top) return "top";
   const widerEdge = clearance.bottom >= clearance.top ? "bottom" : "top";
   // When neither edge clears a drag handle, sit inside the selection away from both ends.
-  return clearance[widerEdge] >= TOUCH_TOOLBAR_HANDLE_CLEARANCE ? widerEdge : "middle";
+  const minimumGap = Math.max(
+    TOUCH_TOOLBAR_HANDLE_CLEARANCE,
+    touchClearance + SELECTION_TOOLBAR_GAP,
+  );
+  return clearance[widerEdge] >= minimumGap ? widerEdge : "middle";
 }
 
 /**
@@ -135,11 +149,13 @@ export function resolveTouchSelectionToolbarPosition({
   selection,
   size,
   previousPlacement = null,
+  touchClearance = 0,
 }: {
   available: SelectionRect;
   selection: { top: number; bottom: number };
   size: { width: number; height: number };
   previousPlacement?: TouchSelectionToolbarPlacement | null;
+  touchClearance?: number;
 }): { x: number; y: number; placement: TouchSelectionToolbarPlacement } {
   const minLeft = available.left + SELECTION_TOOLBAR_MARGIN;
   const maxLeft = available.right - SELECTION_TOOLBAR_MARGIN - size.width;
@@ -148,6 +164,7 @@ export function resolveTouchSelectionToolbarPosition({
   const placement = resolveTouchPlacement(
     { bottom: maxTop - selection.bottom, top: selection.top - (minTop + size.height) },
     previousPlacement,
+    touchClearance,
   );
   const middle = (available.top + available.bottom - size.height) / 2;
   const y = { bottom: maxTop, top: minTop, middle: Math.max(minTop, Math.min(middle, maxTop)) };
@@ -174,6 +191,7 @@ export function placeSelectionToolbar(
       selection: { top: number; bottom: number };
       anchorLeft: number;
       releaseX?: number | null;
+      touchClearance?: number;
     };
     inputMode: SelectionInputMode;
     bottomInset?: number;
@@ -194,6 +212,7 @@ export function placeSelectionToolbar(
     ? resolveTouchSelectionToolbarPosition({
         available: bounds,
         selection: placement.selection,
+        touchClearance: placement.touchClearance ?? 0,
         size,
         previousPlacement,
       })
@@ -230,6 +249,7 @@ export function observeSelectionActions({
   getActionElement,
   restoreAfterScroll = false,
   immediateMultiClick = false,
+  canHandleTouchSelection,
   onSelection,
   onDismiss,
 }: {
@@ -241,8 +261,17 @@ export function observeSelectionActions({
    * interval. The action must then sit clear of the spot where a following click lands.
    */
   immediateMultiClick?: boolean;
-  /** `releaseX` is where a single-click mouse or pen drag let go; null for every other selection. */
-  onSelection: (releaseX: number | null, inputMode: SelectionInputMode) => void;
+  /** Only take over a touch context menu when this surface can act on the selection. */
+  canHandleTouchSelection?: (target: EventTarget | null) => boolean;
+  /**
+   * `releaseX` is where a single-click mouse or pen drag let go; null for every other selection.
+   * `touchClearance` is the space to leave below a touch selection; 0 for every other one.
+   */
+  onSelection: (
+    releaseX: number | null,
+    inputMode: SelectionInputMode,
+    touchClearance: number,
+  ) => void;
   onDismiss: (reason: "interaction" | "cancel") => void;
 }) {
   const document = element.ownerDocument;
@@ -260,6 +289,10 @@ export function observeSelectionActions({
   let releaseX: number | null = null;
   let timer: number | null = null;
   let frame: number | null = null;
+  // Above 0 while the browser's own handles own the selection.
+  let touchClearance = 0;
+  let clearanceBeforePress = 0;
+  let selectedDuringPress = false;
 
   const isActionTarget = (target: EventTarget | null) =>
     target !== null && (getActionElement?.()?.contains(target as Node) ?? false);
@@ -275,6 +308,7 @@ export function observeSelectionActions({
     cancelPending();
     pointerDown = gestureActive = false;
     actionPointerId = null;
+    touchClearance = clearanceBeforePress = 0;
     dismissed = true;
     restorable = restoreOnFocus = false;
   };
@@ -290,7 +324,7 @@ export function observeSelectionActions({
       timer = null;
       frame = view.requestAnimationFrame(() => {
         frame = null;
-        onSelection(x, inputMode());
+        onSelection(x, inputMode(), touchClearance);
       });
     }, delay);
   };
@@ -303,8 +337,19 @@ export function observeSelectionActions({
     const fromTouch = pointerType
       ? pointerType === "touch"
       : event.button === 0 && recordedInputMode === "touch";
-    // Android opens its selection menu from the long press that made the selection.
-    if (fromTouch && !dismissed) return;
+    // Android Chrome sends another contextmenu without a pointer type on handle release.
+    if ((fromTouch || touchClearance > 0) && !dismissed) {
+      if (!canHandleTouchSelection) return;
+      if (touchClearance > 0 || canHandleTouchSelection(event.target)) {
+        // Keep the browser's Copy bar, but not Electron's edit menu over the handles.
+        if (isElectron) event.preventDefault();
+        recordedInputMode = "touch";
+        touchClearance = TOUCH_HANDLE_HEIGHT;
+        pointerDown = gestureActive = false;
+        schedule(0);
+        return;
+      }
+    }
     cancel();
     onDismiss("interaction");
   };
@@ -317,6 +362,8 @@ export function observeSelectionActions({
       actionPointerId = event.pointerId;
       return;
     }
+    clearanceBeforePress = event.pointerType === "touch" ? touchClearance : 0;
+    touchClearance = 0;
     cancelPending();
     recordedInputMode = event.pointerType === "touch" ? "touch" : "pointer";
     pointerId = event.pointerId;
@@ -335,17 +382,23 @@ export function observeSelectionActions({
     if (target?.closest("button, [role=button]")) return;
     gestureActive = event.button === 0 && !event.defaultPrevented;
     dismissed = !gestureActive;
+    selectedDuringPress = false;
   };
   const onPointerUp = (event: PointerEvent) => {
     if (event.pointerId === actionPointerId) actionPointerId = null;
     if (!event.isPrimary || event.pointerId !== pointerId || event.button !== 0) return;
     // Preventing pointerdown (for example on a toolbar) can suppress mouseup.
     pointerDown = false;
+    clearanceBeforePress = 0;
     // A long press or a pen can end without the mouseup that finishes a mouse selection.
     if (gestureActive && (event.pointerType === "touch" || event.pointerType === "pen")) {
       gestureActive = false;
       if (event.pointerType === "pen") schedule(0, event.clientX);
-      else scheduleRead();
+      else if (selectedDuringPress && canHandleTouchSelection?.(event.target)) {
+        // iOS Safari ends a long press here, without contextmenu or mouseup.
+        touchClearance = IOS_COPY_BAR_HEIGHT;
+        schedule(0);
+      } else scheduleRead();
     }
   };
   const onPointerCancel = (event: PointerEvent) => {
@@ -361,6 +414,7 @@ export function observeSelectionActions({
     if (!active) return;
     // The browser took the touch over, to scroll or to select natively.
     pointerDown = gestureActive = false;
+    clearanceBeforePress = 0;
     scheduleRead();
   };
   const onMouseUp = (event: MouseEvent) => {
@@ -388,6 +442,7 @@ export function observeSelectionActions({
       cancelPending();
       recordedInputMode = "keyboard";
       gestureActive = false;
+      touchClearance = clearanceBeforePress = 0;
       dismissed = false;
     }
   };
@@ -440,6 +495,14 @@ export function observeSelectionActions({
     else dismiss();
   };
 
+  /** Places the actions again when the page moved the selection without changing it. */
+  const refresh = () => {
+    if (actionPointerId !== null || isActionTarget(document.activeElement)) return;
+    // Android selects during the press, and its handles then move the ends without one.
+    if (inputMode() !== "touch" && (pointerDown || gestureActive)) onDismiss("cancel");
+    else scheduleRead();
+  };
+
   document.addEventListener("pointerdown", onPointerDown, true);
   element.addEventListener("pointerdown", onSelectionStart);
   view.addEventListener("pointerup", onPointerUp);
@@ -461,11 +524,27 @@ export function observeSelectionActions({
       return timer !== null || frame !== null;
     },
     cancel,
+    refresh,
     selectionChanged() {
       if (actionPointerId !== null || isActionTarget(document.activeElement)) return;
-      // Android selects during the press, and its handles then move the ends without one.
-      if (inputMode() !== "touch" && (pointerDown || gestureActive)) onDismiss("cancel");
-      else scheduleRead();
+      // Safari reports the press on a handle but never its end. A tap collapses the selection.
+      if (
+        !dismissed &&
+        clearanceBeforePress > 0 &&
+        document.getSelection()?.isCollapsed === false
+      ) {
+        pointerDown = gestureActive = dismissed = false;
+        touchClearance = clearanceBeforePress;
+        clearanceBeforePress = 0;
+      }
+      if (touchClearance > 0 && !dismissed) {
+        // Native handle drags only deliver selectionchange. Wait for the range to settle.
+        onDismiss("cancel");
+        schedule(SELECTION_SCROLL_SETTLE_MS);
+        return;
+      }
+      if (gestureActive) selectedDuringPress = true;
+      refresh();
     },
     dispose() {
       cancel();

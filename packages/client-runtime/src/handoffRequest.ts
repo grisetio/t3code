@@ -83,6 +83,12 @@ export const handoffRequestTarget = (
     (option) => option.environmentId === wanted && handoffTargetMode(option) !== "disabled",
   );
 
+/** Projects there that can receive a Git checkout. The No project folder is not a repository. */
+export const handoffTargetProjects = (
+  projects: ReadonlyArray<EnvironmentProject>,
+  targetId: EnvironmentId | undefined,
+): ReadonlyArray<EnvironmentProject> =>
+  projects.filter((project) => project.environmentId === targetId && !project.isScratch);
 export function handoffTargetMode(
   option: Pick<ThreadHandoffOption, "reason" | "projectSelectionRequired" | "canProvisionProject">,
 ) {
@@ -126,9 +132,7 @@ export function handoffProjectSelection(input: {
   const needsProject =
     suggested === undefined &&
     (request?.toLink !== undefined ? request.scratch !== true : mode === "project");
-  const synced = needsProject
-    ? input.projects.filter((project) => project.environmentId === targetId)
-    : [];
+  const synced = needsProject ? handoffTargetProjects(input.projects, targetId) : [];
   const choices = needsProject ? chosen?.projectChoices : undefined;
   const candidates = choices
     ? [...choices, ...synced.filter((project) => !choices.some(({ id }) => id === project.id))]

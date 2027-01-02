@@ -17,7 +17,7 @@ import {
   sumAntigravityUsageEntries,
   type AntigravityStepUsageEntry,
 } from "../Drivers/antigravityUsageReader.ts";
-import { antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
+import { antigravityIsCompactInput, antigravityPlannerStepReply } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_USER_INPUT in the native trajectory.
@@ -26,15 +26,15 @@ const USER_INPUT_STEP_TYPE = 14;
 const ERROR_STEP_TYPE = 17;
 // CORTEX_STEP_TYPE_PLANNER_RESPONSE: the model answered within this turn.
 const PLANNER_RESPONSE_STEP_TYPE = 15;
+// CORTEX_STEP_TYPE_CHECKPOINT: a compaction's summary. Antigravity compacts silently, with no
+// ACP `compaction_update`.
+const CHECKPOINT_STEP_TYPE = 23;
 // CORTEX_STEP_STATUS_DONE.
 const DONE_STEP_STATUS = 3;
-// CORTEX_STEP_TYPE_CHECKPOINT in the native trajectory. Antigravity compacts silently,
-// with no ACP `compaction_update`.
-const CHECKPOINT_STEP_TYPE = 23;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
-// Match AntigravityChildWork's per-step cap when inspecting a planner response for tool calls.
-const MAX_PLANNER_PAYLOAD_BYTES = 1024 * 1024;
+// Match AntigravityChildWork's per-step cap when decoding a whole step.
+const MAX_STEP_PAYLOAD_BYTES = 1024 * 1024;
 // A run_command step's metadata can pass 512 KiB. Beyond these caps the turn's usage stays unknown.
 const MAX_STEP_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_TURN_METADATA_BYTES = 16 * 1024 * 1024;
@@ -71,6 +71,7 @@ const decodeVerificationErrorInfo = Schema.decodeUnknownOption(
 );
 // Details arrive as a Go map (`reason:QUOTA_EXHAUSTED`) or as the HTTP JSON body (`"reason": "QUOTA_EXHAUSTED"`).
 const QUOTA_EXHAUSTED = /\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b/;
+const UNAUTHENTICATED_ERROR = /(?:\bHTTP\s+401\b|"code"\s*:\s*401\b|\bUNAUTHENTICATED\b)/;
 // Claude rejects a saved thinking block without a valid signature. It sits in the native
 // history, so every later prompt to that session fails the same way.
 const INVALID_THINKING_SIGNATURE =
@@ -123,6 +124,9 @@ const GO_DURATION_UNIT_MS: Record<string, number> = {
 // Go's HTTP client and Antigravity's stream reader write transport drops without an HTTP status.
 // Protobuf field tags (such as `0x32` = '2') can follow strings directly, so avoid `\b` at the end.
 const STREAM_IDLE_TIMEOUT = /\brequest failed: stream idle timeout\b/;
+// With an API key, agy reports a dropped stream without the "stream reading error" prefix.
+const STREAM_READING_EOF =
+  /\b(?:stream reading error: (?:[^\n]{0,256}\b)?|generating and executing: )unexpected EOF(?![A-Za-z_])/;
 const NETWORK_ISSUE_BANNER =
   /There was a network issue connecting to the server, please try again\./;
 const TRANSPORT_ERROR_LINE =
@@ -135,7 +139,11 @@ interface LastStep {
   readonly payload: Uint8Array | null;
   readonly reachedModel: boolean;
   readonly checkpointIndex: number | undefined;
-  readonly plannerFinal: boolean;
+  /** The error step, when the stream dropped before any answer. */
+  readonly lostStreamAt: number | undefined;
+  /** The previous prompt ended that way too, in a session that has answered before. */
+  readonly repeatedStreamEof: boolean;
+  readonly promptFinished: boolean;
   readonly blankReply: boolean;
 }
 
@@ -192,9 +200,36 @@ const lastStepIndex = (database: NodeSqlite.DatabaseSync) => {
   return typeof index === "number" ? index : -1;
 };
 
+const isStreamEofStep = (type: unknown, payload: unknown) => {
+  if (type !== ERROR_STEP_TYPE || !(payload instanceof Uint8Array)) return false;
+  const text = new TextDecoder().decode(payload);
+  // An HTTP error can quote the same words in its body.
+  return (
+    STREAM_READING_EOF.test(text) && API_ERROR.exec(text) === null && statusError(text) === null
+  );
+};
+
+/**
+ * A fresh session helps only if this one ever answered. A checkpoint shortened the history, so
+ * this drop is not the same failure again.
+ */
+const freshSessionCanHelp = (database: NodeSqlite.DatabaseSync, turnStartIndex: number) =>
+  database
+    .prepare(
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM steps WHERE step_type = ? AND status = ?)
+         AND NOT EXISTS (SELECT 1 FROM steps WHERE idx > ? AND step_type = ? AND status = ?)`,
+    )
+    .get(
+      PLANNER_RESPONSE_STEP_TYPE,
+      DONE_STEP_STATUS,
+      turnStartIndex,
+      CHECKPOINT_STEP_TYPE,
+      DONE_STEP_STATUS,
+    ) !== undefined;
+
 // The final step is the current prompt's own; whether the model answered spans the whole turn.
 const lastStepAfter =
-  (index: number, turnStartIndex: number, steered: boolean) =>
+  (index: number, turnStartIndex: number, steered: boolean, previousLostStream: boolean) =>
   (database: NodeSqlite.DatabaseSync): LastStep | undefined => {
     const columns = new Set(
       database
@@ -233,7 +268,7 @@ const lastStepAfter =
           .prepare(
             "SELECT step_payload AS payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
           )
-          .get(row.idx, MAX_PLANNER_PAYLOAD_BYTES);
+          .get(row.idx, MAX_STEP_PAYLOAD_BYTES);
         const reply =
           full?.payload instanceof Uint8Array
             ? antigravityPlannerStepReply(full.payload)
@@ -242,21 +277,56 @@ const lastStepAfter =
         blankReply = plannerFinal && reply?.blank === true;
       }
     }
+    // Only a bare /compact ends at its checkpoint; the model carries on after an automatic compaction.
+    let compacted = false;
+    if (
+      row.type === CHECKPOINT_STEP_TYPE &&
+      status === DONE_STEP_STATUS &&
+      hasFormat &&
+      typeof row.idx === "number"
+    ) {
+      const input = database
+        .prepare(
+          `SELECT step_payload AS payload FROM steps
+           WHERE idx = ? AND idx > ? AND step_type = ? AND step_format = 0
+             AND length(step_payload) <= ?`,
+        )
+        .get(row.idx - 1, index, USER_INPUT_STEP_TYPE, MAX_STEP_PAYLOAD_BYTES);
+      compacted =
+        input?.payload instanceof Uint8Array && antigravityIsCompactInput(input.payload) === true;
+    }
+    // A dropped stream leaves its planner step behind unfinished.
     const reachedModel =
       database
-        .prepare("SELECT 1 FROM steps WHERE idx > ? AND step_type = ? LIMIT 1")
+        .prepare(
+          `SELECT 1 FROM steps WHERE idx > ? AND step_type = ?
+           ${hasStatus ? `AND status = ${DONE_STEP_STATUS}` : ""} LIMIT 1`,
+        )
         .get(turnStartIndex, PLANNER_RESPONSE_STEP_TYPE) !== undefined;
     // Only this prompt's own checkpoint, so a steered turn does not report one twice.
     const checkpointIndex = database
       .prepare("SELECT max(idx) AS idx FROM steps WHERE idx > ? AND step_type = ?")
       .get(index, CHECKPOINT_STEP_TYPE)?.idx;
+    const payload = row.payload instanceof Uint8Array ? row.payload : null;
+    const lostStreamAt =
+      hasStatus &&
+      !reachedModel &&
+      typeof row.idx === "number" &&
+      isStreamEofStep(row.type, payload)
+        ? row.idx
+        : undefined;
     return {
       type: row.type,
       status,
-      payload: row.payload instanceof Uint8Array ? row.payload : null,
+      payload,
       reachedModel,
       checkpointIndex: typeof checkpointIndex === "number" ? checkpointIndex : undefined,
-      plannerFinal,
+      lostStreamAt,
+      repeatedStreamEof:
+        lostStreamAt !== undefined &&
+        previousLostStream &&
+        freshSessionCanHelp(database, turnStartIndex),
+      promptFinished: plannerFinal || compacted,
       blankReply,
     };
   };
@@ -343,6 +413,7 @@ function turnFailure(
   stopReason: EffectAcpSchema.StopReason,
   step: LastStep | undefined,
   now: DateTime.Utc | undefined,
+  sessionStuck = false,
 ): AntigravityPromptFailure | undefined {
   const errorText =
     step?.type === ERROR_STEP_TYPE
@@ -401,7 +472,34 @@ function turnFailure(
       }),
     );
   }
+  if (
+    apiError === null
+      ? UNAUTHENTICATED_ERROR.test(text)
+      : apiError[1] === "401" || apiError[3] === "UNAUTHENTICATED"
+  ) {
+    return reusable(
+      makeProviderFailure({
+        class: "permission_error",
+        message:
+          "Antigravity rejected your credentials. Sign in again or check your credentials in Settings, then retry this turn.",
+        code: "UNAUTHENTICATED",
+        retryable: false,
+      }),
+    );
+  }
   if (apiError === null) {
+    if (sessionStuck) {
+      return {
+        failure: makeProviderFailure({
+          class: "transport_error",
+          message:
+            "Antigravity lost its connection to the server again before it could answer. The next message starts a fresh Antigravity session with this thread's context.",
+          code: "NETWORK_ERROR",
+          retryable: true,
+        }),
+        threadDisposition: "broken",
+      };
+    }
     const streamIdleTimeout = STREAM_IDLE_TIMEOUT.test(text);
     if (streamIdleTimeout || NETWORK_ISSUE_BANNER.test(text) || TRANSPORT_ERROR_LINE.test(text)) {
       const failure = makeProviderFailure({
@@ -470,7 +568,10 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
-  options?: { readonly retired?: boolean },
+  options?: {
+    readonly retired?: boolean;
+    readonly hasBackgroundWork?: Effect.Effect<boolean>;
+  },
 ) => Effect.Effect<AntigravityPromptOutcome | undefined>;
 
 interface PromptBaseline {
@@ -478,11 +579,18 @@ interface PromptBaseline {
   readonly sessionId: string;
   readonly identity: { readonly dev: number; readonly ino: number } | undefined;
   readonly startIndex: number;
+  /** Planner steps up to `startIndex` whose usage an earlier read found missing. */
+  readonly unfinished?: readonly number[];
 }
 
 // Where each check's prompt started, so a prompt-steer or a usage read can cover the whole turn.
 // A usage read adds the token for where it ended.
 const promptBaselines = new WeakMap<object, PromptBaseline>();
+
+// The error step of each session log whose latest prompt lost its stream before an answer, so
+// the next prompt knows without reading the log. Losing an entry costs one more failed prompt.
+const lostStreams = new Map<string, number>();
+const MAX_LOST_STREAMS = 256;
 
 /** The same file as before the prompt, or one this prompt created, still unlinked. */
 const sameSessionLog = Effect.fnUntraced(function* ({
@@ -514,7 +622,11 @@ const toAcpUsage = (totals: UsageTokenTotals): EffectAcpSchema.Usage => {
 };
 
 /** Throws on a row it cannot read, so a truncated total never passes for the turn's usage. */
-const stepUsageAfter = (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
+function stepUsageAfter(
+  database: NodeSqlite.DatabaseSync,
+  { startIndex, unfinished = [] }: PromptBaseline,
+) {
+  const stillUnfinished: number[] = [];
   const entries: AntigravityStepUsageEntry[] = [];
   let endIndex = startIndex;
   let scannedBytes = 0;
@@ -523,12 +635,13 @@ const stepUsageAfter = (startIndex: number) => (database: NodeSqlite.DatabaseSyn
     .prepare(
       `SELECT idx, step_type AS type, metadata IS NULL AS missing,
          CASE WHEN length(metadata) <= ? THEN metadata END AS metadata
-       FROM steps WHERE idx > ? ORDER BY idx`,
+       FROM steps WHERE idx IN (
+         SELECT value FROM json_each(?) UNION ALL SELECT idx FROM steps WHERE idx > ?
+       ) ORDER BY idx`,
     )
-    .iterate(MAX_STEP_METADATA_BYTES, startIndex);
+    .iterate(MAX_STEP_METADATA_BYTES, JSON.stringify(unfinished), startIndex);
   for (const row of rows) {
     if (typeof row.idx !== "number") throw new Error("Unexpected Antigravity step index");
-    endIndex = row.idx;
     let used: readonly AntigravityStepUsageEntry[] = [];
     if (row.missing === 0) {
       if (!(row.metadata instanceof Uint8Array)) {
@@ -541,12 +654,19 @@ const stepUsageAfter = (startIndex: number) => (database: NodeSqlite.DatabaseSyn
       used = decodeAntigravityStepMetadataUsage(row.metadata);
     }
     // A model step without usage has not finished recording.
-    if (row.type === PLANNER_RESPONSE_STEP_TYPE && used.length === 0) partial = true;
+    if (row.type === PLANNER_RESPONSE_STEP_TYPE && used.length === 0) {
+      stillUnfinished.push(row.idx);
+      // An earlier turn's missing step does not make this read's own usage partial.
+      if (row.idx > startIndex) partial = true;
+    }
+    endIndex = Math.max(endIndex, row.idx);
     entries.push(...used);
   }
   const totals = sumAntigravityUsageEntries(entries);
-  return totals === undefined ? undefined : { endIndex, usage: toAcpUsage(totals), partial };
-};
+  return totals === undefined
+    ? undefined
+    : { endIndex, unfinished: stillUnfinished, usage: toAcpUsage(totals), partial };
+}
 
 /** Sums the usage agy logged since `start`: a prompt's outcome check, or the `end` of an earlier read. */
 export const readAntigravityTurnUsage = Effect.fn("AntigravityTurnOutcome.readTurnUsage")(
@@ -555,7 +675,7 @@ export const readAntigravityTurnUsage = Effect.fn("AntigravityTurnOutcome.readTu
     if (baseline === undefined) return undefined;
     const log = yield* sameSessionLog(baseline);
     if (log === undefined) return undefined;
-    const read = yield* readSteps(log.path, stepUsageAfter(baseline.startIndex)).pipe(
+    const read = yield* readSteps(log.path, (database) => stepUsageAfter(database, baseline)).pipe(
       Effect.tapError((error) =>
         Effect.logWarning("Could not read the Antigravity turn's usage.", { cause: error }),
       ),
@@ -563,7 +683,12 @@ export const readAntigravityTurnUsage = Effect.fn("AntigravityTurnOutcome.readTu
     );
     if (read === undefined) return undefined;
     const end = {};
-    promptBaselines.set(end, { ...baseline, identity: log.info, startIndex: read.endIndex });
+    promptBaselines.set(end, {
+      ...baseline,
+      identity: log.info,
+      startIndex: read.endIndex,
+      unfinished: read.unfinished,
+    });
     return { usage: read.usage, partial: read.partial, end };
   },
 );
@@ -665,16 +790,19 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
         turnBaseline.identity.ino === before.identity.ino))
       ? turnBaseline.startIndex
       : startIndex;
+  const logPath = NodePath.join(before.root, ...segments);
+  const previousLostStream = lostStreams.get(logPath) === turnStartIndex;
+  if (!previousLostStream) lostStreams.delete(logPath);
   const check: PromptOutcomeCheck = Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
-    options?: { readonly retired?: boolean },
+    options?: Parameters<PromptOutcomeCheck>[1],
   ): Effect.fn.Return<AntigravityPromptOutcome | undefined> {
     const file = (yield* sameSessionLog({ ...before, sessionId }))?.path;
     const step =
       file !== undefined
         ? yield* readSteps(
             file,
-            lastStepAfter(startIndex, turnStartIndex, turnStart !== undefined),
+            lastStepAfter(startIndex, turnStartIndex, turnStart !== undefined, previousLostStream),
           ).pipe(
             Effect.tapError(() =>
               Effect.logWarning("Could not read the Antigravity session log after the prompt."),
@@ -685,14 +813,24 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     // A retired prompt's check runs long after the error, so a relative delay has no anchor.
     const retired = options?.retired === true;
     const now = retired ? undefined : yield* DateTime.now;
-    const blankReply = !retired && step?.blankReply === true && result.stopReason === "end_turn";
+    if (step?.lostStreamAt !== undefined) {
+      const oldest = lostStreams.keys().next().value;
+      if (oldest !== undefined && lostStreams.size >= MAX_LOST_STREAMS) lostStreams.delete(oldest);
+      lostStreams.set(logPath, step.lostStreamAt);
+    }
+    // A fresh session ends the work this one still runs, so it waits for a later failure.
+    const sessionStuck =
+      step?.repeatedStreamEof === true &&
+      !(options?.hasBackgroundWork !== undefined && (yield* options.hasBackgroundWork));
+    const blankReply = step?.blankReply === true && result.stopReason === "end_turn";
     const failure =
-      turnFailure(result.stopReason, step, now) ?? (blankReply ? BLANK_REPLY : undefined);
+      turnFailure(result.stopReason, step, now, sessionStuck) ??
+      (blankReply ? BLANK_REPLY : undefined);
     const compactedCheckpointIndex = step?.checkpointIndex;
     const compacted = compactedCheckpointIndex === undefined ? {} : { compactedCheckpointIndex };
     if (failure !== undefined) return { ...failure, ...compacted };
-    // The reply finished but session/prompt never answered.
-    if (retired && step?.plannerFinal === true) return { completed: true, ...compacted };
+    // The prompt finished but session/prompt never answered.
+    if (retired && step?.promptFinished === true) return { completed: true, ...compacted };
     return compactedCheckpointIndex === undefined ? undefined : compacted;
   });
   promptBaselines.set(check, {

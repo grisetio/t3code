@@ -464,7 +464,7 @@ const makeHere = (arbiterStatusUrl?: Effect.Effect<string | undefined>) => {
     Layer.succeed(HostResources.HostResources, {
       read: Clock.currentTimeMillis.pipe(Effect.map((sampledAt) => resources({ sampledAt }))),
       pressure: Stream.empty,
-      readPressure: Effect.succeed(CALM_HOST_PRESSURE),
+      readPressure: Effect.succeed({ ...CALM_HOST_PRESSURE, unmeasured: [] }),
     }),
     Layer.effect(
       ProviderRegistry.ProviderRegistry,

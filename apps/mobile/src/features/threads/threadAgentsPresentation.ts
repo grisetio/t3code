@@ -22,7 +22,13 @@ import { mSource, msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
 
-export type SubagentRowTone = "working" | "approval" | "completed" | "failed" | "stopped";
+export type SubagentRowTone =
+  | "needsYou"
+  | "working"
+  | "approval"
+  | "completed"
+  | "failed"
+  | "stopped";
 
 export interface SubagentRowPresentation {
   readonly title: string;
@@ -46,7 +52,7 @@ function rowTitle(
   return promptTitle(prompt);
 }
 
-function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
+function rowTone(status: OrchestrationV2Subagent["status"]) {
   if (isActiveSubagentStatus(status)) return "working";
   if (status === "completed") return "completed";
   if (status === "failed") return "failed";
@@ -118,8 +124,8 @@ export function resolveSubagentRowPresentation(
   };
 }
 
-// A phase rail reads member statuses only; approvals show on the members' rows.
-export type WorkflowRailTone = Exclude<SubagentRowTone, "approval"> | "queued";
+// A phase rail reads member statuses only; requests and approvals show on the members' rows.
+export type WorkflowRailTone = Exclude<SubagentRowTone, "needsYou" | "approval"> | "queued";
 
 export interface WorkflowRailItem {
   readonly key: string;
