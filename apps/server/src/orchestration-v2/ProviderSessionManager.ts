@@ -1053,7 +1053,7 @@ export const layerWithOptions = (
               // A captain's threads see their work through, as threads of the user do.
               const runByCaptain =
                 parentId === null
-                  ? delegatedFrom?.claimId !== undefined
+                  ? delegatedFrom?.claimId !== undefined || delegatedFrom?.captain === true
                   : yield* projectionStore.getThread(parentId).pipe(
                       Effect.map((parent) => parent.captain != null),
                       // A child that outlives its parent is still a child.

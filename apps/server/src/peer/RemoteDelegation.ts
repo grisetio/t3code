@@ -585,6 +585,7 @@ const make = Effect.gen(function* () {
           environmentId: hereId,
           threadId: parent.thread.id,
           title: parent.thread.title,
+          ...(parent.thread.captain != null ? { captain: true } : {}),
         },
       };
       const launched =

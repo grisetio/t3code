@@ -2939,7 +2939,7 @@ it.effect("a pull request watch started by the current run counts as a pending w
   }),
 );
 
-it.effect.each(["top-level", "local child", "remote child"] as const)(
+it.effect.each(["top-level", "local child", "remote child", "remote captain child"] as const)(
   "ProviderSessionManagerV2 issues MCP credentials for a %s before opening and revokes them on close",
   (role) =>
     Effect.gen(function* () {
@@ -2969,7 +2969,7 @@ it.effect.each(["top-level", "local child", "remote child"] as const)(
         });
         yield* eventSink.write({
           events: [
-            role === "remote child"
+            role === "remote child" || role === "remote captain child"
               ? {
                   ...created,
                   payload: {
@@ -2978,6 +2978,7 @@ it.effect.each(["top-level", "local child", "remote child"] as const)(
                       threadId: parent,
                       environmentId: EnvironmentId.make("remote"),
                       title: "Remote parent",
+                      ...(role === "remote captain child" ? { captain: true } : {}),
                     },
                   },
                 }
@@ -3000,7 +3001,7 @@ it.effect.each(["top-level", "local child", "remote child"] as const)(
         assert.isDefined(token);
         const resolved = yield* registry.resolve(token!);
         assert.equal(resolved?.thread.threadId, threadId);
-        assert.equal(resolved?.thread.subagent, role !== "top-level");
+        assert.equal(resolved?.thread.subagent, role === "local child" || role === "remote child");
         assert.deepEqual(
           resolved?.capabilities,
           new Set(["preview", "orchestration", "worktree", "pull-requests", "issues"]),

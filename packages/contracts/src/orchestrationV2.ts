@@ -163,6 +163,8 @@ export const OrchestrationV2DelegatedFrom = Schema.Struct({
   title: Schema.String,
   /** Set when a captain there took over a thread that was the user's. Names that one takeover. */
   claimId: Schema.optional(TrimmedNonEmptyString),
+  /** Set when the delegating parent on the linked environment is a captain. */
+  captain: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.Type;
 
